@@ -6,11 +6,13 @@ from datetime import datetime, time, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from backend.counterparty_repository import CounterpartyError, CounterpartyRepository
-from backend.dependencies import get_counterparty_repository, get_demo_repository, get_enterprise_data_repository, get_enterprise_indicator_observation_repository, get_model_governance_repository
+from backend.dependencies import get_counterparty_repository, get_enterprise_data_repository, get_enterprise_indicator_observation_repository, get_tenant_runtime_asset_resolver
 from backend.enterprise_data_governance import flatten_payload
 from backend.indicator_observations import apply_effective_observations
 from backend.rating_input_mapping import prepare_rating_input
-from backend.repository import ConcurrentUpdateError, DemoRepository, EnterpriseDataRepository, EnterpriseIndicatorObservationRepository, ModelGovernanceRepository
+from backend.repository import ConcurrentUpdateError, EnterpriseDataRepository, EnterpriseIndicatorObservationRepository
+from backend.tenant_asset_repository import TenantAssetError
+from backend.tenant_runtime_assets import TenantRuntimeAssetResolver
 from backend.schemas import EnterpriseDataImportCreate, EnterpriseDataResolutionCreate, EnterpriseDataResolutionReview
 from backend.security import Principal, enforce_counterparty_scope, require_permissions
 
@@ -157,21 +159,23 @@ def get_rating_readiness(
     template_key: str = Query(default="corporate_credit_v2", min_length=2, max_length=64),
     repository: EnterpriseDataRepository = Depends(get_enterprise_data_repository),
     counterparty_repository: CounterpartyRepository = Depends(get_counterparty_repository),
-    demo_repository: DemoRepository = Depends(get_demo_repository),
-    model_governance: ModelGovernanceRepository = Depends(get_model_governance_repository),
+    runtime_assets: TenantRuntimeAssetResolver = Depends(get_tenant_runtime_asset_resolver),
     indicator_observations: EnterpriseIndicatorObservationRepository = Depends(get_enterprise_indicator_observation_repository),
     principal: Principal = Depends(require_permissions("data_governance:view", "models:view")),
 ) -> dict:
     enforce_counterparty_scope(principal, counterparty_id)
     counterparty = _get_counterparty(counterparty_repository, principal, counterparty_id)
-    config = model_governance.get_config(demo_repository, template_key)
-    if not config:
-        raise HTTPException(status_code=404, detail="模型模板不存在")
+    try:
+        assets = runtime_assets.resolve_rating(principal.tenant_id, template_key)
+    except TenantAssetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    config = assets["model"]["config"]
     rating_input, readiness = prepare_rating_input(counterparty, repository.build_profile(principal.tenant_id, counterparty_id), template_key, config)
     _, readiness = apply_effective_observations(
         rating_input,
         readiness,
         indicator_observations.effective(principal.tenant_id, counterparty_id),
+        assets=assets,
     )
     return readiness
 

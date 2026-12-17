@@ -7,6 +7,7 @@ from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, ForeignKey, For
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.database import Base
+from backend.decision_input_policy import decision_input_policy_hash, normalize_decision_input_policy
 
 
 class TenantRecord(Base):
@@ -21,6 +22,49 @@ class TenantRecord(Base):
     deployment_mode: Mapped[str] = mapped_column(String(32), default="saas", index=True)
     status: Mapped[str] = mapped_column(String(32), default="active", index=True)
     data_region: Mapped[str] = mapped_column(String(64), default="cn")
+    decision_input_policy_json: Mapped[dict] = mapped_column(JSON, default=lambda: normalize_decision_input_policy(None))
+    decision_input_policy_hash: Mapped[str] = mapped_column(
+        String(64), default=lambda: decision_input_policy_hash(None)
+    )
+    decision_input_policy_version: Mapped[int] = mapped_column(Integer, default=1)
+    row_version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    __mapper_args__ = {"version_id_col": row_version}
+
+
+class TenantDecisionInputPolicyChangeRecord(Base):
+    __tablename__ = "tenant_decision_input_policy_changes"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending_review', 'approved', 'rejected', 'cancelled')", name="ck_input_policy_change_status"),
+        CheckConstraint("reviewed_by IS NULL OR reviewed_by != created_by", name="ck_input_policy_change_four_eyes"),
+        CheckConstraint("status NOT IN ('approved', 'rejected') OR (reviewed_by IS NOT NULL AND reviewed_at IS NOT NULL AND review_comment IS NOT NULL)", name="ck_input_policy_change_review_evidence"),
+        CheckConstraint("(status = 'approved' AND applied_policy_version IS NOT NULL AND applied_policy_version = base_policy_version + 1) OR (status != 'approved' AND applied_policy_version IS NULL)", name="ck_input_policy_change_applied_version"),
+        CheckConstraint("base_policy_version >= 1 AND base_tenant_row_version >= 1 AND row_version >= 1", name="ck_input_policy_change_versions"),
+        Index("ix_input_policy_change_tenant_created", "tenant_id", "created_at"),
+        Index("uq_input_policy_change_pending", "tenant_id", unique=True,
+              sqlite_where=text("status = 'pending_review'"), postgresql_where=text("status = 'pending_review'")),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="RESTRICT"))
+    status: Mapped[str] = mapped_column(String(32), default="pending_review")
+    base_policy_json: Mapped[dict] = mapped_column(JSON)
+    base_policy_hash: Mapped[str] = mapped_column(String(64))
+    base_policy_version: Mapped[int] = mapped_column(Integer)
+    base_tenant_row_version: Mapped[int] = mapped_column(Integer)
+    candidate_policy_json: Mapped[dict] = mapped_column(JSON)
+    candidate_policy_hash: Mapped[str] = mapped_column(String(64))
+    change_reason: Mapped[str] = mapped_column(Text)
+    proposal_hash: Mapped[str] = mapped_column(String(64))
+    created_by: Mapped[str] = mapped_column(String(128))
+    created_by_name: Mapped[str] = mapped_column(String(128))
+    reviewed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reviewed_by_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    review_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    applied_policy_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     row_version: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
@@ -1121,6 +1165,7 @@ class CounterpartyImportBatchRecord(Base):
     preview_hash: Mapped[str] = mapped_column(String(64), index=True)
     normalized_rows_json: Mapped[list] = mapped_column(JSON, default=list)
     row_receipts_json: Mapped[list] = mapped_column(JSON, default=list)
+    quality_report_json: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(32), index=True)
     total_count: Mapped[int] = mapped_column(Integer, default=0)
     valid_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -1173,12 +1218,19 @@ class ApprovalCaseRecord(Base):
     __tablename__ = "approval_cases"
     __table_args__ = (
         ForeignKeyConstraint(
+            ["tenant_id", "decision_execution_id"],
+            ["decision_executions.tenant_id", "decision_executions.id"],
+            name="fk_approval_case_tenant_decision_execution",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
             ["tenant_id", "counterparty_id"],
             ["counterparties.tenant_id", "counterparties.counterparty_id"],
             name="fk_approval_case_tenant_counterparty",
             ondelete="RESTRICT",
         ),
         UniqueConstraint("tenant_id", "case_id", name="uq_approval_case_tenant_id"),
+        UniqueConstraint("decision_execution_id", name="uq_approval_case_decision_execution"),
         Index("ix_approval_cases_tenant_counterparty_created", "tenant_id", "counterparty_id", "created_at"),
         Index("ix_approval_cases_tenant_status_created", "tenant_id", "status", "created_at"),
         Index(
@@ -1196,6 +1248,7 @@ class ApprovalCaseRecord(Base):
     counterparty_name: Mapped[str] = mapped_column(String(255))
     application_type: Mapped[str] = mapped_column(String(32), default="new_credit", index=True)
     source_facility_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    decision_execution_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     current_stage: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(32), index=True)
     completed_stages: Mapped[list] = mapped_column(JSON, default=list)
@@ -1308,7 +1361,7 @@ class ModelChangeRecord(Base):
     comparison_evidence_json: Mapped[dict] = mapped_column(JSON, default=dict)
     supervised_validation_evidence_json: Mapped[dict] = mapped_column(JSON, default=dict)
     supervised_validation_binding_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    scorecard_validation_run_id: Mapped[str | None] = mapped_column(ForeignKey("scorecard_development_runs.id", ondelete="RESTRICT"), nullable=True, index=True)
+    scorecard_validation_run_id: Mapped[str | None] = mapped_column(ForeignKey("scorecard_development_runs.id", ondelete="RESTRICT", use_alter=True, name="fk_model_change_scorecard_validation_run"), nullable=True, index=True)
     scorecard_validation_evidence_json: Mapped[dict] = mapped_column(JSON, default=dict)
     scorecard_validation_binding_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     calibration_snapshot_id: Mapped[str | None] = mapped_column(ForeignKey("rule_center_replay_dataset_snapshots.id", ondelete="RESTRICT"), nullable=True, index=True)
@@ -1342,16 +1395,21 @@ class SupervisedValidationAttachmentRecord(Base):
         CheckConstraint("scan_status IN ('not_scanned', 'pending', 'passed', 'rejected')", name="ck_supervised_validation_attachment_scan_status"),
         CheckConstraint("size_bytes > 0", name="ck_supervised_validation_attachment_size"),
         Index("ix_supervised_validation_attachment_change_status", "model_change_id", "status"),
+        Index("ix_supervised_validation_attachment_tenant_id", "tenant_id"),
+        Index("ix_supervised_validation_attachment_sha256", "sha256"),
+        Index("ix_supervised_validation_attachment_scan_engine", "scan_engine"),
+        Index("ix_supervised_validation_attachment_scan_completed_at", "scan_completed_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(128), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(128))
     model_change_id: Mapped[str] = mapped_column(ForeignKey("model_changes.id", ondelete="RESTRICT"), index=True)
     original_name: Mapped[str] = mapped_column(String(255))
     content_type: Mapped[str] = mapped_column(String(128))
     size_bytes: Mapped[int] = mapped_column(Integer)
-    sha256: Mapped[str] = mapped_column(String(64), index=True)
+    sha256: Mapped[str] = mapped_column(String(64))
     storage_key: Mapped[str] = mapped_column(String(512), unique=True)
+    object_version_id: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="active", index=True)
     scan_status: Mapped[str] = mapped_column(String(32), default="not_scanned", index=True)
     scan_engine: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -1374,6 +1432,16 @@ class ModelValidationReportIssuanceRecord(Base):
     __tablename__ = "model_validation_report_issuances"
     __table_args__ = (
         Index("ix_model_validation_issuance_change_issued", "model_change_id", "issued_at"),
+        Index("ix_model_validation_issuance_tenant_id", "tenant_id"),
+        Index("ix_model_validation_issuance_report_hash", "report_hash"),
+        Index("ix_model_validation_issuance_evidence_binding_hash", "evidence_binding_hash"),
+        Index("ix_model_validation_issuance_package_hash", "package_hash"),
+        Index("ix_model_validation_issuance_signing_key_id", "signing_key_id"),
+        Index("ix_model_validation_issuance_issued_by", "issued_by"),
+        Index("ix_model_validation_issuance_issued_at", "issued_at"),
+        Index("ix_model_validation_issuance_revoked_by", "revoked_by"),
+        Index("ix_model_validation_issuance_revoked_at", "revoked_at"),
+        Index("ix_model_validation_issuance_supersedes", "supersedes_issuance_id"),
         Index(
             "uq_model_validation_issuance_active_change_report",
             "model_change_id", "report_hash", unique=True,
@@ -1385,25 +1453,25 @@ class ModelValidationReportIssuanceRecord(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(128), index=True)
+    tenant_id: Mapped[str] = mapped_column(String(128))
     model_change_id: Mapped[str] = mapped_column(ForeignKey("model_changes.id", ondelete="RESTRICT"), index=True)
     report_template_version: Mapped[str] = mapped_column(String(64))
-    report_hash: Mapped[str] = mapped_column(String(64), index=True)
-    evidence_binding_hash: Mapped[str] = mapped_column(String(64), index=True)
+    report_hash: Mapped[str] = mapped_column(String(64))
+    evidence_binding_hash: Mapped[str] = mapped_column(String(64))
     package_json: Mapped[dict] = mapped_column(JSON)
-    package_hash: Mapped[str] = mapped_column(String(64), index=True)
+    package_hash: Mapped[str] = mapped_column(String(64))
     signature_algorithm: Mapped[str] = mapped_column(String(64), default="SHA-256-CANONICAL-JSON")
-    signing_key_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    signing_key_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     signing_public_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     signature: Mapped[str] = mapped_column(Text)
-    issued_by: Mapped[str] = mapped_column(String(128), index=True)
+    issued_by: Mapped[str] = mapped_column(String(128))
     issued_by_name: Mapped[str] = mapped_column(String(128))
-    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    revoked_by: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     revoked_by_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revocation_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
-    supersedes_issuance_id: Mapped[str | None] = mapped_column(ForeignKey("model_validation_report_issuances.id", ondelete="RESTRICT"), nullable=True, index=True)
+    supersedes_issuance_id: Mapped[str | None] = mapped_column(ForeignKey("model_validation_report_issuances.id", ondelete="RESTRICT"), nullable=True)
     reissue_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     row_version: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -1420,6 +1488,12 @@ class TenantModelRiskPolicyRecord(Base):
             name="ck_tenant_model_risk_policy_status",
         ),
         Index("ix_tenant_model_risk_policy_tenant_status", "tenant_id", "status", "version"),
+        Index("ix_tenant_model_risk_policy_tenant_id", "tenant_id"),
+        Index("ix_tenant_model_risk_policy_config_hash", "config_hash"),
+        Index("ix_tenant_model_risk_policy_status", "status"),
+        Index("ix_tenant_model_risk_policy_is_active", "is_active"),
+        Index("ix_tenant_model_risk_policy_created_by", "created_by"),
+        Index("ix_tenant_model_risk_policy_created_at", "created_at"),
         Index(
             "uq_tenant_model_risk_policy_active",
             "tenant_id",
@@ -1430,16 +1504,16 @@ class TenantModelRiskPolicyRecord(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"))
     version: Mapped[int] = mapped_column(Integer)
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str] = mapped_column(Text)
     levels_json: Mapped[list] = mapped_column(JSON)
-    config_hash: Mapped[str] = mapped_column(String(64), index=True)
-    status: Mapped[str] = mapped_column(String(32), default="draft", index=True)
-    is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    config_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32), default="draft")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False)
     change_reason: Mapped[str] = mapped_column(Text)
-    created_by: Mapped[str] = mapped_column(String(128), index=True)
+    created_by: Mapped[str] = mapped_column(String(128))
     created_by_name: Mapped[str] = mapped_column(String(128))
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reviewed_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -1448,7 +1522,7 @@ class TenantModelRiskPolicyRecord(Base):
     review_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     row_version: Mapped[int] = mapped_column(Integer, default=1)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
     __mapper_args__ = {"version_id_col": row_version}
@@ -1607,6 +1681,7 @@ class RuleCenterReplayDataset(Base):
 class RuleCenterReplayDatasetSnapshot(Base):
     __tablename__ = "rule_center_replay_dataset_snapshots"
     __table_args__ = (
+        UniqueConstraint("content_hash", name="uq_rule_center_replay_snapshot_content_hash"),
         UniqueConstraint("tenant_id", "id", name="uq_rule_center_replay_snapshot_tenant_id"),
         UniqueConstraint("tenant_id", "dataset_id", "version", name="uq_rule_center_replay_dataset_version"),
         UniqueConstraint("tenant_id", "dataset_id", "source_hash", name="uq_rule_center_replay_dataset_source"),
@@ -1634,6 +1709,7 @@ class RuleCenterReplayDatasetSnapshot(Base):
     sample_count: Mapped[int] = mapped_column(Integer)
     samples_json: Mapped[list] = mapped_column(JSON, default=list)
     coverage_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    source_evidence_json: Mapped[dict] = mapped_column(JSON, default=dict)
     source_hash: Mapped[str] = mapped_column(String(64), index=True)
     content_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     created_by: Mapped[str] = mapped_column(String(128), index=True)
@@ -2118,6 +2194,7 @@ class RatingRunRecord(Base):
 class DecisionExecutionRecord(Base):
     __tablename__ = "decision_executions"
     __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_decision_execution_tenant_id"),
         UniqueConstraint("tenant_id", "request_id", name="uq_decision_execution_tenant_request"),
         UniqueConstraint("trace_id", name="uq_decision_execution_trace_id"),
         Index("ix_decision_execution_tenant_created", "tenant_id", "created_at"),
@@ -2183,10 +2260,37 @@ class DecisionJobRecord(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[str] = mapped_column(String(128), index=True)
     created_by_name: Mapped[str] = mapped_column(String(128))
+    execution_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    execution_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    execution_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    execution_lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     row_version: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
     __mapper_args__ = {"version_id_col": row_version}
+
+
+class DecisionJobItemRecord(Base):
+    __tablename__ = "decision_job_items"
+    __table_args__ = (
+        CheckConstraint("item_index >= 0", name="ck_decision_job_item_index"),
+        CheckConstraint("status IN ('pending', 'succeeded', 'failed')", name="ck_decision_job_item_status"),
+        CheckConstraint("(status = 'pending' AND completed_at IS NULL AND outcome_hash IS NULL) OR (status != 'pending' AND completed_at IS NOT NULL AND outcome_hash IS NOT NULL)", name="ck_decision_job_item_completion"),
+        Index("ix_decision_job_items_tenant_job", "tenant_id", "job_id"),
+    )
+
+    job_id: Mapped[str] = mapped_column(ForeignKey("decision_jobs.id", ondelete="CASCADE"), primary_key=True)
+    item_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128))
+    request_id: Mapped[str] = mapped_column(String(128))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    assets_hash: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32), default="pending")
+    result_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    failure_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    execution_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    outcome_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class DecisionWebhookDeliveryRecord(Base):
@@ -2281,6 +2385,7 @@ class CreditReportRecord(Base):
     snapshot_hash: Mapped[str] = mapped_column(String(64), index=True)
     object_key: Mapped[str] = mapped_column(String(512), unique=True)
     pdf_sha256: Mapped[str] = mapped_column(String(64), index=True)
+    object_version_id: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     size_bytes: Mapped[int] = mapped_column(Integer)
     created_by: Mapped[str] = mapped_column(String(128), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
@@ -2488,6 +2593,8 @@ class EnterpriseIndicatorObservationRecord(Base):
     indicator_name: Mapped[str] = mapped_column(String(255))
     values_json: Mapped[dict] = mapped_column(JSON)
     values_hash: Mapped[str] = mapped_column(String(64), index=True)
+    definition_snapshot_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    definition_snapshot_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     evidence_document_id: Mapped[str | None] = mapped_column(ForeignKey("documents.id"), nullable=True, index=True)
     evidence_reference: Mapped[str] = mapped_column(Text)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
@@ -2538,6 +2645,7 @@ class DocumentRecord(Base):
     document_type: Mapped[str] = mapped_column(String(64), index=True)
     original_name: Mapped[str] = mapped_column(String(512))
     object_key: Mapped[str] = mapped_column(String(512), unique=True)
+    object_version_id: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     content_type: Mapped[str] = mapped_column(String(128))
     size_bytes: Mapped[int] = mapped_column(Integer)
     sha256: Mapped[str] = mapped_column(String(64), index=True)
@@ -2628,6 +2736,7 @@ class DocumentCorrectionRecord(Base):
 class NotificationRecord(Base):
     __tablename__ = "notifications"
     __table_args__ = (
+        ForeignKeyConstraint(["case_id"], ["approval_cases.case_id"]),
         ForeignKeyConstraint(
             ["tenant_id", "case_id"],
             ["approval_cases.tenant_id", "approval_cases.case_id"],
@@ -2686,6 +2795,7 @@ class TenantNotificationChannelRecord(Base):
     delivery_mode: Mapped[str] = mapped_column(String(32), default="sandbox")
     endpoint_url: Mapped[str] = mapped_column(String(2000))
     secret_reference: Mapped[str] = mapped_column(String(256))
+    secret_generation: Mapped[int] = mapped_column(Integer, default=1)
     subscribed_categories_json: Mapped[list] = mapped_column(JSON, default=list)
     recipient_roles_json: Mapped[list] = mapped_column(JSON, default=list)
     minimum_severity: Mapped[str] = mapped_column(String(16), default="warning")
@@ -2724,6 +2834,7 @@ class TenantNotificationDeliveryRecord(Base):
         CheckConstraint("max_attempts BETWEEN 1 AND 10", name="ck_tenant_notification_delivery_max_attempts"),
         Index("ix_tenant_notification_delivery_status", "tenant_id", "status", "next_attempt_at"),
         Index("ix_tenant_notification_delivery_notification", "tenant_id", "notification_id", "created_at"),
+        Index("ix_tenant_notification_delivery_lease_due", "tenant_id", "status", "lease_expires_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -2735,6 +2846,7 @@ class TenantNotificationDeliveryRecord(Base):
     endpoint_url: Mapped[str] = mapped_column(String(2000))
     delivery_mode: Mapped[str] = mapped_column(String(32))
     secret_reference: Mapped[str] = mapped_column(String(256))
+    secret_generation: Mapped[int] = mapped_column(Integer, default=1)
     require_receipt: Mapped[bool] = mapped_column(Boolean, default=True)
     transport_config_json: Mapped[dict] = mapped_column(JSON, default=dict)
     channel_config_hash: Mapped[str] = mapped_column(String(64), index=True)
@@ -2748,6 +2860,10 @@ class TenantNotificationDeliveryRecord(Base):
     last_status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_acquired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     delivery_history_json: Mapped[list] = mapped_column(JSON, default=list)
     receipt_json: Mapped[dict] = mapped_column(JSON, default=dict)
     manual_redelivery_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -3209,7 +3325,7 @@ class ScorecardDevelopmentRun(Base):
     reviewed_by_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     review_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    review_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    review_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True, index=True)
     row_version: Mapped[int] = mapped_column(Integer, default=1)
     created_by: Mapped[str] = mapped_column(String(128), index=True)
     created_by_name: Mapped[str] = mapped_column(String(128))
@@ -3226,7 +3342,7 @@ class ScorecardValidationMonitoringPlan(Base):
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    code: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    code: Mapped[str] = mapped_column(String(128), index=True)
     name: Mapped[str] = mapped_column(String(256))
     description: Mapped[str] = mapped_column(Text)
     scorecard_asset_id: Mapped[str] = mapped_column(ForeignKey("scorecard_definitions.id", ondelete="RESTRICT"), index=True)
@@ -3299,6 +3415,7 @@ class ScorecardValidationMonitoringEvent(Base):
     __table_args__ = (
         UniqueConstraint("dedup_key", name="uq_scorecard_validation_monitoring_event_dedup"),
         Index("ix_scorecard_validation_monitoring_event_queue", "status", "severity", "created_at"),
+        Index("ix_scorecard_validation_monitoring_event_sla_queue", "status", "sla_due_at", "escalation_level"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -3392,19 +3509,27 @@ class ScorecardMonitoringSchedulerRun(Base):
         UniqueConstraint("run_key", name="uq_scorecard_monitoring_scheduler_run_key"),
         Index("ix_scorecard_monitoring_scheduler_run_status_started", "status", "started_at"),
         Index("ix_scorecard_monitoring_scheduler_run_trigger_started", "trigger_type", "started_at"),
+        Index("ix_scorecard_monitoring_scheduler_run_run_key", "run_key", unique=True),
+        Index("ix_scorecard_monitoring_scheduler_run_trigger_type", "trigger_type"),
+        Index("ix_scorecard_monitoring_scheduler_run_status", "status"),
+        Index("ix_scorecard_monitoring_scheduler_run_as_of", "as_of"),
+        Index("ix_scorecard_monitoring_scheduler_run_started_at", "started_at"),
+        Index("ix_scorecard_monitoring_scheduler_run_actor", "actor"),
+        Index("ix_scorecard_monitoring_scheduler_run_recovery_of_run_id", "recovery_of_run_id"),
+        Index("ix_scorecard_monitoring_scheduler_run_created_at", "created_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    run_key: Mapped[str] = mapped_column(String(128), unique=True, index=True)
-    trigger_type: Mapped[str] = mapped_column(String(32), index=True)
-    status: Mapped[str] = mapped_column(String(32), index=True)
-    as_of: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    run_key: Mapped[str] = mapped_column(String(128))
+    trigger_type: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(32))
+    as_of: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    actor: Mapped[str] = mapped_column(String(128), index=True)
+    actor: Mapped[str] = mapped_column(String(128))
     attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
-    recovery_of_run_id: Mapped[str | None] = mapped_column(ForeignKey("scorecard_monitoring_scheduler_runs.id", ondelete="SET NULL"), nullable=True, index=True)
+    recovery_of_run_id: Mapped[str | None] = mapped_column(ForeignKey("scorecard_monitoring_scheduler_runs.id", ondelete="SET NULL"), nullable=True)
     recovery_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     due_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     completed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
@@ -3415,7 +3540,7 @@ class ScorecardMonitoringSchedulerRun(Base):
     error_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     details_json: Mapped[dict] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class RuleDefinition(Base):

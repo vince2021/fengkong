@@ -11,6 +11,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
+from sqlalchemy.orm.attributes import flag_modified
 
 from backend.db_models import AuditEventRecord, CounterpartyRecord
 from backend.repository import AuditRepository, content_hash
@@ -113,7 +114,8 @@ class CounterpartyRepository:
                 "reason": payload.get("reason") or "未记录业务原因",
                 "changed_fields": sorted(
                     key for key in set(before) | set(after)
-                    if before.get(key) != after.get(key)
+                    if key not in before or key not in after
+                    or content_hash(before[key]) != content_hash(after[key])
                 ),
                 "row_version": after.get("row_version"),
                 "previous_hash": row.previous_hash,
@@ -163,7 +165,10 @@ class CounterpartyRepository:
         }
         for source, target in mappings.items():
             if source in payload and payload[source] is not None:
-                setattr(record, target, deepcopy(payload[source]))
+                if target.endswith("_json"):
+                    self.set_profile_json(record, target, payload[source])
+                else:
+                    setattr(record, target, deepcopy(payload[source]))
         for field in ("requested_limit", "current_limit"):
             if field in payload and payload[field] is not None:
                 setattr(record, field, Decimal(str(payload[field])))
@@ -173,7 +178,7 @@ class CounterpartyRepository:
             record.current_segment = None
         record.updated_by = principal.subject
         record.profile_hash = self._profile_hash(record)
-        if self._snapshot(record) == before:
+        if content_hash(self._snapshot(record)) == content_hash(before):
             raise CounterpartyError("COUNTERPARTY_UNCHANGED", "客商主数据未发生变化", 422)
         self._commit(record, "counterparty_updated", principal, reason, before)
         return self._view(record)
@@ -228,6 +233,15 @@ class CounterpartyRepository:
             {"tenant_id": record.tenant_id, "counterparty_id": record.counterparty_id, "actor_name": principal.name,
              "reason": reason, "before": before, "after": after},
         )
+
+    @staticmethod
+    def set_profile_json(record: CounterpartyRecord, attribute: str, value: dict) -> None:
+        # ORM equality treats 0/False and 1/True as equal. Persist JSON types
+        # exactly so saved data, hashes and runtime diagnostics cannot disagree.
+        changed = content_hash(getattr(record, attribute)) != content_hash(value)
+        setattr(record, attribute, deepcopy(value))
+        if changed:
+            flag_modified(record, attribute)
 
     @classmethod
     def _view(cls, record: CounterpartyRecord) -> dict:

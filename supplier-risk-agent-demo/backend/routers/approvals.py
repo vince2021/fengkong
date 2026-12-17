@@ -2,27 +2,31 @@ from __future__ import annotations
 
 import hashlib
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from backend.authority_policy_repository import AuthorityPolicyRepository
 from backend.credit_authority import build_credit_authority, current_authority_slot, ensure_credit_authority, record_authority_signoff
 from backend.decision_governance import build_decision_variance, validate_decision_variance
 from backend.counterparty_repository import CounterpartyError, CounterpartyRepository
+from backend.db_models import ApprovalCaseRecord, DecisionExecutionRecord
 from backend.dependencies import get_approval_repository, get_authority_policy_repository, get_counterparty_repository, get_credit_facility_repository, get_decision_governance_repository, get_demo_repository, get_document_repository, get_enterprise_data_repository, get_enterprise_indicator_observation_repository, get_model_governance_repository, get_object_storage, get_rating_run_repository, get_tenant_runtime_asset_resolver
-from backend.document_policy import ALLOWED_DOCUMENT_TYPES, INITIAL_DOCUMENT_TYPES, INITIAL_SUPPORTING_TYPES, SUPPLEMENT_REQUIRED_TYPES, document_type_satisfied, missing_document_types
+from backend.document_policy import ALLOWED_DOCUMENT_TYPES, approval_document_diagnosis, build_document_checklist
 from backend.indicator_observations import apply_effective_observations
+from backend.rating_input_errors import rating_failure_detail
 from backend.rating_input_mapping import prepare_rating_input, readiness_summary
 from backend.repository import ApprovalCaseRepository, ConcurrentUpdateError, CreditFacilityRepository, DecisionGovernanceRepository, DemoRepository, DocumentRepository, EnterpriseDataRepository, EnterpriseIndicatorObservationRepository, ModelGovernanceRepository, RatingRunRepository, content_hash
 from backend.schemas import ApprovalActionRequest, ApprovalAdvanceRequest, ApprovalAutomateRequest, ApprovalCaseCreate, ApprovalSignoffRequest, RenewalRiskReviewRequest
 from backend.security import Principal, enforce_approval_stage_role, enforce_counterparty_scope, require_permissions
-from backend.storage import ObjectStorage
+from backend.storage import ObjectStorage, read_document_object
 from backend.task_lease import assignment_values_are_active
 from backend.tenant_asset_repository import TenantAssetError
 from backend.tenant_runtime_assets import TenantRuntimeAssetResolver
-from rating.approval_workflow import WORKFLOW_STAGES, advance_approval_case, build_workflow_progress, create_approval_case, stage_index, stage_label
-from rating.enterprise_indicator_pool import evaluate_indicator_pool
+from rating.approval_workflow import WORKFLOW_STAGES, advance_approval_case, build_workflow_progress, create_approval_case, stage_index, stage_label, validate_stage_payload
+from rating.credit_inputs import credit_amount
 from rating.scorecard import rate_counterparty
 
 
@@ -133,8 +137,62 @@ def create_case(
     except CounterpartyError as exc:
         raise HTTPException(status_code=404, detail="客商不存在") from exc
     enforce_counterparty_scope(principal, request.counterparty_id)
+    decision = None
+    if request.decision_request_id:
+        session = approval_repository.session
+        decision = session.scalars(select(DecisionExecutionRecord).where(
+            DecisionExecutionRecord.tenant_id == principal.tenant_id,
+            DecisionExecutionRecord.request_id == request.decision_request_id,
+        )).first()
+        if decision is None:
+            raise HTTPException(status_code=404, detail="租户决策执行记录不存在")
+        if decision.counterparty_id != request.counterparty_id or (
+            decision.request_json or {}
+        ).get("counterparty_id") != request.counterparty_id:
+            raise HTTPException(status_code=409, detail="决策输入不是当前平台客商")
+        if not decision.result_json.get("ok") or decision.result_json.get("final_admission") not in {"approve", "manual_review"}:
+            raise HTTPException(status_code=422, detail="该决策结论不能直接发起授信申请")
+        existing_id = session.scalar(select(ApprovalCaseRecord.case_id).where(
+            ApprovalCaseRecord.tenant_id == principal.tenant_id,
+            ApprovalCaseRecord.decision_execution_id == decision.id,
+        ))
+        if existing_id:
+            return {**approval_repository.get(principal.tenant_id, existing_id), "idempotent": True}
     case = create_approval_case(counterparty)
-    return approval_repository.save(principal.tenant_id, case, actor=principal.name, event_type="approval_case_created")
+    if decision is None:
+        return approval_repository.save(principal.tenant_id, case, actor=principal.name, event_type="approval_case_created")
+    case["decision_execution_id"] = decision.id
+    case["data"]["_workflow"] = {"decision_origin": {
+        "request_id": decision.request_id,
+        "trace_id": decision.trace_id,
+        "input_hash": decision.input_hash,
+        "assets_hash": decision.assets_hash,
+        "result_hash": decision.result_hash,
+        "evidence_hash": decision.evidence_hash,
+        "model_key": decision.model_key,
+        "model_version": decision.model_version,
+        "pipeline_code": decision.pipeline_code,
+        "pipeline_version": decision.pipeline_version,
+        "final_admission": decision.result_json["final_admission"],
+        "status": "reference_only",
+    }}
+    try:
+        approval_repository.save(
+            principal.tenant_id, case, actor=principal.name, event_type="approval_case_created",
+            audit_payload={"decision_execution_id": decision.id, "decision_evidence_hash": decision.evidence_hash},
+            commit=False,
+        )
+        approval_repository.session.commit()
+    except (IntegrityError, ConcurrentUpdateError) as exc:
+        approval_repository.session.rollback()
+        existing_id = approval_repository.session.scalar(select(ApprovalCaseRecord.case_id).where(
+            ApprovalCaseRecord.tenant_id == principal.tenant_id,
+            ApprovalCaseRecord.decision_execution_id == decision.id,
+        ))
+        if existing_id:
+            return {**approval_repository.get(principal.tenant_id, existing_id), "idempotent": True}
+        raise HTTPException(status_code=409, detail="审批申请创建冲突，请刷新后重试") from exc
+    return {**approval_repository.get(principal.tenant_id, case["case_id"]), "idempotent": False}
 
 
 @router.get("/{case_id}")
@@ -150,6 +208,69 @@ def get_case(
     if case["current_stage"] == "final_strategy":
         ensure_credit_authority(case)
     return {**case, "progress": build_workflow_progress(case)}
+
+
+@router.get("/{case_id}/decision-origin-verification")
+def verify_case_decision_origin(
+    case_id: str,
+    repository: ApprovalCaseRepository = Depends(get_approval_repository),
+    principal: Principal = Depends(require_permissions("approvals:view")),
+) -> dict:
+    if not (principal.can("decisions:view") or principal.can("decision_api:view")):
+        raise HTTPException(status_code=403, detail="没有核对审批来源决策的权限")
+    case = repository.get(principal.tenant_id, case_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="审批申请不存在")
+    enforce_counterparty_scope(principal, case["counterparty_id"])
+    origin = case["data"].get("_workflow", {}).get("decision_origin")
+    if not isinstance(origin, dict):
+        return {"status": "unavailable"}
+    execution = repository.session.scalar(select(DecisionExecutionRecord).where(
+        DecisionExecutionRecord.id == case.get("decision_execution_id"),
+        DecisionExecutionRecord.tenant_id == principal.tenant_id,
+    ))
+    if execution is None:
+        return {"status": "mismatch"}
+    fields = (
+        "request_id", "trace_id", "input_hash", "assets_hash", "result_hash", "evidence_hash",
+        "model_key", "model_version", "pipeline_code", "pipeline_version",
+    )
+    matches = (
+        execution.counterparty_id == case["counterparty_id"]
+        and execution.request_json.get("counterparty_id") == case["counterparty_id"]
+        and execution.result_json.get("ok") is True
+        and execution.result_json.get("final_admission") in {"approve", "manual_review"}
+        and execution.result_json.get("final_admission") == origin.get("final_admission")
+        and origin.get("status") == "reference_only"
+        and all(getattr(execution, field) == origin.get(field) for field in fields)
+    )
+    return {"status": "verified" if matches else "mismatch"}
+
+
+@router.get("/{case_id}/document-gate")
+def get_case_document_gate(
+    case_id: str,
+    template_key: str = "general",
+    repository: ApprovalCaseRepository = Depends(get_approval_repository),
+    documents: DocumentRepository = Depends(get_document_repository),
+    principal: Principal = Depends(require_permissions("approvals:view", "documents:view")),
+) -> dict:
+    case = repository.get(principal.tenant_id, case_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="审批申请不存在")
+    enforce_counterparty_scope(principal, case["counterparty_id"])
+    if case["current_stage"] not in {"document_upload", "supplement"}:
+        raise HTTPException(status_code=409, detail="当前环节不是资料门禁环节")
+    rows = documents.list(principal.tenant_id, case_id=case_id)
+    if any(row["counterparty_id"] != case["counterparty_id"] for row in rows):
+        raise HTTPException(status_code=409, detail="审批资料归属完整性校验失败")
+    return {**build_document_checklist(rows, template_key), "approval_gate": {
+        "tenant_id": principal.tenant_id, "case_id": case_id,
+        "counterparty_id": case["counterparty_id"], "stage": case["current_stage"],
+        "row_version": case["row_version"],
+        **approval_document_diagnosis(case["current_stage"], case["data"], rows),
+        "object_integrity_checked": False, "authorization_granted": False,
+    }}
 
 
 @router.post("/{case_id}/renewal-risk-review")
@@ -200,7 +321,7 @@ def review_renewal_risk(
         "latest_risk_hash": content_hash(latest_snapshot),
         "reviewed_by": principal.subject,
         "reviewed_by_name": principal.name,
-        "reviewed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "reviewed_at": datetime.now(timezone.utc).isoformat(),
     }
     updated = deepcopy(case)
     updated.setdefault("data", {}).setdefault("_workflow", {})["renewal_risk_review"] = review
@@ -266,6 +387,9 @@ def advance_case(
     variance = None
     payload = deepcopy(request.payload)
     try:
+        error = validate_stage_payload(case["current_stage"], payload)
+        if error:
+            raise ValueError(error)
         if case["current_stage"] == "final_strategy":
             _ensure_current_renewal_risk_review(principal.tenant_id, case, facility_repository)
             authority = ensure_credit_authority(case)
@@ -366,7 +490,7 @@ def act_on_case(
             "类型": action_labels[request.action],
             "环节": stage_label(case["current_stage"]),
             "处理人": principal.name,
-            "处理时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "处理时间": datetime.now(timezone.utc).isoformat(),
             "处理结果": request.reason,
         }
     )
@@ -427,7 +551,7 @@ def signoff_case(
             "类型": "授权会签",
             "环节": stage_label(case["current_stage"]),
             "处理人": principal.name,
-            "处理时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "处理时间": datetime.now(timezone.utc).isoformat(),
             "处理结果": f"{signed_slot['label']}：{'同意' if not rejected else '否决'}；{request.comment}",
         }
     )
@@ -496,7 +620,7 @@ def automate_case_stage(
             if document["counterparty_id"] != case["counterparty_id"]:
                 raise HTTPException(status_code=409, detail="审批资料归属完整性校验失败")
             try:
-                content = storage.get(document["object_key"])
+                content = read_document_object(storage, document)
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=409, detail=f"资料对象不存在：{document['original_name']}") from exc
             if hashlib.sha256(content).hexdigest() != document["sha256"]:
@@ -508,40 +632,33 @@ def automate_case_stage(
             for item in documents
             if item.get("review_status") == "verified"
         }
-        pending_document_types = {
-            item["document_type"]
-            for item in documents
-            if item.get("review_status") == "pending_review"
+        diagnosis = approval_document_diagnosis(stage, case["data"], documents)
+        if not diagnosis["ready"]:
+            pending_hint = f"；已上传但待风控独立核验：{', '.join(diagnosis['pending'])}" if diagnosis["pending"] else ""
+            label = "初始资料" if stage == "document_upload" else "补件"
+            raise HTTPException(status_code=422, detail=f"{label}尚未通过门禁，缺少已核验资料：{', '.join(diagnosis['required_missing'])}{pending_hint}")
+        review_snapshot = {
+            "stage": stage,
+            "case_id": case_id,
+            "case_row_version": request.expected_row_version,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+            "verified_documents": [
+                {key: item.get(key) for key in (
+                    "id", "document_type", "row_version", "sha256", "reviewed_by_name", "reviewed_at"
+                )}
+                for item in sorted(documents, key=lambda row: row["id"])
+                if item.get("review_status") == "verified"
+            ],
+        }
+        payload = {
+            "document_ids": [item["id"] for item in documents],
+            "verified_document_types": sorted(document_types),
+            "document_gate_snapshot": {**review_snapshot, "snapshot_hash": content_hash(review_snapshot)},
         }
         if stage == "document_upload":
-            missing = sorted(INITIAL_DOCUMENT_TYPES - document_types)
-            if not INITIAL_SUPPORTING_TYPES.intersection(document_types):
-                missing.append("财务报表/业务合同/征信授权书（至少一项）")
-            if missing:
-                pending = sorted((INITIAL_DOCUMENT_TYPES | INITIAL_SUPPORTING_TYPES) & pending_document_types)
-                pending_hint = f"；已上传但待风控独立核验：{', '.join(pending)}" if pending else ""
-                raise HTTPException(status_code=422, detail=f"初始资料尚未通过门禁，缺少已核验资料：{', '.join(missing)}{pending_hint}")
-            payload = {
-                "documents": [item["original_name"] for item in documents],
-                "document_ids": [item["id"] for item in documents],
-                "verified_document_types": sorted(document_types),
-            }
+            payload["documents"] = [item["original_name"] for item in documents]
         else:
-            requested_types = set(case["data"].get("_workflow", {}).get("required_supplement_types", []))
-            missing = missing_document_types(SUPPLEMENT_REQUIRED_TYPES | requested_types, document_types)
-            if missing:
-                pending = sorted(
-                    document_type
-                    for document_type in missing
-                    if document_type_satisfied(document_type, pending_document_types)
-                )
-                pending_hint = f"；已上传但待风控独立核验：{', '.join(pending)}" if pending else ""
-                raise HTTPException(status_code=422, detail=f"补件尚未通过门禁，缺少已核验资料：{', '.join(missing)}{pending_hint}")
-            payload = {
-                "supplement_status": "已补齐",
-                "document_ids": [item["id"] for item in documents],
-                "verified_document_types": sorted(document_types),
-            }
+            payload["supplement_status"] = "已补齐"
     elif stage == "model_selection":
         template_key = request.template_key or "general"
         try:
@@ -550,13 +667,13 @@ def automate_case_stage(
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
         config = assets["model"]["config"]
         rating_input, readiness = prepare_rating_input(counterparty, enterprise_data_repository.build_profile(principal.tenant_id, counterparty["id"]), template_key, config)
-        rating_input, readiness = apply_effective_observations(rating_input, readiness, indicator_observation_repository.effective(principal.tenant_id, counterparty["id"]))
+        rating_input, readiness = apply_effective_observations(rating_input, readiness, indicator_observation_repository.effective(principal.tenant_id, counterparty["id"]), assets=assets)
         if not readiness["ready_for_scoring"]:
             missing = ", ".join(readiness["required_missing"][:5])
             raise HTTPException(status_code=422, detail=f"治理数据未达到模型计算门槛，缺少：{missing}")
         validation_result = runtime_assets.execute_rating(rating_input, assets)
         if not validation_result.get("ok"):
-            raise HTTPException(status_code=422, detail=f"模型与当前客商数据不兼容：{validation_result.get('error', '无法计算')}")
+            raise HTTPException(status_code=422, detail=rating_failure_detail(validation_result, "模型与当前客商数据不兼容"))
         asset_snapshot = runtime_assets.public_snapshot(assets)
         payload = {
             "template_key": template_key,
@@ -591,7 +708,7 @@ def automate_case_stage(
             raise HTTPException(status_code=409, detail="审批选模冻结资产解析哈希不一致")
         config = assets["model"]["config"]
         rating_input, readiness = prepare_rating_input(counterparty, enterprise_data_repository.build_profile(principal.tenant_id, counterparty["id"]), template_key, config)
-        rating_input, readiness = apply_effective_observations(rating_input, readiness, indicator_observation_repository.effective(principal.tenant_id, counterparty["id"]))
+        rating_input, readiness = apply_effective_observations(rating_input, readiness, indicator_observation_repository.effective(principal.tenant_id, counterparty["id"]), assets=assets)
         if not readiness["ready_for_scoring"]:
             missing = ", ".join(readiness["required_missing"][:5])
             raise HTTPException(status_code=422, detail=f"治理数据未达到模型计算门槛，缺少：{missing}")
@@ -600,9 +717,8 @@ def automate_case_stage(
             raise HTTPException(status_code=409, detail="治理数据已在选模后发生变化，请重新执行模型选择与数据预检")
         result = runtime_assets.execute_rating(rating_input, assets)
         if not result.get("ok"):
-            raise HTTPException(status_code=422, detail=result.get("error", "评级计算失败"))
+            raise HTTPException(status_code=422, detail=rating_failure_detail(result, "评级计算失败"))
         result["input_readiness"] = readiness_summary(readiness)
-        result["enterprise_risk_screening"] = evaluate_indicator_pool(rating_input, config)
         asset_snapshot = runtime_assets.public_snapshot(assets)
         run = run_repository.save_run(principal.tenant_id, rating_input, template_key, config, result, actor=principal.name, case_id=case_id, commit=False, asset_snapshot=asset_snapshot)
         payload = {
@@ -628,8 +744,14 @@ def automate_case_stage(
             or content_hash(result) != run.get("result_hash")
         ):
             raise HTTPException(status_code=409, detail="评级运行输入或结果完整性校验失败")
+        application = case["data"].get("approval_submit", {})
+        try:
+            requested_limit = credit_amount(application.get("requested_limit"), "本次申请额度")
+            rating_limit = credit_amount(result.get("suggested_limit"), "评级建议额度", allow_zero=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         payload = {
-            "suggested_limit": result["suggested_limit"],
+            "suggested_limit": float(min(rating_limit, requested_limit)),
             "suggested_payment_term_days": result["suggested_payment_term_days"],
             "rating_run_id": run["id"],
             "access_strategy": result["access_strategy"],
@@ -645,6 +767,11 @@ def automate_case_stage(
                 updated,
                 authority_policy_repository.active_snapshot(),
             )
-        return approval_repository.save(principal.tenant_id, updated, actor=principal.name, event_type=f"approval_{stage}_automated", expected_row_version=request.expected_row_version)
+        gate_snapshot = payload.get("document_gate_snapshot")
+        return approval_repository.save(
+            principal.tenant_id, updated, actor=principal.name,
+            event_type=f"approval_{stage}_automated", expected_row_version=request.expected_row_version,
+            audit_payload={"document_gate_snapshot_hash": gate_snapshot["snapshot_hash"]} if gate_snapshot else None,
+        )
     except ConcurrentUpdateError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

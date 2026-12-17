@@ -13,9 +13,11 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from backend.db_models import AuditEventRecord, ModelChangeRecord, ModelReleaseRecord, ModelValidationReportIssuanceRecord, SupervisedValidationAttachmentRecord, TenantRolloutPolicyRecord
 from backend.model_risk_catalog import risk_level
+from backend.model_evidence_locks import lock_model_change, lock_validation_attachments
+from backend.model_evidence_transactions import model_governance_command
 from backend.model_risk_policy_repository import ModelRiskPolicyError, ModelRiskPolicyRepository
 from backend.repository import AuditRepository, ConcurrentUpdateError, content_hash
-from backend.storage import ObjectStorage
+from backend.storage import ObjectStorage, read_stored_object
 from backend.model_validation_signing import LEGACY_SIGNATURE_ALGORITHM, ModelValidationSigner, build_model_validation_signer, public_key_fingerprint, verify_signature
 
 
@@ -158,6 +160,7 @@ class ModelValidationIssuanceRepository:
         }
         return {"schema_version": "model-release-approval-dashboard-v1", "tenant_id": tenant_id, "counts": counts, "rows": rows}
 
+    @model_governance_command
     def issue(self, tenant_id: str, change_id: str, actor_subject: str, actor_name: str) -> dict:
         change = self._change(tenant_id, change_id)
         evidence = deepcopy(change.supervised_validation_evidence_json or {})
@@ -194,8 +197,13 @@ class ModelValidationIssuanceRepository:
             "signing_key_id": record.signing_key_id, "public_key_fingerprint": public_key_fingerprint(record.signing_public_key),
         }, idempotent=False)
 
+    @model_governance_command
     def revoke(self, tenant_id: str, issuance_id: str, expected_row_version: int, reason: str, actor_subject: str, actor_name: str) -> dict:
         record = self._record(tenant_id, issuance_id)
+        # Historical issuances remain revocable even if a later draft edit
+        # removed or replaced the supervised evidence on the platform change.
+        lock_model_change(self.session, record.model_change_id)
+        record = self._record(tenant_id, issuance_id, for_update=True)
         if record.row_version != expected_row_version:
             raise ConcurrentUpdateError("验证报告签发状态已变化，请刷新后重试")
         if record.revoked_at is not None:
@@ -209,6 +217,7 @@ class ModelValidationIssuanceRepository:
             "report_hash": record.report_hash, "signature": record.signature, "reason": reason,
         })
 
+    @model_governance_command
     def reissue(self, tenant_id: str, issuance_id: str, expected_row_version: int, reason: str, actor_subject: str, actor_name: str) -> dict:
         source = self._record(tenant_id, issuance_id)
         if source.row_version != expected_row_version:
@@ -222,6 +231,9 @@ class ModelValidationIssuanceRepository:
             raise ValueError("原签发登记完整性异常，不能换发")
         change = self._change(tenant_id, source.model_change_id)
         current_package = self._package(change, deepcopy(change.supervised_validation_evidence_json or {}))
+        source = self._record(tenant_id, issuance_id, for_update=True)
+        if source.row_version != expected_row_version or source.revoked_at is None:
+            raise ConcurrentUpdateError("验证报告签发状态已变化，请刷新后重试")
         if content_hash(current_package) != source.package_hash:
             raise ValueError("原冻结包与当前风险政策或监督证据不一致，不能原样换发；请重新签发")
         existing = self.session.scalar(select(ModelValidationReportIssuanceRecord).where(
@@ -249,18 +261,21 @@ class ModelValidationIssuanceRepository:
             "supersedes_issuance_id": source.id, "reason": reason,
         })
 
-    def _change(self, tenant_id: str, change_id: str) -> ModelChangeRecord:
-        change = self.session.get(ModelChangeRecord, change_id)
+    def _change(self, tenant_id: str, change_id: str, *, for_update: bool = False) -> ModelChangeRecord:
+        change = lock_model_change(self.session, change_id) if for_update else self.session.get(ModelChangeRecord, change_id)
         evidence = deepcopy(change.supervised_validation_evidence_json or {}) if change else {}
         if not change or change.entity_type != "model" or evidence.get("tenant_id") != tenant_id:
             raise LookupError("当前租户下不存在该监督模型变更单")
         return change
 
-    def _record(self, tenant_id: str, issuance_id: str) -> ModelValidationReportIssuanceRecord:
-        record = self.session.scalar(select(ModelValidationReportIssuanceRecord).where(
+    def _record(self, tenant_id: str, issuance_id: str, *, for_update: bool = False) -> ModelValidationReportIssuanceRecord:
+        statement = select(ModelValidationReportIssuanceRecord).where(
             ModelValidationReportIssuanceRecord.tenant_id == tenant_id,
             ModelValidationReportIssuanceRecord.id == issuance_id,
-        ))
+        )
+        if for_update:
+            statement = statement.with_for_update().execution_options(populate_existing=True)
+        record = self.session.scalar(statement)
         if not record:
             raise LookupError("验证报告签发记录不存在")
         return record
@@ -299,9 +314,12 @@ class ModelValidationIssuanceRepository:
         return blockers
 
     def _package(self, change: ModelChangeRecord, evidence: dict) -> dict:
+        self._assert_evidence(change, evidence)
+        change_binding = self._change_binding(change)
         independent = evidence["independent_validation"]
         attachment_refs = independent.get("attachments") or []
         attachments = []
+        bindings = {}
         for item in attachment_refs:
             attachment_id = item.get("attachment_id")
             record = self.session.scalar(select(SupervisedValidationAttachmentRecord).where(
@@ -313,13 +331,26 @@ class ModelValidationIssuanceRepository:
                 raise ValueError("验证报告附件已撤销、归属不符或哈希不匹配")
             if record.scan_status != "passed":
                 raise ValueError("验证报告附件尚未完成安全扫描，不能进入可信签发包")
-            content = self.storage.get(record.storage_key)
-            if sha256(content).hexdigest() != record.sha256:
+            bindings[record.id] = self._attachment_binding(record)
+            try:
+                content = read_stored_object(self.storage, record.storage_key, record.object_version_id)
+            except FileNotFoundError as exc:
+                raise ValueError("验证报告附件对象或固定版本不存在") from exc
+            if len(content) != record.size_bytes or sha256(content).hexdigest() != record.sha256:
                 raise ValueError("验证报告附件对象内容哈希不一致")
             attachments.append({
                 "attachment_id": record.id, "name": record.original_name, "content_type": record.content_type,
                 "size_bytes": record.size_bytes, "sha256": record.sha256, "scan_status": record.scan_status,
+                **({"object_version_id": record.object_version_id} if record.object_version_id is not None else {}),
             })
+        # All object reads finish first. Recheck every binding after obtaining
+        # locks, including attachments read earlier in a multi-file package.
+        change = self._change(evidence["tenant_id"], change.id, for_update=True)
+        if self._change_binding(change) != change_binding:
+            raise ConcurrentUpdateError("读取附件期间模型变更或监督证据已变化，请刷新后重新签发")
+        locked = lock_validation_attachments(self.session, evidence["tenant_id"], change.id, bindings)
+        if any(self._attachment_binding(locked[key]) != value for key, value in bindings.items()):
+            raise ConcurrentUpdateError("读取期间验证附件状态或文件绑定已变化，请重新核验后签发")
         risk_governance = ModelRiskPolicyRepository(self.session)
         policy_snapshot = risk_governance.policy_snapshot(evidence["tenant_id"])
         if policy_snapshot["source"] == "tenant_policy":
@@ -344,6 +375,18 @@ class ModelValidationIssuanceRepository:
             "attachments": attachments,
             "governance_boundary": {"issued_report_is_release_approval": False, "auto_published": False, "traffic_changed": False},
         }
+
+    @staticmethod
+    def _change_binding(record):
+        return deepcopy(tuple(getattr(record, key) for key in (
+            "row_version", "entity_type", "template_key", "base_version", "candidate_version", "created_by", "status",
+            "config_json", "validation_json", "supervised_validation_evidence_json", "supervised_validation_binding_hash")))
+
+    @staticmethod
+    def _attachment_binding(record):
+        return tuple(getattr(record, key) for key in (
+            "id", "tenant_id", "model_change_id", "storage_key", "object_version_id", "sha256", "size_bytes",
+            "original_name", "content_type", "status", "scan_status", "row_version"))
 
     @staticmethod
     def _signature_body(issuance_id: str, package_hash: str, actor_subject: str, actor_name: str, issued_at: datetime, supersedes: str | None = None, reason: str | None = None, signature_algorithm: str = SIGNATURE_ALGORITHM, signing_key_id: str | None = None) -> dict:
@@ -402,9 +445,9 @@ class ModelValidationIssuanceRepository:
         try:
             self.session.flush()
             self.audit.append("model_validation_report_issuance", record.id, event_type, actor, payload)
+            result = {**self._view(record, include_package=True), **extra}
             self.session.commit()
         except (IntegrityError, StaleDataError) as exc:
             self.session.rollback()
             raise ConcurrentUpdateError("验证报告签发状态发生并发冲突，请刷新后重试") from exc
-        self.session.refresh(record)
-        return {**self._view(record, include_package=True), **extra}
+        return result

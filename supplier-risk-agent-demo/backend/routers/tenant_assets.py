@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from backend.dependencies import get_tenant_asset_repository
+from backend.dependencies import get_tenant_asset_repository, get_demo_repository
 from backend.security import Principal, require_permissions
 from backend.tenant_asset_repository import TenantAssetError, TenantAssetRepository
 from backend.tenant_asset_schemas import (
@@ -17,6 +17,8 @@ from backend.tenant_asset_schemas import (
     TenantAssetOverrideReview,
     TenantAssetResolution,
     TenantAssetVersionAction,
+    TenantInputContractPreviewRequest,
+    TenantInputContractConsumersRequest,
 )
 
 
@@ -107,6 +109,34 @@ def submit_tenant_asset_override(
 ) -> dict:
     try:
         return repository.submit_override(override_id, request.model_dump(), principal)
+    except TenantAssetError as exc:
+        _raise(exc)
+
+
+@router.post("/overrides/{override_id}/input-contract-preview")
+def preview_tenant_input_contract(
+    override_id: str, request: TenantInputContractPreviewRequest,
+    repository: TenantAssetRepository = Depends(get_tenant_asset_repository),
+    demo_repository=Depends(get_demo_repository),
+    principal: Principal = Depends(require_permissions("tenant_assets:view", "models:view")),
+) -> dict:
+    from backend.tenant_input_contract_preview import preview_override_input_contract
+    try:
+        return preview_override_input_contract(repository, demo_repository, principal, override_id, request)
+    except TenantAssetError as exc:
+        _raise(exc)
+
+
+@router.post("/overrides/{override_id}/input-contract-consumers")
+def preview_tenant_input_consumers(
+    override_id: str, request: TenantInputContractConsumersRequest,
+    repository: TenantAssetRepository = Depends(get_tenant_asset_repository),
+    demo_repository=Depends(get_demo_repository),
+    principal: Principal = Depends(require_permissions("tenant_assets:view", "models:view")),
+) -> dict:
+    from backend.tenant_input_contract_preview import preview_override_consumers
+    try:
+        return preview_override_consumers(repository, demo_repository, principal, override_id, request)
     except TenantAssetError as exc:
         _raise(exc)
 

@@ -1,16 +1,27 @@
+import ModelCandidateEditorStatus from "./ModelCandidateEditorStatus";
+import { candidateEditorDirty, candidateEditorValues, type ModelCandidateEditorValues } from "./modelCandidateEditor";
+import ModelComparisonParameters from "./ModelComparisonParameters";
+import ModelComparisonSnapshot from "./ModelComparisonSnapshot";
+import ModelComparisonEvidenceSummary from "./ModelComparisonEvidenceSummary";
+import { snapshotOptionLabel } from "./ScorecardSnapshotIdentity";
+import { assessComparisonNumbers, comparisonNumberDefaults } from "./modelComparisonDraft";
+import type { RuleCenterReplayDataset } from "./types";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import type { CreditCalibrationCandidate, DecisionPipelineDefinition, EnterpriseRiskIndicator, ModelChangeRecord, ModelDetail, ModelGovernanceNotification, ModelMonitoringRun, ModelMonitoringSchedule, ModelOutcome, ModelOutcomeImport, ModelReleaseRecord, ModelValidationReport, MonitoringIssue, MonitoringSummary, RiskScreeningPolicy, RiskScreeningPolicyRule, RuleCenterReplaySnapshot, ScorecardAsset, ScorecardDevelopmentRun, StrongRule } from "./types";
 import TenantRolloutPanel from "./TenantRolloutPanel";
 import NotificationDeliveryPanel from "./NotificationDeliveryPanel";
+import ModelWeightConfiguration from "./ModelWeightConfiguration";
+import { CURRENT_SCORECARD_REPORT_VERSION } from "./scorecardEvidenceVersion";
+import { assessModelWeightDraft, type ModelWeightDraft } from "./modelWeightDraft";
+import ModelThresholdConfiguration from "./ModelThresholdConfiguration";
+import { assessModelThresholdDraft, type ModelThresholdDraft } from "./modelThresholdDraft";
 import type { ModelReleaseApprovalDashboard, ModelRiskAcceptance, ModelRiskAcceptanceRole, ModelRiskCatalog, ModelRiskCatalogResponse, ModelRiskPolicy, ModelRiskReacceptance, ModelRiskReacceptanceReviewQueueItem, ModelRiskReviewAssignmentHistory, ModelRiskReviewDelegation, ModelRiskReviewMember, ModelRiskReviewSavedView, ModelRiskReviewSlaTrend, ModelRiskReviewWorkbench, ModelRiskUnifiedReviewQueueItem, TenantSupervisedEvaluation } from "./types";
 import type { ModelValidationAttachment } from "./types";
 
 
 type Notice = { kind: "error" | "success"; text: string };
 type OutcomeForm = { externalId: string; counterpartyId: string; period: string; score: number; pd: number; event: boolean; predictionAt: string; observationEnd: string; evidence: string };
-const dimensionLabels: Record<string, string> = { external_risk: "外部风险", internal_performance: "内部履约", financial_credit: "财务信用", relationship_stability: "关联稳定" };
-const thresholdLabels: Record<string, string> = { major_litigation_amount: "重大诉讼金额", dishonesty_count: "失信记录数", operating_abnormal_count: "经营异常数", delivery_delay_count: "履约延期次数", invoice_match_rate: "发票匹配率", overdue_rate: "逾期率", contract_dispute_count: "合同争议数" };
 const statusLabels: Record<string, string> = { draft: "草稿", pending_review: "待审核", published: "已发布", rejected: "已驳回" };
 const riskMetricLabels: Record<RiskScreeningPolicyRule["metric"], string> = { normalized_score: "筛查标准分", completeness: "数据完整度", critical_indicator_count: "关键低分指标数", missing_count: "缺失指标数" };
 
@@ -26,6 +37,7 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
   const [governanceNotifications, setGovernanceNotifications] = useState<ModelGovernanceNotification[]>([]);
   const [outcomeImports, setOutcomeImports] = useState<ModelOutcomeImport[]>([]);
   const [monitoringSchedules, setMonitoringSchedules] = useState<ModelMonitoringSchedule[]>([]);
+  const [replayDatasets, setReplayDatasets] = useState<RuleCenterReplayDataset[]>([]);
   const [replaySnapshots, setReplaySnapshots] = useState<RuleCenterReplaySnapshot[]>([]);
   const [pipelines, setPipelines] = useState<DecisionPipelineDefinition[]>([]);
   const [scorecards, setScorecards] = useState<ScorecardAsset[]>([]);
@@ -66,12 +78,13 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
   const [comparisonSnapshotId, setComparisonSnapshotId] = useState("");
   const [championPipeline, setChampionPipeline] = useState("");
   const [challengerPipeline, setChallengerPipeline] = useState("");
-  const [evidenceValidDays, setEvidenceValidDays] = useState(30);
-  const [comparisonThresholds, setComparisonThresholds] = useState({ psi: 0.25, rating: 0.25, admission: 0.15, score: 10, segment: 15, ks: 0.05 });
+  const [comparisonNumbers, setComparisonNumbers] = useState(comparisonNumberDefaults);
+  const [requireLabeledEvidence, setRequireLabeledEvidence] = useState(false);
+  const comparisonAssessment = assessComparisonNumbers(comparisonNumbers);
   const [candidateVersion, setCandidateVersion] = useState("");
   const [changeReason, setChangeReason] = useState("");
-  const [weights, setWeights] = useState<Record<string, number>>({});
-  const [thresholds, setThresholds] = useState<Record<string, number>>({});
+  const [weights, setWeights] = useState<ModelWeightDraft>({});
+  const [thresholds, setThresholds] = useState<ModelThresholdDraft>({});
   const [rules, setRules] = useState<StrongRule[]>([]);
   const [indicatorPool, setIndicatorPool] = useState<EnterpriseRiskIndicator[]>([]);
   const [indicatorSelection, setIndicatorSelection] = useState<Record<string, { weight: number; enabled: boolean }>>({});
@@ -80,7 +93,8 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
   const [indicatorCategory, setIndicatorCategory] = useState("");
   const [reviewComment, setReviewComment] = useState("组合影响与规则边界已复核");
   const [supervisedRiskLevel, setSupervisedRiskLevel] = useState<"low" | "medium" | "high">("medium");
-  const [editingId, setEditingId] = useState("");
+  const [editingRecord, setEditingRecord] = useState<ModelChangeRecord | null>(null);
+  const editingId = editingRecord?.id ?? "";
   const [busy, setBusy] = useState("");
   const [loading, setLoading] = useState(true);
   const [monitoringOwner, setMonitoringOwner] = useState("模型验证组");
@@ -96,11 +110,18 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
   const [scheduleEnabled, setScheduleEnabled] = useState(true);
   const [scheduleNextRun, setScheduleNextRun] = useState(defaultNextRunValue());
   const [outcomeForm, setOutcomeForm] = useState({ externalId: `OBS-${Date.now()}`, counterpartyId: "cp_supplier_low_001", period: "2026Q2", score: 80, pd: 0.05, event: false, predictionAt: "2026-01-01", observationEnd: "2026-07-15", evidence: "待核验的业务系统到期结算状态与应收台账引用" });
+  const latestEditing = changes.find(item => item.id === editingId);
+  const editorValues: ModelCandidateEditorValues = { candidate_version: candidateVersion, change_reason: changeReason, weights, thresholds, strong_rules: rules, indicator_selection: serializeIndicatorSelection(indicatorSelection), risk_screening_policy: riskPolicy, scorecard_id: scorecardId, scorecard_validation_run_id: scorecardValidationRunId };
+  const editorDirty = Boolean(editingRecord && candidateEditorDirty(editorValues, candidateEditorValues(editingRecord, model)));
+  const editorStale = Boolean(editingRecord && (!latestEditing || editingRecord.row_version !== latestEditing.row_version));
+  const editorEditable = canManage && !busy && (!editingRecord || (latestEditing?.status === "draft" && !editorStale));
+  const editingBlocked = (change: ModelChangeRecord) => change.id === editingId && (editorDirty || editorStale);
+
 
   const reload = useCallback(async () => {
     setLoading(true);
     try {
-      const [changeRows, releaseRows, validationReport, monitoring, outcomeRows, issueRows, runRows, governanceNoticeRows, importRows, scheduleRows, poolResponse, snapshotRows, pipelineRows, scorecardRows, scorecardDevelopmentRows, riskCatalogResponse, riskPolicyRows, riskAcceptanceRows, unifiedRiskReviewRows, riskReacceptanceRows, reacceptanceQueueRows, dashboardResponse] = await Promise.all([api.modelChanges(modelKey), api.modelReleases(modelKey), api.modelValidation(modelKey), api.modelMonitoringSummary(modelKey), api.modelOutcomes(modelKey), api.monitoringIssues(modelKey), api.modelMonitoringRuns(modelKey), api.governanceNotifications(), api.outcomeImports(modelKey), api.monitoringSchedules(modelKey), api.indicatorPool(), api.ruleCenterReplaySnapshots(), api.decisionPipelines(), api.scorecards(), api.scorecardDevelopmentRuns(), api.modelRiskCatalog(), api.modelRiskPolicies(), api.modelRiskAcceptances(), api.modelRiskUnifiedReviewQueue(modelKey), api.modelRiskReacceptances(), api.modelRiskReacceptanceReviewQueue(), api.modelReleaseApprovalDashboard(modelKey).catch(() => null)]);
+      const [changeRows, releaseRows, validationReport, monitoring, outcomeRows, issueRows, runRows, governanceNoticeRows, importRows, scheduleRows, poolResponse, snapshotRows, pipelineRows, scorecardRows, scorecardDevelopmentRows, riskCatalogResponse, riskPolicyRows, riskAcceptanceRows, unifiedRiskReviewRows, riskReacceptanceRows, reacceptanceQueueRows, dashboardResponse, datasetRows] = await Promise.all([api.modelChanges(modelKey), api.modelReleases(modelKey), api.modelValidation(modelKey), api.modelMonitoringSummary(modelKey), api.modelOutcomes(modelKey), api.monitoringIssues(modelKey), api.modelMonitoringRuns(modelKey), api.governanceNotifications(), api.outcomeImports(modelKey), api.monitoringSchedules(modelKey), api.indicatorPool(), api.ruleCenterReplaySnapshots(), api.decisionPipelines(), api.scorecards(), api.scorecardDevelopmentRuns(), api.modelRiskCatalog(), api.modelRiskPolicies(), api.modelRiskAcceptances(), api.modelRiskUnifiedReviewQueue(modelKey), api.modelRiskReacceptances(), api.modelRiskReacceptanceReviewQueue(), api.modelReleaseApprovalDashboard(modelKey).catch(() => null), api.ruleCenterReplayDatasets()]);
       setChanges(changeRows);
       setReleases(releaseRows);
       setValidation(validationReport);
@@ -113,6 +134,7 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
       setMonitoringSchedules(scheduleRows);
       setIndicatorPool(poolResponse.indicators);
       setReplaySnapshots(snapshotRows);
+      setReplayDatasets(datasetRows);
       setPipelines(pipelineRows.filter((item) => item.is_active));
       setScorecards(scorecardRows);
       setScorecardValidationRuns(scorecardDevelopmentRows);
@@ -164,7 +186,10 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
   }, [modelKey, onNotice, reviewOwnership, reviewPriority, reviewQuery, reviewSource]);
 
   useEffect(() => { void reload(); }, [reload]);
-  useEffect(() => {
+  useEffect(() => { resetEditor(); }, [model]);
+
+  function resetEditor() {
+    setEditingRecord(null);
     setCandidateVersion(`${model.version}-NEXT`);
     setWeights({ ...model.weights });
     setThresholds({ ...model.thresholds });
@@ -174,7 +199,7 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
     setScorecardId(model.scorecard_binding?.scorecard_asset_id ?? "");
     setScorecardValidationRunId("");
     setChangeReason("");
-  }, [model]);
+  }
 
   function updateRiskPolicyLevel(level: ModelRiskCatalog["level"], patch: Partial<ModelRiskCatalog>) {
     setRiskPolicyDraft((items) => items.map((item) => item.level === level ? { ...item, ...patch } : item));
@@ -269,22 +294,31 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
   }
 
   async function createDraft() {
-    if (!changeReason.trim()) return onNotice({ kind: "error", text: "请填写不少于 5 个字的变更原因" });
+    if (!editorEditable) return onNotice({ kind: "error", text: "当前候选不可编辑，请核对记录状态与版本" });
+    if (editingRecord && !editorDirty) return;
+    if (changeReason.trim().length < 5) return onNotice({ kind: "error", text: "请填写不少于 5 个字的变更原因" });
+    const weightAssessment = assessModelWeightDraft(weights);
+    if (!weightAssessment.valid || !weightAssessment.weights) return onNotice({ kind: "error", text: weightAssessment.errors[0]?.message ?? "请补全有效模型权重后保存" });
+    const numericWeights = weightAssessment.weights;
+    const thresholdAssessment = assessModelThresholdDraft(thresholds, model.thresholds, model.threshold_definitions);
+    if (!thresholdAssessment.valid || !thresholdAssessment.thresholds) return onNotice({ kind: "error", text: thresholdAssessment.errors[0]?.message ?? "请补全有效模型阈值后保存" });
+    const numericThresholds = thresholdAssessment.thresholds;
     setBusy("create");
     try {
-      const editing = changes.find((item) => item.id === editingId);
+      const editing = editingRecord;
       const created = editing
-        ? await api.updateModelChange(editing.id, { expected_row_version: editing.row_version, change_reason: changeReason, weights, thresholds, strong_rules: rules, strategy_mapping: model.strategy_mapping, indicator_selection: serializeIndicatorSelection(indicatorSelection), risk_screening_policy: riskPolicy, scorecard_id: scorecardId || null, scorecard_validation_run_id: scorecardValidationRunId || null })
-        : await api.createModelChange({ template_key: modelKey, candidate_version: candidateVersion, change_reason: changeReason, weights, thresholds, strong_rules: rules, strategy_mapping: model.strategy_mapping, indicator_selection: serializeIndicatorSelection(indicatorSelection), risk_screening_policy: riskPolicy, scorecard_id: scorecardId || null, scorecard_validation_run_id: scorecardValidationRunId || null });
+        ? await api.updateModelChange(editing.id, { expected_row_version: editing.row_version, change_reason: changeReason, weights: numericWeights, thresholds: numericThresholds, strong_rules: rules, strategy_mapping: editing?.config.strategy_mapping ?? model.strategy_mapping, indicator_selection: serializeIndicatorSelection(indicatorSelection), risk_screening_policy: riskPolicy, scorecard_id: scorecardId || null, scorecard_validation_run_id: scorecardValidationRunId || null })
+        : await api.createModelChange({ template_key: modelKey, candidate_version: candidateVersion, change_reason: changeReason, weights: numericWeights, thresholds: numericThresholds, strong_rules: rules, strategy_mapping: model.strategy_mapping, indicator_selection: serializeIndicatorSelection(indicatorSelection), risk_screening_policy: riskPolicy, scorecard_id: scorecardId || null, scorecard_validation_run_id: scorecardValidationRunId || null });
+      editDraft(created);
+      setChanges(current => [created, ...current.filter(item => item.id !== created.id)]);
       await reload();
-      setEditingId("");
       onNotice({ kind: "success", text: `变更单 ${created.candidate_version} 已${editing ? "更新" : "创建"}，影响 ${created.impact.impacted_count}/${created.impact.sample_count} 个样本` });
     } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "变更单创建失败" }); }
     finally { setBusy(""); }
   }
 
   function editDraft(change: ModelChangeRecord) {
-    setEditingId(change.id);
+    setEditingRecord(change);
     setCandidateVersion(change.candidate_version);
     setChangeReason(change.change_reason);
     setWeights({ ...change.config.weights });
@@ -298,14 +332,18 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
   }
 
   async function submit(change: ModelChangeRecord) {
+    if (editingBlocked(change)) return onNotice({ kind: "error", text: "当前候选有未保存修改或记录已更新，请先核对并保存" });
     setBusy(change.id);
-    try { await api.submitModelChange(change.id, change.row_version); await reload(); onNotice({ kind: "success", text: `${change.candidate_version} 已提交风控审核` }); }
+    try { const submitted = await api.submitModelChange(change.id, change.row_version); if (change.id === editingId) editDraft(submitted); setChanges(current => current.map(item => item.id === submitted.id ? submitted : item)); await reload(); onNotice({ kind: "success", text: `${change.candidate_version} 已提交风控审核` }); }
     catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "提交审核失败" }); }
     finally { setBusy(""); }
   }
 
   async function runComparisonEvidence(change: ModelChangeRecord) {
+    if (editingBlocked(change)) return onNotice({ kind: "error", text: "当前候选有未保存修改或记录已更新，请先核对并保存" });
     if (!comparisonSnapshotId) return onNotice({ kind: "error", text: "请先选择不可变回放快照" });
+    const assessment = assessComparisonNumbers(comparisonNumbers);
+    if (!assessment.numbers) return onNotice({ kind: "error", text: assessment.errors.map(row => row.message).join(" ") });
     setBusy(`comparison-${change.id}`);
     try {
       const result = await api.runModelChangeComparisonEvidence(change.id, {
@@ -318,18 +356,14 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
         positive_admissions: ["reject", "禁入"],
         sample_limit: 500,
         max_execution_failure_rate: 0,
-        max_psi: comparisonThresholds.psi,
-        max_rating_change_rate: comparisonThresholds.rating,
-        max_admission_change_rate: comparisonThresholds.admission,
-        max_absolute_average_score_delta: comparisonThresholds.score,
-        max_segment_absolute_score_delta: comparisonThresholds.segment,
-        max_ks_drop: comparisonThresholds.ks,
-        require_labeled_evidence: false,
-        evidence_valid_days: evidenceValidDays,
+        ...assessment.numbers,
+        require_labeled_evidence: requireLabeledEvidence,
       });
+      if (change.id === editingId) editDraft(result);
+      setChanges(current => current.map(item => item.id === result.id ? result : item));
       await reload();
       const gate = result.comparison_evidence.gate;
-      onNotice({ kind: gate?.passed ? "success" : "error", text: gate?.passed ? "候选比较证据已通过并绑定" : `${gate?.summary ?? "比较门禁阻断"}，可进入限期例外复核` });
+      onNotice({ kind: gate?.passed ? "success" : "error", text: gate?.passed ? "候选比较证据已通过并绑定" : `${gate?.summary ?? "比较门禁阻断"}，已保留诊断证据，请核对样本和模型差异` });
     } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "候选比较运行失败" }); }
     finally { setBusy(""); }
   }
@@ -563,7 +597,7 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
     finally { setBusy(""); }
   }
 
-  const approvedScorecardValidations = scorecardValidationRuns.filter((run) => run.scorecard_asset_id === scorecardId && run.review_status === "approved" && run.integrity_valid && run.review_integrity_valid && run.report.validation_gate?.passed);
+  const approvedScorecardValidations = scorecardValidationRuns.filter((run) => run.scorecard_asset_id === scorecardId && run.report.schema_version === CURRENT_SCORECARD_REPORT_VERSION && run.review_status === "approved" && run.integrity_valid && run.review_integrity_valid && run.report.validation_gate?.passed);
   const canManageNotifications = currentRoles.some((role) => ["risk_manager", "model_admin", "integration_admin", "operations", "admin"].includes(role));
 
   return <section className="panel governance-panel">
@@ -576,14 +610,16 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
     <MonitoringClosurePanel summary={monitoringSummary} outcomes={outcomes} imports={outcomeImports} issues={monitoringIssues} runs={monitoringRuns} schedules={monitoringSchedules} notifications={governanceNotifications} changes={changes} canManage={canManage} canReview={canReview} busy={busy} owner={monitoringOwner} note={monitoringNote} monitoringPeriod={monitoringPeriod} batchPayload={batchPayload} importKey={importKey} importSource={importSource} importPeriod={importPeriod} importExpectedCount={importExpectedCount} scheduleCadence={scheduleCadence} scheduleTimezone={scheduleTimezone} scheduleEnabled={scheduleEnabled} scheduleNextRun={scheduleNextRun} outcomeForm={outcomeForm} onOwner={setMonitoringOwner} onNote={setMonitoringNote} onMonitoringPeriod={setMonitoringPeriod} onBatchPayload={setBatchPayload} onImportKey={setImportKey} onImportSource={setImportSource} onImportPeriod={setImportPeriod} onImportExpectedCount={setImportExpectedCount} onScheduleCadence={setScheduleCadence} onScheduleTimezone={setScheduleTimezone} onScheduleEnabled={setScheduleEnabled} onScheduleNextRun={setScheduleNextRun} onOutcomeForm={setOutcomeForm} onIngest={() => void ingestOutcome()} onIngestBatch={() => void ingestOutcomeBatch()} onSaveSchedule={() => void saveMonitoringSchedule()} onRunDueSchedules={() => void executeDueSchedules()} onVerifyOutcome={(outcome, decision) => void verifyOutcome(outcome, decision)} onScan={() => void scanMonitoringIssues()} onRun={() => void executeMonitoringRun()} onReadNotification={(notification) => void readGovernanceNotification(notification)} onLinkChange={(issue, changeId) => void linkIssueToChange(issue, changeId)} onAction={(issue, action) => void actOnMonitoringIssue(issue, action)} />
 
     {canManage && <div className="governance-editor">
-      <div className="governance-subhead"><div><strong>{editingId ? "编辑治理草稿" : "新建候选版本"}</strong><span>基于当前生效版本 {model.version}</span></div><button className="primary-button" disabled={busy === "create"} onClick={() => void createDraft()}>{busy === "create" ? "正在校验组合…" : editingId ? "保存并重新评估" : "创建治理草稿"}</button></div>
+      <div className="governance-subhead"><div><strong>{editingId ? "编辑治理草稿" : "新建候选版本"}</strong><span>基于固定基线 {editingRecord?.base_version ?? model.version}</span></div><div className="model-candidate-editor-actions"><button className="secondary" disabled={Boolean(busy)} title="开始新设计，将清空当前未保存修改" onClick={resetEditor}>新建候选</button>{editingRecord && <button className="secondary" disabled={Boolean(busy) || !latestEditing} title="将清空本地未保存修改并载入列表中的当前记录" onClick={() => latestEditing && editDraft(latestEditing)}>重新载入当前记录</button>}<button className="primary-button" disabled={!editorEditable || Boolean(editingRecord && !editorDirty)} onClick={() => void createDraft()}>{busy === "create" ? "正在校验组合…" : editingId ? "保存并重新评估" : "创建治理草稿"}</button></div></div>
+      <ModelCandidateEditorStatus selected={Boolean(editingRecord)} dirty={editorDirty} stale={editorStale} status={latestEditing?.status ?? editingRecord?.status} />
+      <fieldset className="model-candidate-fields" disabled={!editorEditable}>
       <div className="governance-form-row"><label><span>候选版本号</span><input disabled={Boolean(editingId)} value={candidateVersion} onChange={(event) => setCandidateVersion(event.target.value)} /></label><label className="wide"><span>变更原因</span><input value={changeReason} onChange={(event) => setChangeReason(event.target.value)} placeholder="说明业务依据、预期效果与风险边界" /></label></div>
       <div className="config-editor-grid">
-        <div><h3>维度权重</h3><div className="config-field-grid">{Object.entries(weights).map(([key, value]) => <label key={key}><span>{dimensionLabels[key] ?? key}</span><div><input type="number" min="0" max="1" step="0.01" value={value} onChange={(event) => setWeights({ ...weights, [key]: Number(event.target.value) })} /><small>{(value * 100).toFixed(0)}%</small></div></label>)}</div><p>当前合计：{(Object.values(weights).reduce((sum, value) => sum + value, 0) * 100).toFixed(1)}%</p></div>
-        <div><h3>评分阈值</h3><div className="config-field-grid thresholds">{Object.entries(thresholds).map(([key, value]) => <label key={key}><span>{thresholdLabels[key] ?? key}</span><input type="number" step={key.includes("rate") ? "0.01" : "1"} value={value} onChange={(event) => setThresholds({ ...thresholds, [key]: Number(event.target.value) })} /></label>)}</div></div>
+        <ModelWeightConfiguration method={model.native_scoring_method ?? (model.scoring_method?.code !== "governed_scorecard" ? model.scoring_method : undefined)} scorecardSelected={Boolean(scorecardId)} weights={weights} onChange={setWeights} />
+        <ModelThresholdConfiguration definitions={model.threshold_definitions} baseline={model.thresholds} thresholds={thresholds} rules={rules} scorecardSelected={Boolean(scorecardId)} onChange={setThresholds} />
       </div>
       <section className="model-scorecard-binding">
-        <header><div><span>GOVERNED SCORECARD</span><h3>评分卡执行绑定</h3><p>模型候选固定已发布评分卡版本和配置哈希；不选择时继续使用当前模型评分逻辑。</p></div><label><span>评分卡资产</span><select value={scorecardId} onChange={(event) => { setScorecardId(event.target.value); setScorecardValidationRunId(""); }}><option value="">不绑定（沿用现有评分逻辑）</option>{scorecards.map((asset) => <option key={asset.id} value={asset.id}>{asset.name} · v{asset.version}{asset.is_active ? " · 当前生效" : " · 历史版本"}</option>)}</select></label></header>
+        <header><div><span>GOVERNED SCORECARD</span><h3>评分卡执行绑定</h3><p>模型候选固定已发布评分卡版本和配置哈希；不选择时继续使用当前模型评分逻辑。</p></div><label><span>评分卡资产</span><select aria-label="评分卡资产" value={scorecardId} onChange={(event) => { setScorecardId(event.target.value); setScorecardValidationRunId(""); }}><option value="">不绑定（沿用现有评分逻辑）</option>{scorecards.map((asset) => <option key={asset.id} value={asset.id}>{asset.name} · v{asset.version}{asset.is_active ? " · 当前生效" : " · 历史版本"}</option>)}</select></label></header>
         {scorecardId && (() => { const asset = scorecards.find((item) => item.id === scorecardId); return asset ? <div className="model-scorecard-evidence"><div><span>固定资产</span><b>{asset.code} @ v{asset.version}</b></div><div><span>指标 / 分箱</span><b>{asset.config.indicators.length} / {asset.config.indicators.reduce((sum, item) => sum + item.bins.length, 0)}</b></div><div><span>业务刻度</span><b>{asset.config.score_scale.min} - {asset.config.score_scale.max}</b></div><div><span>配置哈希</span><code>{asset.config_hash.slice(0, 16)}</code></div></div> : null; })()}
         {scorecardId && <div className="model-scorecard-validation-picker"><label><span>已批准开发验证</span><select value={scorecardValidationRunId} onChange={(event) => setScorecardValidationRunId(event.target.value)}><option value="">请选择 PASS 且已独立批准的证据</option>{approvedScorecardValidations.map((run) => <option key={run.id} value={run.id}>{run.created_at ? new Date(run.created_at).toLocaleDateString("zh-CN") : "固定运行"} · {run.report.validation_gate?.summary} · {run.evidence_hash.slice(0, 10)}</option>)}</select></label><span className={scorecardValidationRunId ? "pass" : "blocked"}>{scorecardValidationRunId ? "开发验证证据已选择" : approvedScorecardValidations.length ? "提交前必须选择" : "当前评分卡没有可绑定的批准证据"}</span></div>}
       </section>
@@ -604,24 +640,21 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
           </div>
         </article>)}</div>
       </div>
+      </fieldset>
     </div>}
 
     {canManage && <section className="comparison-evidence-console">
       <div className="governance-subhead"><div><strong>Champion / Challenger 发布证据</strong><span>固定基线、候选配置、快照和管线版本</span></div><small>运行后绑定至对应草稿</small></div>
       <div className="comparison-evidence-fields">
-        <label><span>不可变数据快照</span><select value={comparisonSnapshotId} onChange={(event) => setComparisonSnapshotId(event.target.value)}><option value="">请选择快照</option>{replaySnapshots.map((item) => <option key={item.id} value={item.id}>v{item.version} · {item.as_of_date} · {item.sample_count} 条</option>)}</select></label>
+        <label><span>不可变数据快照</span><select value={comparisonSnapshotId} onChange={(event) => setComparisonSnapshotId(event.target.value)}><option value="">请选择快照</option>{replaySnapshots.map((item) => <option key={item.id} value={item.id}>{snapshotOptionLabel(item, replayDatasets)}</option>)}</select></label>
         <label><span>Champion 管线</span><select value={championPipeline} onChange={(event) => setChampionPipeline(event.target.value)}><option value="">沿用模型固定管线</option>{pipelines.map((item) => <option key={item.id} value={item.code}>{item.code} · v{item.version}</option>)}</select></label>
         <label><span>Challenger 管线</span><select value={challengerPipeline} onChange={(event) => setChallengerPipeline(event.target.value)}><option value="">沿用候选固定管线</option>{pipelines.map((item) => <option key={item.id} value={item.code}>{item.code} · v{item.version}</option>)}</select></label>
-        <label><span>证据有效天数</span><input type="number" min="1" max="180" value={evidenceValidDays} onChange={(event) => setEvidenceValidDays(Number(event.target.value))} /></label>
+
       </div>
-      <div className="comparison-threshold-grid">
-        <label><span>PSI 上限</span><input type="number" min="0" step="0.01" value={comparisonThresholds.psi} onChange={(event) => setComparisonThresholds({ ...comparisonThresholds, psi: Number(event.target.value) })} /></label>
-        <label><span>评级变化率</span><input type="number" min="0" max="1" step="0.01" value={comparisonThresholds.rating} onChange={(event) => setComparisonThresholds({ ...comparisonThresholds, rating: Number(event.target.value) })} /></label>
-        <label><span>准入变化率</span><input type="number" min="0" max="1" step="0.01" value={comparisonThresholds.admission} onChange={(event) => setComparisonThresholds({ ...comparisonThresholds, admission: Number(event.target.value) })} /></label>
-        <label><span>平均分绝对差</span><input type="number" min="0" step="1" value={comparisonThresholds.score} onChange={(event) => setComparisonThresholds({ ...comparisonThresholds, score: Number(event.target.value) })} /></label>
-        <label><span>分群分差上限</span><input type="number" min="0" step="1" value={comparisonThresholds.segment} onChange={(event) => setComparisonThresholds({ ...comparisonThresholds, segment: Number(event.target.value) })} /></label>
-        <label><span>KS 下降上限</span><input type="number" min="0" max="1" step="0.01" value={comparisonThresholds.ks} onChange={(event) => setComparisonThresholds({ ...comparisonThresholds, ks: Number(event.target.value) })} /></label>
-      </div>
+      <ModelComparisonSnapshot id={comparisonSnapshotId} snapshots={replaySnapshots} datasets={replayDatasets} />
+      <ModelComparisonParameters draft={comparisonNumbers} onChange={setComparisonNumbers} disabled={Boolean(busy)} />
+      <label><input type="checkbox" checked={requireLabeledEvidence} disabled={Boolean(busy)} onChange={event => setRequireLabeledEvidence(event.target.checked)} />要求有标签监督证据</label>
+      <p>未要求标签时可固化非监督比较，但不能把评分分布稳定性当作预测效果证明。执行失败率上限固定为0，分群字段为 counterparty_type；最多使用500条样本。</p>
     </section>}
 
     <TenantRolloutPanel modelKey={modelKey} canManage={canManage} canReview={canReview} onNotice={onNotice} />
@@ -648,10 +681,10 @@ export default function ModelGovernancePanel({ model, modelKey, currentSubject, 
             <CalibrationEvidenceSummary change={change} />
             <ScorecardBindingSummary change={change} />
             <ScorecardValidationEvidenceSummary change={change} />
-            <ComparisonEvidenceSummary change={change} />
+            <ModelComparisonEvidenceSummary evidence={change.comparison_evidence} />
             <SupervisedValidationSummary change={change} attachments={validationAttachments[change.id] ?? []} onDownload={(item) => void downloadValidationAttachment(item)} />
             <footer><span>{change.created_by_name} · {formatTime(change.created_at)}</span><div>
-              {canManage && change.status === "draft" && <><button className="secondary" disabled={Boolean(busy)} onClick={() => editDraft(change)}>编辑</button><button className="secondary" disabled={Boolean(busy) || !comparisonSnapshotId || !calibrationReady} onClick={() => void runComparisonEvidence(change)}>{busy === `comparison-${change.id}` ? "比较运行中…" : evidence.comparison_run_id ? "重新运行比较" : "运行候选比较"}</button><button disabled={Boolean(busy) || change.validation.model_risk?.release_gate.passed === false || !evidenceReady || !scorecardValidationReady || !calibrationReady || !supervisedReady} title={!supervisedReady ? "监督验证尚未获得独立意见" : !calibrationReady ? "校准来源证据已失效" : !scorecardValidationReady ? "缺少与固定评分卡匹配的已批准 PASS 验证证据" : !evidenceReady ? "缺少有效的候选比较证据" : change.validation.model_risk?.release_gate.summary} onClick={() => void submit(change)}>提交审核</button></>}
+              {canManage && change.status === "draft" && <><button className="secondary" disabled={Boolean(busy) || Boolean(editingRecord && editorDirty)} onClick={() => editDraft(change)}>编辑</button><button className="secondary" disabled={Boolean(busy) || !comparisonSnapshotId || !comparisonAssessment.numbers || !calibrationReady || editingBlocked(change)} onClick={() => void runComparisonEvidence(change)}>{busy === `comparison-${change.id}` ? "比较运行中…" : evidence.comparison_run_id ? "重新运行比较" : "运行候选比较"}</button><button disabled={Boolean(busy) || editingBlocked(change) || change.validation.model_risk?.release_gate.passed === false || !evidenceReady || !scorecardValidationReady || !calibrationReady || !supervisedReady} title={editingBlocked(change) ? "先保存当前候选修改并重新生成证据" : !supervisedReady ? "监督验证尚未获得独立意见" : !calibrationReady ? "校准来源证据已失效" : !scorecardValidationReady ? "缺少与固定评分卡匹配的已批准 PASS 验证证据" : !evidenceReady ? "缺少有效的候选比较证据" : change.validation.model_risk?.release_gate.summary} onClick={() => void submit(change)}>提交审核</button></>}
               {canManage && change.status === "draft" && supervisedEvidence.evaluation_id && <label className="attachment-upload"><span>上传验证附件</span><input type="file" disabled={Boolean(busy)} onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadValidationAttachment(change.id, file); event.currentTarget.value = ""; }} /></label>}
               {canReview && supervisedEvidence.evaluation_id && supervisedEvidence.independent_validation?.status === "pending" && change.status === "draft" && <><select value={supervisedRiskLevel} onChange={(event) => setSupervisedRiskLevel(event.target.value as typeof supervisedRiskLevel)} aria-label="监督验证风险等级"><option value="low">低风险</option><option value="medium">中风险</option><option value="high">高风险</option></select><button className="reject" disabled={Boolean(busy)} onClick={() => void reviewSupervised(change, "reject")}>驳回监督意见</button><button disabled={Boolean(busy)} onClick={() => void reviewSupervised(change, "approve")}>{busy === `supervised-review-${change.id}` ? "复核中…" : "批准独立验证"}</button></>}
               {canReview && change.status === "pending_review" && <><button className="reject" disabled={Boolean(busy)} onClick={() => void review(change, "reject")}>驳回</button><button disabled={Boolean(busy) || !supervisedReady || change.validation.model_risk?.release_gate.passed === false || !evidenceReady || !scorecardValidationReady || !calibrationReady} title={!supervisedReady ? "监督验证尚未获得独立意见" : !calibrationReady ? "校准来源证据已失效" : !scorecardValidationReady ? "评分卡开发验证证据已失效" : !evidenceReady ? "比较证据无效、过期或尚未完成例外复核" : currentGate?.summary} onClick={() => void review(change, "publish")}>审核发布</button></>}
@@ -831,21 +864,6 @@ function ScorecardValidationEvidenceSummary({ change }: { change: ModelChangeRec
   </div>;
 }
 
-
-function ComparisonEvidenceSummary({ change }: { change: ModelChangeRecord }) {
-  const evidence = change.comparison_evidence;
-  if (!evidence.comparison_run_id) return <div className="comparison-evidence-summary missing"><strong>候选比较证据待生成</strong><span>提交前必须固定基线、候选配置、快照与管线版本。</span></div>;
-  const gate = evidence.current_gate ?? evidence.gate;
-  const effectiveStatus = evidence.current_effective_status ?? evidence.effective_status;
-  const effectiveLabels: Record<string, string> = { passed: "可发布", blocked: "门禁阻断", exception_pending: "例外待复核", exception_approved: "限期例外有效", invalid: "证据失效" };
-  return <div className={`comparison-evidence-summary ${effectiveStatus ?? "invalid"}`}>
-    <div><span>原始比较门禁</span><strong>{gate?.passed ? "通过" : "失败"}</strong><small>{gate?.summary}</small></div>
-    <div><span>当前处置状态</span><strong>{effectiveLabels[effectiveStatus ?? "invalid"]}</strong><small>{evidence.latest_exception?.reviewed_by_name ? `独立复核：${evidence.latest_exception.reviewed_by_name}` : "未使用治理例外"}</small></div>
-    <div><span>固定版本</span><strong>{evidence.champion_model_version} → {evidence.challenger_model_version}</strong><small>{evidence.evidence_level === "labeled" ? "有标签监督证据" : "无标签，降级为非监督证据"}</small></div>
-    <div><span>有效期 / 证据哈希</span><strong>{evidence.valid_until}</strong><code>{evidence.comparison_evidence_hash?.slice(0, 12)}</code></div>
-    {evidence.current_error && <p>{evidence.current_error}</p>}
-  </div>;
-}
 
 
 function serializeIndicatorSelection(selection: Record<string, { weight: number; enabled: boolean }>) {

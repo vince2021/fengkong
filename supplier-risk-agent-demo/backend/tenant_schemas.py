@@ -50,6 +50,34 @@ class TenantStatusUpdate(BaseModel):
     reason: ChangeReason
 
 
+DecisionScenario = Literal["supplier_admission", "enterprise_rating", "credit_limit", "payment_term"]
+DecisionInputQualityMode = Literal["observe", "required"]
+
+
+class DecisionInputQualityPolicyUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    default_mode: DecisionInputQualityMode
+    scenario_modes: dict[DecisionScenario, DecisionInputQualityMode] = Field(default_factory=dict)
+    expected_row_version: int = Field(ge=1)
+    reason: ChangeReason
+
+
+class DecisionInputPolicyChangeReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_row_version: int = Field(ge=1)
+    decision: Literal["approve", "reject"]
+    comment: ChangeReason
+
+
+class DecisionInputPolicyChangeCancel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_row_version: int = Field(ge=1)
+    reason: ChangeReason
+
+
 class TenantMembershipCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -161,6 +189,9 @@ class TenantView(BaseModel):
     deployment_mode: str
     status: str
     data_region: str
+    decision_input_policy: dict
+    decision_input_policy_hash: str
+    decision_input_policy_version: int
     membership_count: int
     api_client_count: int
     row_version: int

@@ -3,7 +3,13 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
+
+from backend.scorecard_input_contract import ScorecardInputContract
+from rating.scorecard_validation_thresholds import normalized_validation_thresholds
+from rating.scorecard_development_parameters import normalized_development_numbers
+from rating.scorecard_exclusions import normalized_exclusion_rules
+from rating.credit_inputs import credit_amount
 
 
 class RatingRequest(BaseModel):
@@ -52,6 +58,15 @@ class DecisionRequestMetadata(BaseModel):
     scenario: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] = "enterprise_credit"
 
 
+class DecisionInputEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    counterparty_import_batch_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=8, max_length=64)
+    ] | None = None
+    require_quality_evidence: bool = False
+
+
 class DecisionExecuteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -60,6 +75,7 @@ class DecisionExecuteRequest(BaseModel):
     input: dict[str, Any] | None = None
     assets: DecisionAssetSelection = Field(default_factory=DecisionAssetSelection)
     metadata: DecisionRequestMetadata = Field(default_factory=DecisionRequestMetadata)
+    input_evidence: DecisionInputEvidence = Field(default_factory=DecisionInputEvidence)
 
     @model_validator(mode="after")
     def validate_input_source(self):
@@ -87,6 +103,12 @@ class DecisionJobCallback(BaseModel):
         if any(status < 100 or status > 599 for status in self.simulate_status_sequence):
             raise ValueError("模拟状态码必须在 100 到 599 之间")
         return self
+
+
+class DecisionJobRecover(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_generation: int = Field(ge=1, strict=True)
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=500)]
 
 
 class DecisionJobCreate(BaseModel):
@@ -122,9 +144,17 @@ class DecisionFieldMappingPreview(BaseModel):
     mappings: list[DecisionFieldMappingItem] = Field(min_length=1, max_length=500)
 
 
+class ModelImpactBaseline(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    schema_version: Literal["model-impact-baseline-v1"]
+    input_hash: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{64}$")]
+    asset_resolution_hash: Annotated[str, StringConstraints(strict=True, pattern=r"^[0-9a-f]{64}$")]
+
+
 class ModelImpactRequest(RatingRequest):
     field_path: str
-    new_value: float | int
+    new_value: Annotated[float, Field(strict=True, allow_inf_nan=False)]
+    baseline: ModelImpactBaseline | None = None
 
 
 class PortfolioRatingBatchCreate(BaseModel):
@@ -139,15 +169,18 @@ class ModelIndicatorSelection(BaseModel):
     enabled: bool = True
 
 
+ScorecardNumber = Annotated[float, Field(strict=True)]
+
+
 class ScorecardBin(BaseModel):
     kind: Literal["range", "category", "missing"]
     label: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
-    score: float
-    woe: float | None = None
-    lower: float | None = None
-    upper: float | None = None
-    lower_inclusive: bool = True
-    upper_inclusive: bool = False
+    score: ScorecardNumber
+    woe: ScorecardNumber | None = None
+    lower: ScorecardNumber | None = None
+    upper: ScorecardNumber | None = None
+    lower_inclusive: Annotated[bool, Field(strict=True)] = True
+    upper_inclusive: Annotated[bool, Field(strict=True)] = False
     values: list[str] | None = Field(default=None, max_length=200)
 
 
@@ -157,15 +190,23 @@ class ScorecardIndicatorBinding(BaseModel):
     indicator_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
     field_path: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
     data_type: Literal["numeric", "categorical", "boolean"]
-    weight: float = Field(gt=0, le=1000)
+    weight: ScorecardNumber
     bins: list[ScorecardBin] = Field(min_length=2, max_length=200)
+    input_contract: ScorecardInputContract | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_contract(self, handler):
+        result = handler(self)
+        if self.input_contract is None:
+            result.pop("input_contract", None)
+        return result
 
 
 class ScorecardDefinitionPayload(BaseModel):
     code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=128, pattern=r"^[A-Za-z][A-Za-z0-9_.-]*$")]
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=256)]
     description: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=2000)]
-    score_scale: dict[str, float | bool]
+    score_scale: dict[str, ScorecardNumber | Annotated[bool, Field(strict=True)]]
     indicators: list[ScorecardIndicatorBinding] = Field(min_length=1, max_length=250)
 
 
@@ -187,6 +228,15 @@ class ScorecardChangeReview(BaseModel):
 
 
 class ScorecardDevelopmentExclusionRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_exclusion_contract(cls, value):
+        if isinstance(value, cls):
+            value = value.model_dump()
+        return normalized_exclusion_rules([value])[0]
+
     field_path: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
     operator: Literal["equals", "not_equals", "in", "is_missing", "not_missing"]
     value: Any = None
@@ -194,6 +244,15 @@ class ScorecardDevelopmentExclusionRule(BaseModel):
 
 
 class ScorecardValidationThresholds(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_threshold_contract(cls, value):
+        if isinstance(value, cls):
+            value = value.model_dump()
+        return normalized_validation_thresholds(value)
+
     require_validation_snapshot: bool = True
     require_oot_snapshot: bool = True
     require_probability_evidence: bool = False
@@ -254,7 +313,25 @@ class ScorecardMonitoringSlaPolicyUpdate(ScorecardMonitoringSlaPolicyCreate):
     expected_row_version: int = Field(ge=1)
 
 
-class ScorecardDevelopmentRunCreate(BaseModel):
+class ScorecardDevelopmentNumbers(BaseModel):
+    min_segment_sample_count: int = Field(default=30, strict=True, ge=2, le=5000)
+    classification_threshold: float = Field(default=0.5, strict=True, ge=0, le=1)
+    performance_window_days: int = Field(default=180, strict=True, ge=1, le=3650)
+    maturity_days: int = Field(default=90, strict=True, ge=0, le=3650)
+    min_sample_count: int = Field(default=100, strict=True, ge=1, le=5000)
+    min_event_count: int = Field(default=20, strict=True, ge=1, le=5000)
+    min_non_event_count: int = Field(default=20, strict=True, ge=1, le=5000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_development_number_contract(cls, value):
+        if isinstance(value, cls):
+            value = value.model_dump()
+        numbers = normalized_development_numbers(value)
+        return {**value, **numbers}
+
+
+class ScorecardDevelopmentPreflightRequest(ScorecardDevelopmentNumbers):
     scorecard_asset_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)]
     validation_policy_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)] | None = None
     dataset_snapshot_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)]
@@ -262,20 +339,18 @@ class ScorecardDevelopmentRunCreate(BaseModel):
     oot_snapshot_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)] | None = None
     subject_id_field: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)] = "id"
     predicted_probability_field: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)] | None = None
+    cohort_date_field: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)] | None = None
     segment_fields: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]] = Field(default_factory=list, max_length=10)
     sensitive_attribute_fields: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]] = Field(default_factory=list, max_length=10)
-    min_segment_sample_count: int = Field(default=30, ge=2, le=5000)
-    classification_threshold: float = Field(default=0.5, ge=0, le=1)
     validation_thresholds: ScorecardValidationThresholds = Field(default_factory=ScorecardValidationThresholds)
     positive_labels: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]] = Field(min_length=1, max_length=20)
     observation_start: date | None = None
     observation_end: date | None = None
-    performance_window_days: int = Field(default=180, ge=1, le=3650)
-    maturity_days: int = Field(default=90, ge=0, le=3650)
-    min_sample_count: int = Field(default=100, ge=1, le=5000)
-    min_event_count: int = Field(default=20, ge=1, le=5000)
-    min_non_event_count: int = Field(default=20, ge=1, le=5000)
     exclusion_rules: list[ScorecardDevelopmentExclusionRule] = Field(default_factory=list, max_length=50)
+
+
+class ScorecardDevelopmentRunCreate(ScorecardDevelopmentPreflightRequest):
+    expected_preflight_hash: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")] | None = None
 
 
 class CreditCalibrationCandidate(BaseModel):
@@ -346,19 +421,13 @@ class ScorecardDevelopmentRunReview(BaseModel):
     comment: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=1000)]
 
 
-class ScorecardMonitoringRunConfig(BaseModel):
+class ScorecardMonitoringRunConfig(ScorecardDevelopmentNumbers):
     subject_id_field: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)] = "id"
     predicted_probability_field: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)] | None = None
+    cohort_date_field: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)] | None = None
     segment_fields: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]] = Field(default_factory=list, max_length=10)
     sensitive_attribute_fields: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]] = Field(default_factory=list, max_length=10)
-    min_segment_sample_count: int = Field(default=30, ge=2, le=5000)
-    classification_threshold: float = Field(default=0.5, ge=0, le=1)
     positive_labels: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]] = Field(min_length=1, max_length=20)
-    performance_window_days: int = Field(default=180, ge=1, le=3650)
-    maturity_days: int = Field(default=90, ge=0, le=3650)
-    min_sample_count: int = Field(default=100, ge=1, le=5000)
-    min_event_count: int = Field(default=20, ge=1, le=5000)
-    min_non_event_count: int = Field(default=20, ge=1, le=5000)
     exclusion_rules: list[ScorecardDevelopmentExclusionRule] = Field(default_factory=list, max_length=50)
 
 
@@ -469,12 +538,18 @@ class RiskScreeningPolicy(BaseModel):
     rules: list[RiskScreeningPolicyRule] = Field(min_length=1, max_length=50)
 
 
+# Preserve the request's numeric type. Finite/range/sum checks run in the
+# shared domain validator, which returns a JSON-safe diagnostic for NaN/Inf.
+ModelWeight = Annotated[float, Field(strict=True)]
+ModelThreshold = Annotated[float, Field(strict=True)]
+
+
 class ModelChangeCreate(BaseModel):
     template_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=64)]
     candidate_version: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=128)]
     change_reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=1000)]
-    weights: dict[str, float]
-    thresholds: dict[str, float]
+    weights: dict[str, ModelWeight]
+    thresholds: dict[str, ModelThreshold]
     strong_rules: list[dict[str, Any]]
     strategy_mapping: list[dict[str, Any]] | None = None
     indicator_selection: list[ModelIndicatorSelection] | None = Field(default=None, max_length=250)
@@ -489,8 +564,8 @@ class VersionedActionRequest(BaseModel):
 
 class ModelChangeUpdate(VersionedActionRequest):
     change_reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=1000)]
-    weights: dict[str, float]
-    thresholds: dict[str, float]
+    weights: dict[str, ModelWeight]
+    thresholds: dict[str, ModelThreshold]
     strong_rules: list[dict[str, Any]]
     strategy_mapping: list[dict[str, Any]] | None = None
     indicator_selection: list[ModelIndicatorSelection] | None = Field(default=None, max_length=250)
@@ -694,6 +769,13 @@ class TenantNotificationChannelUpdate(TenantNotificationChannelConfig, Versioned
     pass
 
 
+class TenantNotificationChannelRotateSecret(VersionedActionRequest):
+    model_config = ConfigDict(extra="forbid")
+
+    secret_reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=7, max_length=256)]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=1000)]
+
+
 class TenantNotificationDispatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -837,18 +919,32 @@ class MonitoringRevalidationReviewRequest(VersionedActionRequest):
     conclusion: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=2000)]
 
 
+def _positive_credit_amount(value: float) -> float:
+    credit_amount(value, "金额")
+    return value
+
+
+def _nonnegative_credit_amount(value: float) -> float:
+    credit_amount(value, "金额", allow_zero=True)
+    return value
+
+
+PositiveCreditAmount = Annotated[float, Field(strict=True, allow_inf_nan=False, gt=0), AfterValidator(_positive_credit_amount)]
+NonnegativeCreditAmount = Annotated[float, Field(strict=True, allow_inf_nan=False, ge=0), AfterValidator(_nonnegative_credit_amount)]
+
+
 class CreditUsageRequest(BaseModel):
     transaction_ref: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=128)]
     transaction_type: Literal["drawdown", "repayment"]
-    amount: float = Field(gt=0)
-    expected_row_version: int = Field(ge=1)
+    amount: PositiveCreditAmount
+    expected_row_version: int = Field(ge=1, strict=True)
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1000)]
 
 
 class PostCreditReviewRequest(BaseModel):
-    expected_row_version: int = Field(ge=1)
+    expected_row_version: int = Field(ge=1, strict=True)
     rating: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
-    next_review_days: int = Field(ge=1, le=365)
+    next_review_days: int = Field(ge=1, le=365, strict=True)
     conclusion: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1000)]
 
 
@@ -864,47 +960,48 @@ class RiskEventCreate(BaseModel):
 
 
 class FacilityControlRequest(BaseModel):
-    expected_row_version: int = Field(ge=1)
+    expected_row_version: int = Field(ge=1, strict=True)
     action: Literal["freeze", "unfreeze", "reduce_limit", "close"]
-    target_limit: float | None = Field(default=None, ge=0)
+    target_limit: NonnegativeCreditAmount | None = None
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1000)]
 
 
 class FacilityControlConditionCompleteRequest(BaseModel):
-    expected_row_version: int = Field(ge=1)
+    expected_row_version: int = Field(ge=1, strict=True)
     conclusion: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=1000)]
 
 
 class FacilityControlExtensionCreateRequest(BaseModel):
-    expected_condition_version: int = Field(ge=1)
-    extension_days: int = Field(ge=1, le=30)
+    expected_condition_version: int = Field(ge=1, strict=True)
+    extension_days: int = Field(ge=1, le=30, strict=True)
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=1000)]
 
 
 class FacilityControlExtensionReviewRequest(BaseModel):
-    expected_extension_version: int = Field(ge=1)
-    expected_condition_version: int = Field(ge=1)
+    expected_extension_version: int = Field(ge=1, strict=True)
+    expected_condition_version: int = Field(ge=1, strict=True)
     decision: Literal["approve", "reject"]
     comment: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=1000)]
 
 
 class FacilityRenewalRequest(BaseModel):
-    expected_row_version: int = Field(ge=1)
-    requested_limit: float = Field(gt=0)
-    requested_term_days: int = Field(ge=0, le=365)
+    expected_row_version: int = Field(ge=1, strict=True)
+    requested_limit: PositiveCreditAmount
+    requested_term_days: int = Field(ge=0, le=365, strict=True)
     renewal_reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1000)]
 
 
 class AlertDispositionRequest(BaseModel):
-    expected_alert_version: int = Field(ge=1)
-    expected_facility_version: int = Field(ge=1)
+    expected_alert_version: int = Field(ge=1, strict=True)
+    expected_facility_version: int = Field(ge=1, strict=True)
     action: Literal["monitor", "freeze", "reduce_limit", "close"]
-    target_limit: float | None = Field(default=None, ge=0)
+    target_limit: NonnegativeCreditAmount | None = None
     conclusion: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1000)]
 
 
 class ApprovalCaseCreate(BaseModel):
     counterparty_id: str
+    decision_request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = None
 
 
 class CreditReportCreate(BaseModel):
@@ -959,16 +1056,16 @@ class EnterpriseIndicatorObservationReview(BaseModel):
 
 class ApprovalAdvanceRequest(BaseModel):
     payload: dict[str, Any]
-    expected_row_version: int = Field(ge=1)
+    expected_row_version: int = Field(ge=1, strict=True)
 
 
 class ApprovalAutomateRequest(BaseModel):
-    expected_row_version: int = Field(ge=1)
+    expected_row_version: int = Field(ge=1, strict=True)
     template_key: str | None = None
 
 
 class RenewalRiskReviewRequest(BaseModel):
-    expected_row_version: int = Field(ge=1)
+    expected_row_version: int = Field(ge=1, strict=True)
     conclusion: Literal["cleared", "controls_required", "decline_recommended"]
     review_note: Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=2000)]
     control_measures: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=300)]] = Field(default_factory=list, max_length=8)
@@ -977,7 +1074,7 @@ class RenewalRiskReviewRequest(BaseModel):
 class ApprovalActionRequest(BaseModel):
     action: Literal["return_for_supplement", "reject", "withdraw", "comment"]
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1000)]
-    expected_row_version: int = Field(ge=1)
+    expected_row_version: int = Field(ge=1, strict=True)
     required_document_types: list[str] = Field(default_factory=list, max_length=5)
 
 
@@ -985,7 +1082,7 @@ class ApprovalSignoffRequest(BaseModel):
     slot_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=64)]
     decision: Literal["approve", "reject"]
     comment: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=1000)]
-    expected_row_version: int = Field(ge=1)
+    expected_row_version: int = Field(ge=1, strict=True)
 
 
 class AuthorityPolicySlot(BaseModel):
@@ -1247,6 +1344,35 @@ class RuleCenterReplayDatasetCreate(BaseModel):
     ]
 
 
+class ReplayLabelEvidence(BaseModel):
+    """Immutable provenance declaration for labels carried by a replay snapshot.
+
+    A label value alone does not prove that it is a customer outcome.  The
+    declaration records where the label came from, when it was generated and
+    which event definition gives the positive/negative meaning.  Customer
+    confirmation is intentionally explicit and cannot be inferred from a
+    quality-import binding.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["label-evidence-v1"] = "label-evidence-v1"
+    provenance: Literal[
+        "customer_confirmed", "customer_system", "internal_derived", "synthetic", "unknown"
+    ]
+    source_reference: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=3, max_length=2000)
+    ]
+    generated_at: date
+    event_definition_reference: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=3, max_length=2000)
+    ]
+    confirmed_at: date | None = None
+    confirmed_by: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=256)
+    ] | None = None
+
+
 class RuleCenterReplaySnapshotImport(BaseModel):
     source_name: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)
@@ -1262,6 +1388,10 @@ class RuleCenterReplaySnapshotImport(BaseModel):
     field_mapping: dict[str, str] = Field(default_factory=dict)
     label_field: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)] | None = None
     observed_at_field: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)] | None = None
+    counterparty_import_batch_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=36)] | None = None
+    validation_purpose: Literal["development_replay", "customer_validation"] = "development_replay"
+    business_definition_reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=2000)] | None = None
+    label_evidence: ReplayLabelEvidence | None = None
     records: list[dict[str, Any]] = Field(min_length=1, max_length=5000)
 
 
@@ -1300,6 +1430,7 @@ class RuleCenterReplayComparisonCreate(BaseModel):
     max_segment_absolute_score_delta: float = Field(default=15, ge=0, le=100)
     max_ks_drop: float = Field(default=0.05, ge=0, le=1)
     require_labeled_evidence: bool = False
+    require_quality_evidence: bool = False
 
 
 class ModelChangeComparisonEvidenceRun(VersionedActionRequest):

@@ -1,13 +1,26 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { api } from "./api";
-import type { ApprovalCase, Counterparty, DocumentRecord, SalesDemoChampionChallenger, SalesDemoDistribution, SalesDemoOverview, SalesDemoPostCreditAlert, SalesDemoRun, SalesDemoValueDashboard } from "./types";
+import { useSalesDemoResource } from "./useSalesDemoResource";
+import SalesDemoTrialHandoff from "./SalesDemoTrialHandoff";
+import type { ApprovalCase, Counterparty, DocumentRecord, SalesDemoDistribution, SalesDemoRun, SalesDemoValueDashboard } from "./types";
 
 type PageKey = "overview" | "counterparties" | "approvals" | "indicators" | "models" | "rules" | "sandbox" | "documents" | "operations" | "facilities";
 type Notice = { kind: "error" | "success"; text: string };
 type ShowcaseKey = "comparison" | "post-credit";
+type OperatingOverview = {
+  mode: "live" | "fixed_demo";
+  managed: number;
+  exposure: number;
+  highRisk: number;
+  processing: number;
+  overdue: number;
+  documents: number;
+};
 
 type Props = {
+  tenantId: string;
+  onOpenAnalysis?: (counterpartyId: string, modelKey: string) => void;
   counterparties: Counterparty[];
   cases: ApprovalCase[];
   documents: DocumentRecord[];
@@ -36,53 +49,74 @@ const roleDestinations: Record<string, { page: PageKey; label: string; hint: str
   "dev-admin": { page: "indicators", label: "进入平台治理", hint: "管理指标、模型、规则和权限边界" },
 };
 
-export default function SalesDemoHome({ counterparties, cases, documents, identity, canViewDemo, onNavigate, onNotice }: Props) {
-  const [overview, setOverview] = useState<SalesDemoOverview | null>(null);
-  const [valueDashboard, setValueDashboard] = useState<SalesDemoValueDashboard | null>(null);
-  const [comparison, setComparison] = useState<SalesDemoChampionChallenger | null>(null);
-  const [postCreditAlert, setPostCreditAlert] = useState<SalesDemoPostCreditAlert | null>(null);
-  const [run, setRun] = useState<SalesDemoRun | null>(null);
-  const [loading, setLoading] = useState(canViewDemo);
-  const [runningKey, setRunningKey] = useState<string | null>(null);
-  const [exporting, setExporting] = useState(false);
-  const [exportingPackage, setExportingPackage] = useState(false);
-  const [showcase, setShowcase] = useState<ShowcaseKey>("comparison");
-  const roleDestination = roleDestinations[identity.token] ?? roleDestinations["dev-manager"];
-  const operational = useMemo(() => ({
+export function buildOperatingOverview(
+  counterparties: Counterparty[],
+  cases: ApprovalCase[],
+  documents: DocumentRecord[],
+  dashboard: SalesDemoValueDashboard | null,
+): OperatingOverview {
+  const hasLiveBusinessData = counterparties.length > 0 || cases.length > 0 || documents.length > 0;
+  if (!hasLiveBusinessData && dashboard) {
+    const highRisk = dashboard.distributions.rating
+      .filter((item) => ["B", "C", "D"].includes(item.label))
+      .reduce((sum, item) => sum + item.count, 0);
+    return {
+      mode: "fixed_demo",
+      managed: dashboard.metrics.source_counterparty_count,
+      exposure: dashboard.metrics.total_suggested_limit,
+      highRisk,
+      processing: Math.round(dashboard.metrics.fixed_case_count * dashboard.metrics.manual_review_rate),
+      overdue: 0,
+      documents: 0,
+    };
+  }
+  return {
+    mode: "live",
+    managed: counterparties.length,
     processing: cases.filter((item) => ["处理中", "待补件"].includes(item.status)).length,
     overdue: cases.filter((item) => item.sla_status === "已超时").length,
     exposure: counterparties.reduce((sum, item) => sum + item.current_limit, 0),
     highRisk: counterparties.filter((item) => ["B", "C", "D"].includes(item.current_rating ?? "")).length,
-  }), [counterparties, cases]);
+    documents: documents.length,
+  };
+}
+
+export default function SalesDemoHome({ tenantId, onOpenAnalysis, counterparties, cases, documents, identity, canViewDemo, onNavigate, onNotice }: Props) {
+  const overviewResource = useSalesDemoResource(canViewDemo, api.salesDemoOverview);
+  const dashboardResource = useSalesDemoResource(canViewDemo, api.salesDemoValueDashboard);
+  const comparisonResource = useSalesDemoResource(canViewDemo, api.salesDemoChampionChallenger);
+  const alertResource = useSalesDemoResource(canViewDemo, api.salesDemoPostCreditAlert);
+  const overview = overviewResource.data;
+  const valueDashboard = dashboardResource.data;
+  const comparison = comparisonResource.data;
+  const postCreditAlert = alertResource.data;
+  const [run, setRun] = useState<SalesDemoRun | null>(null);
+  const [runningKey, setRunningKey] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [exportingPackage, setExportingPackage] = useState(false);
+  const [packageReceipt, setPackageReceipt] = useState<Awaited<ReturnType<typeof api.downloadSalesDemoPilotPackage>> | null>(null);
+  const [showcase, setShowcase] = useState<ShowcaseKey>("comparison");
+  const theaterHeading = useRef<HTMLHeadingElement>(null);
+  const focusTheater = useRef(false);
+  const demoEntry = overview?.scenarios.find((scenario) => scenario.key === "manufacturing_supplier") ?? overview?.scenarios[0];
+  const roleDestination = roleDestinations[identity.token] ?? roleDestinations["dev-manager"];
+  const operational = useMemo(
+    () => buildOperatingOverview(counterparties, cases, documents, valueDashboard),
+    [counterparties, cases, documents, valueDashboard],
+  );
 
   useEffect(() => {
-    let active = true;
-    if (!canViewDemo) { setLoading(false); return () => { active = false; }; }
-    setLoading(true);
-    void Promise.all([
-      api.salesDemoOverview(),
-      api.salesDemoValueDashboard(),
-      api.salesDemoChampionChallenger(),
-      api.salesDemoPostCreditAlert(),
-    ])
-      .then(([overviewResult, dashboardResult, comparisonResult, alertResult]) => {
-        if (!active) return;
-        setOverview(overviewResult);
-        setValueDashboard(dashboardResult);
-        setComparison(comparisonResult);
-        setPostCreditAlert(alertResult);
-      })
-      .catch((error: Error) => { if (active) onNotice({ kind: "error", text: `路演场景加载失败：${error.message}` }); })
-      .finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, [canViewDemo, onNotice]);
+    if (!run || !focusTheater.current) return;
+    focusTheater.current = false;
+    theaterHeading.current?.focus();
+  }, [run]);
 
   async function startScenario(scenarioKey: string, storyKey?: string) {
     setRunningKey(`${scenarioKey}:${storyKey ?? "default"}`);
     try {
       const result = await api.salesDemoScenario(scenarioKey, storyKey);
+      focusTheater.current = storyKey === undefined;
       setRun(result);
-      window.requestAnimationFrame(() => document.getElementById("sales-demo-theater")?.scrollIntoView({ behavior: "smooth", block: "start" }));
     } catch (error) {
       onNotice({ kind: "error", text: error instanceof Error ? error.message : "演示决策执行失败" });
     } finally { setRunningKey(null); }
@@ -101,12 +135,29 @@ export default function SalesDemoHome({ counterparties, cases, documents, identi
 
   async function exportPilotPackage() {
     setExportingPackage(true);
+    setPackageReceipt(null);
     try {
-      await api.downloadSalesDemoPilotPackage();
+      setPackageReceipt(await api.downloadSalesDemoPilotPackage());
       onNotice({ kind: "success", text: "路演与试点资料包已生成，包含演示脚本、字段模板、验收范围与证据清单" });
     } catch (error) {
       onNotice({ kind: "error", text: error instanceof Error ? error.message : "试点资料包导出失败" });
     } finally { setExportingPackage(false); }
+  }
+
+  function exportPackageReceipt() {
+    if (!packageReceipt?.packageHash || !packageReceipt.manifestHash) return;
+    const receipt = {
+      schema_version: "roadshow-package-download-v1",
+      filename: packageReceipt.filename,
+      package_hash: packageReceipt.packageHash,
+      manifest_hash: packageReceipt.manifestHash,
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(receipt, null, 2) + "\n"], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "roadshow-package-download.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   return <div className="sales-home">
@@ -116,31 +167,43 @@ export default function SalesDemoHome({ counterparties, cases, documents, identi
         <h2>{overview?.headline ?? "让企业信用决策更快、更稳、更可解释"}</h2>
         <p>{overview?.subheadline ?? "从客商数据治理到评级、授信审批和贷后监控，形成可配置、可验证、可追溯的决策闭环。"}</p>
         <div className="sales-hero-actions">
-          {canViewDemo && <button className="sales-primary" disabled={!overview || Boolean(runningKey)} onClick={() => overview && void startScenario(overview.scenarios[0].key)}>开始 5 分钟演示 <span>→</span></button>}
+          {canViewDemo && <button className="sales-primary sales-roadshow-entry" disabled={!demoEntry || Boolean(runningKey)} aria-describedby="sales-roadshow-scope" onClick={() => demoEntry && void startScenario(demoEntry.key)}>{runningKey ? "正在加载演示…" : "开始 5 分钟演示"} <span aria-hidden="true">→</span></button>}
           <button className="sales-secondary" onClick={() => onNavigate(roleDestination.page)}>{roleDestination.label}</button>
         </div>
+        {canViewDemo && <p id="sales-roadshow-scope" className="sales-roadshow-scope">{demoEntry ? `${demoEntry.title} · ` : ""}使用合成样本预览准入结论、建议额度和账期。</p>}
         <small>{identity.label} · {roleDestination.hint}</small>
       </div>
       <div className="sales-proof-card">
         <div><span>决策资产</span><strong>{overview ? overview.metrics.indicator_count : "—"}</strong><small>项可治理指标</small></div>
         <div><span>场景方案</span><strong>{overview ? overview.metrics.scenario_count : "—"}</strong><small>套黄金路径</small></div>
-        <div><span>证据覆盖</span><strong>{overview ? `${Math.round(overview.metrics.traceable_rate * 100)}%` : "—"}</strong><small>输入至结果可追溯</small></div>
-        <code>{overview?.overview_hash.slice(0, 16) ?? "loading-evidence"}</code>
+        <div><span>内置演示样本</span><strong>{overview?.metrics.sample_count ?? "—"}</strong><small>用于演示，客户试点另行验收</small></div>
       </div>
     </section>
 
     <section className="sales-operating-strip" aria-label="经营与演示概览">
-      <div><span>在管客商</span><strong>{counterparties.length}<small> 户</small></strong><p>覆盖客户与供应商</p></div>
-      <div><span>授信敞口</span><strong>{(operational.exposure / 10_000).toFixed(0)}<small> 万元</small></strong><p>组合风险持续监控</p></div>
-      <div className={operational.highRisk ? "warning" : ""}><span>重点关注</span><strong>{operational.highRisk}<small> 户</small></strong><p>B 级及以下客商</p></div>
-      <div className={operational.overdue ? "danger" : ""}><span>流程与资料</span><strong>{operational.processing}<small> 单在途</small></strong><p>{operational.overdue ? `${operational.overdue} 单已超时` : `${documents.length} 份资料归档`}</p></div>
+      <div><span>{operational.mode === "fixed_demo" ? "演示客商" : "在管客商"}</span><strong>{operational.managed}<small> 户</small></strong><p>{operational.mode === "fixed_demo" ? "固定合成样本组合" : "覆盖客户与供应商"}</p></div>
+      <div><span>{operational.mode === "fixed_demo" ? "演示建议额度" : "授信敞口"}</span><strong>{(operational.exposure / 10_000).toFixed(0)}<small> 万元</small></strong><p>{operational.mode === "fixed_demo" ? "回放估算，非生产敞口" : "组合风险持续监控"}</p></div>
+      <div className={operational.highRisk ? "warning" : ""}><span>{operational.mode === "fixed_demo" ? "演示高风险结论" : "重点关注"}</span><strong>{operational.highRisk}<small> {operational.mode === "fixed_demo" ? "笔" : "户"}</small></strong><p>{operational.mode === "fixed_demo" ? "固定回放 B 级及以下" : "B 级及以下客商"}</p></div>
+      <div className={operational.overdue ? "danger" : ""}><span>{operational.mode === "fixed_demo" ? "演示人工复核" : "流程与资料"}</span><strong>{operational.processing}<small> {operational.mode === "fixed_demo" ? "笔" : "单在途"}</small></strong><p>{operational.mode === "fixed_demo" ? "固定回放待复核结论" : operational.overdue ? `${operational.overdue} 单已超时` : `${operational.documents} 份资料归档`}</p></div>
     </section>
+
+    {canViewDemo && !valueDashboard && <DemoResourceStatus title="固定回放看板" status={dashboardResource.status} onRetry={dashboardResource.retry} />}
 
     {canViewDemo && valueDashboard && <section className="sales-value-dashboard">
       <header className="sales-value-head">
         <div><span>DECISION VALUE EVIDENCE</span><h2>用固定回放证明平台可算、可解释、可复验</h2><p>{valueDashboard.evidence_scope.statement}</p></div>
         <div><span className="sales-scope-badge">{valueDashboard.evidence_scope.display_label}</span><button className="sales-package-button" disabled={exportingPackage} onClick={() => void exportPilotPackage()}>{exportingPackage ? "正在生成…" : "下载路演与试点资料包"}</button></div>
       </header>
+      {packageReceipt && <section className="sales-package-receipt" aria-label="本次资料包下载摘要">
+        <h3>本次资料包下载摘要</h3>
+        <p>将摘要与 ZIP 分开保存，收到资料包后可用于离线核对。</p>
+        <dl>
+          <dt>文件名</dt><dd>{packageReceipt.filename}</dd>
+          <dt>ZIP SHA-256</dt><dd><code>{packageReceipt.packageHash ?? "未取得"}</code></dd>
+          <dt>清单 SHA-256</dt><dd><code>{packageReceipt.manifestHash ?? "未取得"}</code></dd>
+        </dl>
+        {packageReceipt.packageHash && packageReceipt.manifestHash && <button type="button" className="sales-package-button" onClick={exportPackageReceipt}>下载校验摘要</button>}
+      </section>}
       <div className="sales-value-kpis">
         <article><span>固定回放</span><strong>{valueDashboard.metrics.fixed_case_count}<small> 笔</small></strong><p>执行成功 {formatPercent(valueDashboard.metrics.execution_success_rate)}</p></article>
         <article><span>自动准入率</span><strong>{formatPercent(valueDashboard.metrics.automatic_admission_rate)}</strong><p>由当前模型与数据完整度决定</p></article>
@@ -150,7 +213,7 @@ export default function SalesDemoHome({ counterparties, cases, documents, identi
         <article className="unavailable"><span>风险捕获率</span><strong>不可计算</strong><p>等待真实表现标签</p></article>
       </div>
       <div className="sales-value-analysis">
-        <DistributionPanel title="评级分布" subtitle="42 笔模型回放结论" items={valueDashboard.distributions.rating} />
+        <DistributionPanel title="评级分布" subtitle={`${valueDashboard.metrics.fixed_case_count} 笔模型回放结论`} items={valueDashboard.distributions.rating} />
         <DistributionPanel title="准入分布" subtitle="自动、复核与拒绝策略" items={valueDashboard.distributions.admission} />
         <div className="sales-model-evidence">
           <header><div><strong>模型证据</strong><small>版本、案例与结果哈希固定</small></div><code>{valueDashboard.evidence.case_set_hash.slice(0, 12)}</code></header>
@@ -162,7 +225,7 @@ export default function SalesDemoHome({ counterparties, cases, documents, identi
 
     <section className="sales-section-head">
       <div><span>SOLUTION ACCELERATORS</span><h2>选择一个客户能立即理解的业务场景</h2><p>先展示结果与业务价值，再下钻指标、评分卡、规则和治理证据。</p></div>
-      {loading && <i className="sales-loading">场景证据加载中…</i>}
+      {canViewDemo && overviewResource.status === "loading" && <i className="sales-loading">场景证据加载中…</i>}
     </section>
 
     {canViewDemo && overview ? <section className="sales-scenario-grid">
@@ -178,11 +241,17 @@ export default function SalesDemoHome({ counterparties, cases, documents, identi
         </div>}
         <button disabled={Boolean(runningKey)} onClick={() => void startScenario(scenario.key)}>{runningKey?.startsWith(`${scenario.key}:`) ? "决策执行中…" : "进入场景演示"}<span>→</span></button>
       </article>)}
-    </section> : <section className="sales-locked-demo"><strong>{canViewDemo ? "正在准备路演场景" : "当前角色进入业务办理模式"}</strong><p>{canViewDemo ? "平台正在固定模型、样本和决策证据。" : `${identity.label}不展示跨企业路演样本，请从角色主动作进入对应工作台。`}</p><button onClick={() => onNavigate(roleDestination.page)}>{roleDestination.label}</button></section>}
+    </section> : canViewDemo ? <DemoResourceStatus title="业务场景" status={overviewResource.status} onRetry={overviewResource.retry} /> : <section className="sales-locked-demo"><strong>当前角色进入业务办理模式</strong><p>{`${identity.label}不展示跨企业路演样本，请从角色主动作进入对应工作台。`}</p><button onClick={() => onNavigate(roleDestination.page)}>{roleDestination.label}</button></section>}
 
-    {run && <section id="sales-demo-theater" className="sales-demo-theater">
+    {canViewDemo && overview && <details className="sales-scenario-evidence">
+      <summary>查看演示场景证据</summary>
+      <p>场景总览指纹用于核对各行业场景的默认案例决策及指标池版本。客户试点验收需使用目标环境的实际结果。</p>
+      <code>{overview.overview_hash}</code>
+    </details>}
+
+    {run && <section id="sales-demo-theater" className="sales-demo-theater" aria-labelledby="sales-theater-heading">
       <header className="sales-theater-head">
-        <div><span>LIVE DECISION TRACE</span><h2>{run.scenario.title}</h2><p>{run.counterparty.name} · {run.story.intent}</p></div>
+        <div><span>LIVE DECISION TRACE</span><h2 id="sales-theater-heading" ref={theaterHeading} tabIndex={-1}>{run.scenario.title}</h2><p>{run.counterparty.name} · {run.story.intent}</p></div>
         <div><button className="sales-secondary" onClick={() => setRun(null)}>重置演示</button><button className="sales-primary" disabled={exporting} onClick={() => void exportBrief()}>{exporting ? "生成中…" : "导出管理层摘要"}</button></div>
       </header>
       <div className="sales-story-switcher" aria-label="切换演示企业">
@@ -204,21 +273,33 @@ export default function SalesDemoHome({ counterparties, cases, documents, identi
           <code>{node.proof}</code>
         </button>)}
       </div>
+      <SalesDemoTrialHandoff tenantId={tenantId} rows={counterparties} onOpenAnalysis={onOpenAnalysis} />
       <div className="sales-explanation-grid">
         <article><span>风险解释</span><strong>{run.business_summary.risk_summary}</strong><p>系统同时保留指标事实、规则命中和评分贡献。</p></article>
         <article><span>额度解释</span><strong>{run.business_summary.limit_summary}</strong><p>额度和账期只允许按机构政策收紧，不能绕过治理门禁。</p></article>
         <article><span>人机边界</span><strong>{run.business_summary.review_summary}</strong><p>{run.business_summary.disclaimer}</p></article>
       </div>
-      <footer className="sales-evidence-footer"><span>固定证据</span><code>{run.evidence.evidence_hash}</code><small>{run.evidence.model_name} · {run.evidence.model_version} · {run.evidence.hash_algorithm}</small></footer>
+      <details className="sales-scenario-evidence">
+        <summary>查看本次演示的样本、版本与结果引用</summary>
+        <p>这些引用仅用于核对固定演示。客户验收记录应使用批准环境的实际样本、版本和决策证据。</p>
+        <dl className="sales-run-references">
+          <div><dt>演示样本编号</dt><dd><code>{run.counterparty.id}</code></dd></div>
+          <div><dt>演示模型版本</dt><dd>{run.evidence.model_name} · {run.evidence.model_version}</dd></div>
+          <div><dt>输入快照摘要</dt><dd><code>{run.evidence.input_snapshot_hash}</code></dd></div>
+          <div><dt>模型配置摘要</dt><dd><code>{run.evidence.model_config_hash}</code></dd></div>
+          <div><dt>决策结果摘要</dt><dd><code>{run.evidence.result_hash}</code></dd></div>
+          <div><dt>演示证据摘要（SHA-256）</dt><dd><code>{run.evidence.evidence_hash}</code></dd></div>
+        </dl>
+      </details>
     </section>}
 
-    {canViewDemo && comparison && postCreditAlert && <section className="sales-showcase-lab">
+    {canViewDemo && <section className="sales-showcase-lab">
       <header className="sales-showcase-head">
         <div><span>GOVERNED PROOF DESK</span><h2>从决策结果继续看到模型治理与贷后行动</h2><p>用固定快照演示候选模型差异，并把高风险信号转成有责任人与 SLA 的处置证据。</p></div>
         <div className="sales-showcase-switch" aria-label="切换路演证据"><button className={showcase === "comparison" ? "active" : ""} onClick={() => setShowcase("comparison")}>双模型比较</button><button className={showcase === "post-credit" ? "active" : ""} onClick={() => setShowcase("post-credit")}>贷后预警</button></div>
       </header>
 
-      {showcase === "comparison" ? <div className="sales-comparison-proof">
+      {showcase === "comparison" ? comparison ? <div className="sales-comparison-proof">
         <div className="sales-proof-metrics">
           <article><span>固定样本</span><strong>{comparison.metrics.sample_count}<small> 户</small></strong></article>
           <article><span>评级变化率</span><strong>{formatPercent(comparison.metrics.rating_change_rate)}</strong></article>
@@ -232,7 +313,7 @@ export default function SalesDemoHome({ counterparties, cases, documents, identi
         </div>
         <div className="sales-segment-table"><header><strong>分群稳定性证据</strong><span>同一固定快照按客户 / 供应商分群</span></header>{comparison.metrics.segments.map((segment) => <div key={segment.segment}><strong>{segment.label}<small>{segment.sample_count} 户</small></strong><span>基准 {segment.champion_average_score.toFixed(1)}</span><span>候选 {segment.challenger_average_score.toFixed(1)}</span><span>平均差 {formatSigned(segment.average_score_delta)}</span><span>评级变化 {formatPercent(segment.rating_change_rate)}</span></div>)}</div>
         <footer className="sales-degraded-proof"><strong>已降级为非监督证据</strong><span>{comparison.supervised_metrics.warning}</span><code>{comparison.evidence.comparison_hash}</code></footer>
-      </div> : <div className="sales-alert-proof">
+      </div> : <DemoResourceStatus title="双模型比较" status={comparisonResource.status} onRetry={comparisonResource.retry} /> : postCreditAlert ? <div className="sales-alert-proof">
         <div className="sales-alert-title"><span>{postCreditAlert.alert.severity_label}</span><div><small>{postCreditAlert.alert.alert_type} · {postCreditAlert.alert.status}</small><h3>{postCreditAlert.alert.title}</h3><p>{postCreditAlert.alert.counterparty_name}</p></div><strong>{postCreditAlert.alert.latest_rating} 级</strong></div>
         <div className="sales-alert-facts"><article><span>当前风险敞口</span><strong>{formatWan(postCreditAlert.alert.current_exposure)} 万</strong></article><article><span>最新准入结论</span><strong>{postCreditAlert.alert.latest_admission}</strong></article><article><span>责任角色</span><strong>{postCreditAlert.alert.owner_role}</strong></article><article><span>首次响应 SLA</span><strong>{postCreditAlert.alert.sla_hours} 小时</strong></article></div>
         <div className="sales-alert-workspace">
@@ -240,7 +321,7 @@ export default function SalesDemoHome({ counterparties, cases, documents, identi
           <aside><span>系统建议动作</span><strong>{postCreditAlert.alert.recommended_action}</strong><p>超时升级至 {postCreditAlert.alert.escalation_role}</p><button onClick={() => onNavigate("facilities")}>进入贷后处置台</button></aside>
         </div>
         <footer className="sales-degraded-proof alert"><strong>只读演示预警</strong><span>{postCreditAlert.disclaimer}</span><code>{postCreditAlert.evidence.alert_evidence_hash}</code></footer>
-      </div>}
+      </div> : <DemoResourceStatus title="贷后预警" status={alertResource.status} onRetry={alertResource.retry} />}
     </section>}
 
     {overview && <section className="sales-audience-tracks">
@@ -263,3 +344,12 @@ function formatPercent(value: number) { return `${(value * 100).toFixed(value > 
 function formatWan(value: number) { return (value / 10_000).toFixed(Math.abs(value) >= 1_000_000 ? 0 : 1); }
 function formatSigned(value: number | string) { const numeric = Number(value); return `${numeric > 0 ? "+" : ""}${Number.isInteger(numeric) ? numeric.toFixed(0) : numeric.toFixed(1)}`; }
 function displayValue(value: unknown) { return value === null || value === undefined || value === "" ? "待核验" : typeof value === "object" ? JSON.stringify(value) : String(value); }
+
+function DemoResourceStatus({ title, status, onRetry }: { title: string; status: string; onRetry: () => void }) {
+  const failed = status === "error";
+  return <section className="sales-resource-status" aria-label={`${title}加载状态`} role="status" aria-live="polite">
+    <strong>{title}{failed ? "暂时无法加载" : "正在加载"}</strong>
+    <p>{failed ? "尚未取得该区块的证据，其他已加载内容可继续查看。可单独重试，不会修改业务数据。" : "正在读取固定演示证据，其他区块可独立查看。"}</p>
+    {failed && <button type="button" onClick={onRetry}>重试{title}</button>}
+  </section>;
+}

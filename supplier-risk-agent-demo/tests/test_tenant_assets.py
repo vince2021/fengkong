@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import unittest
-from uuid import uuid4
+from unittest.mock import patch
+from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 import backend.database as database
 from backend.db_models import AuditEventRecord, RuleDefinition, TenantAssetBindingRecord, TenantAssetOverrideRecord
@@ -261,6 +265,88 @@ class TenantAssetApiTest(unittest.TestCase):
         blocked = self.client.get(f"/api/v1/tenant-assets/rule/{ASSET_CODE}/resolve")
         self.assertEqual(blocked.status_code, 409)
         self.assertEqual(blocked.json()["detail"]["code"], "ASSET_BINDING_SUSPENDED")
+
+    def test_successor_activation_is_ordered_and_failure_rolls_back_retirement(self) -> None:
+        maker = _principal(PRIMARY_TENANT, "asset-maker", "model_admin")
+        reviewer = _principal(PRIMARY_TENANT, "asset-reviewer", "risk_manager")
+        self._as(maker)
+        binding = self._create_binding()
+        base = self.client.get(f"/api/v1/tenant-assets/rule/{ASSET_CODE}/resolve").json()
+
+        def pending(identifier: str, priority: int) -> dict:
+            self._as(maker)
+            with patch("backend.tenant_asset_repository.uuid4", return_value=UUID(identifier)):
+                response = self.client.post("/api/v1/tenant-assets/overrides", json={
+                    "asset_type": "rule", "asset_code": ASSET_CODE, "base_version": "1",
+                    "config": {**base["config"], "priority": priority}, "reason": "验证活动版本原子切换",
+                })
+            self.assertEqual(response.status_code, 201, response.text)
+            created = response.json()
+            response = self.client.post(f"/api/v1/tenant-assets/overrides/{created['id']}/submit", json={
+                "expected_row_version": created["row_version"], "reason": "提交独立复核",
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        def approve(candidate: dict):
+            self._as(reviewer)
+            return self.client.post(f"/api/v1/tenant-assets/overrides/{candidate['id']}/review", json={
+                "expected_row_version": candidate["row_version"], "decision": "approve",
+                "comment": "验证单活动版本约束与同事务回滚",
+            })
+
+        incumbent = pending("ffffffff-ffff-4fff-8fff-ffffffffffff", 88)
+        response = approve(incumbent)
+        self.assertEqual(response.status_code, 200, response.text)
+        successor = pending("00000000-0000-4000-8000-000000000001", 77)
+        self.assertLess(successor["id"], incumbent["id"])
+
+        def snapshot():
+            with database.SessionLocal() as session:
+                overrides = session.execute(select(
+                    TenantAssetOverrideRecord.id, TenantAssetOverrideRecord.status,
+                    TenantAssetOverrideRecord.is_active, TenantAssetOverrideRecord.row_version,
+                    TenantAssetOverrideRecord.reviewed_by, TenantAssetOverrideRecord.published_at,
+                ).where(TenantAssetOverrideRecord.asset_code == ASSET_CODE).order_by(TenantAssetOverrideRecord.id)).all()
+                directory = session.get(TenantAssetBindingRecord, binding["id"])
+                directory_state = (directory.row_version, directory.resolved_config_hash, directory.resolved_version)
+                audit_ids = session.scalars(select(AuditEventRecord.id).order_by(AuditEventRecord.id)).all()
+                return overrides, directory_state, audit_ids
+
+        before = snapshot()
+        for failure in (IntegrityError("activation", {}, Exception("unique conflict")), StaleDataError("concurrent update")):
+            with self.subTest(failure=type(failure).__name__):
+                attempted = []
+
+                def fail_activation(session, flush_context, instances):
+                    if any(isinstance(row, TenantAssetOverrideRecord) and row.id == successor["id"] and row.is_active
+                           for row in session.dirty):
+                        # The first flush really retired the old row in the same transaction.
+                        active = session.connection().execute(select(TenantAssetOverrideRecord.is_active).where(
+                            TenantAssetOverrideRecord.id == incumbent["id"])).scalar_one()
+                        self.assertFalse(active)
+                        attempted.append(True)
+                        raise failure
+
+                event.listen(Session, "before_flush", fail_activation)
+                try:
+                    response = approve(successor)
+                finally:
+                    event.remove(Session, "before_flush", fail_activation)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(response.json()["detail"]["code"], "TENANT_OVERRIDE_VERSION_CONFLICT")
+                self.assertEqual(attempted, [True])
+                self.assertEqual(snapshot(), before)
+
+        response = approve(successor)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["row_version"], successor["row_version"] + 1)
+        resolved = self.client.get(f"/api/v1/tenant-assets/rule/{ASSET_CODE}/resolve").json()
+        self.assertEqual(resolved["override_id"], successor["id"])
+        self.assertEqual(resolved["config"]["priority"], 77)
+        with database.SessionLocal() as session:
+            old = session.get(TenantAssetOverrideRecord, incumbent["id"])
+            self.assertEqual((old.status, old.is_active), ("retired", False))
 
 
 if __name__ == "__main__":

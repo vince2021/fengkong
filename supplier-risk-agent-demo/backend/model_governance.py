@@ -9,6 +9,8 @@ from rating.scorecard import rate_counterparty
 from rating.enterprise_indicator_pool import evaluate_indicator_pool, get_model_indicator_selection, validate_indicator_selection
 from rating.risk_screening_policy import get_risk_screening_policy, validate_risk_screening_policy
 from rating.governed_scorecard import validate_scorecard_binding
+from rating.model_weight_validation import validate_model_weights, validate_weights
+from rating.model_threshold_validation import validate_model_thresholds
 
 
 VERSION_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{2,127}$")
@@ -44,32 +46,21 @@ def validate_and_assess(base: dict, candidate: dict, counterparties: list[dict],
 
     weights = candidate.get("weights")
     expected_dimensions = set(base.get("weights", {}))
-    if not isinstance(weights, dict) or set(weights) != expected_dimensions:
-        errors.append("权重字段必须与当前模型的风险维度完整一致")
+    valid_weights, weight_error = validate_weights(weights, expected_dimensions)
+    if not valid_weights:
+        errors.append(weight_error)
     else:
-        try:
-            numeric_weights = {key: float(value) for key, value in weights.items()}
-            if any(value < 0 or value > 1 for value in numeric_weights.values()):
-                errors.append("单项权重必须介于 0% 与 100% 之间")
-            if abs(sum(numeric_weights.values()) - 1) > 0.0001:
-                errors.append(f"权重合计必须等于 100%，当前为 {sum(numeric_weights.values()):.2%}")
-        except (TypeError, ValueError):
-            errors.append("权重必须是数值")
+        valid_weights, weight_error = validate_model_weights(candidate)
+        if not valid_weights:
+            errors.append(weight_error)
 
     thresholds = candidate.get("thresholds")
     if not isinstance(thresholds, dict) or set(thresholds) != set(base.get("thresholds", {})):
         errors.append("阈值字段必须与当前模型保持一致")
     else:
-        try:
-            numeric_thresholds = {key: float(value) for key, value in thresholds.items()}
-            invalid_negative = [
-                key for key, value in numeric_thresholds.items()
-                if float(base.get("thresholds", {}).get(key, 0)) >= 0 and value < 0
-            ]
-            if invalid_negative:
-                errors.append(f"非负型阈值不能为负数：{','.join(invalid_negative)}")
-        except (TypeError, ValueError):
-            errors.append("阈值必须是数值")
+        valid_thresholds, threshold_error = validate_model_thresholds(candidate, base=base)
+        if not valid_thresholds:
+            errors.append(threshold_error)
 
     indicator_errors, indicator_warnings = validate_indicator_selection(candidate.get("indicator_selection"))
     errors.extend(indicator_errors)

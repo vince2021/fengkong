@@ -158,7 +158,8 @@ class TestModelRiskPolicy(unittest.TestCase):
             self.assertEqual(reviewed.json()["status"], "published")
 
     def test_review_queue_scan_deduplicates_and_preserves_acceptance(self):
-        with database.SessionLocal() as session:
+        now = datetime(2026, 9, 22, tzinfo=timezone.utc)
+        with patch.object(ModelRiskPolicyRepository, "_now", return_value=now), database.SessionLocal() as session:
             repository = ModelRiskPolicyRepository(session)
             policy = repository.create_policy(TENANT_ID, {
                 "name": "定期复核测试政策", "description": "期限扫描测试", "levels": risk_catalog(),
@@ -169,7 +170,6 @@ class TestModelRiskPolicy(unittest.TestCase):
             change = self._change(session, "low")
             acceptance = repository.create_acceptance(TENANT_ID, change.id, "低风险模型所有者承担定期复核责任", "creator", "台账发起人")
             acceptance = repository.accept(TENANT_ID, acceptance["id"], acceptance["row_version"], "model_owner", "确认到期后重新验证", "owner", "模型所有者", ("model_admin",))
-            now = datetime(2026, 9, 22, tzinfo=timezone.utc)
             row = session.get(ModelRiskAcceptanceRecord, acceptance["id"])
             row.review_due_at = now + timedelta(days=6)
             session.commit()
@@ -191,6 +191,8 @@ class TestModelRiskPolicy(unittest.TestCase):
             self.assertEqual(overdue["notifications_created"], 2)
             self.assertEqual(overdue["notifications_resolved"], 2)
             self.assertEqual(repository.current_acceptance_snapshot(TENANT_ID, change.id, required=False)["effective_status"], "accepted")
+            with patch.object(repository, "_now", return_value=now + timedelta(days=7)):
+                self.assertEqual(repository.current_acceptance_snapshot(TENANT_ID, change.id, required=False)["effective_status"], "overdue")
             self.assertEqual(len(session.query(NotificationRecord).filter(NotificationRecord.category == "model_risk_review").all()), 4)
             repository.revoke_acceptance(TENANT_ID, acceptance["id"], session.get(ModelRiskAcceptanceRecord, acceptance["id"]).row_version, "复核证据需重新采集", "reviewer", "政策复核人")
             after_revoke = repository.scan_reviews(TENANT_ID, "scheduler", now + timedelta(days=8))

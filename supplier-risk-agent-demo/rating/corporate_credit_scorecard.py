@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from rating.rules import apply_rule_actions, evaluate_strong_rules, get_field_value
 from rating.strategies import apply_strategy_mapping, get_mapping_for_score
+from rating.model_weight_validation import model_weight_failure
+from rating.model_threshold_validation import model_threshold_failure
 
 
 NEUTRAL_MISSING_SCORE = 50.0
 
 
 def rate_corporate_credit(counterparty: dict, config: dict) -> dict:
+    invalid = model_weight_failure(counterparty, config) or model_threshold_failure(counterparty, config)
+    if invalid:
+        return invalid
     model = config["indicator_model"]
     submodels: dict[str, dict] = {}
     indicator_rows: list[dict] = []

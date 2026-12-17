@@ -1,0 +1,27 @@
+# Opt in only after the independent final verification workflow produced a
+# suitable summary. Mount the curated evidence directory on the API only.
+services:
+  api:
+    environment:
+      PILOT_FINAL_ACCEPTANCE_POLICY: dual_source
+      PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS: ${PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS:-168}
+      PILOT_READINESS_REPORT_PATH: /app/release-evidence/pilot-readiness.json
+      PILOT_PREFLIGHT_REPORT_PATH: /app/release-evidence/customer-pilot-preflight.json
+      PILOT_RELEASE_ARCHIVE_PATH: /app/release-evidence/release-archive-manifest.json
+      PILOT_RELEASE_TRUST_DIRECTORY_PATH: /app/release-evidence/trusted-signing-directory.json
+      PILOT_RELEASE_TRUST_DIRECTORY_HASH: ${PILOT_RELEASE_TRUST_DIRECTORY_HASH:?set the independently approved release trust directory hash}
+      PILOT_FINAL_BUNDLE_PATH: /app/release-evidence/release-bundle-verification.json
+      PILOT_FINAL_RECONCILIATION_PATH: /app/release-evidence/release-evidence-reconciliation.json
+      PILOT_FINAL_ACCEPTANCE_PATH: /app/release-evidence/final-customer-acceptance.json
+      PILOT_FINAL_ACCEPTANCE_SIGNATURE_PATH: /app/release-evidence/final-customer-acceptance-envelope.json
+      PILOT_FINAL_ACCEPTANCE_TRUST_DIRECTORY_PATH: /app/release-evidence/final-trusted-signing-directory.json
+      PILOT_FINAL_ACCEPTANCE_TRUST_DIRECTORY_HASH: ${PILOT_FINAL_ACCEPTANCE_TRUST_DIRECTORY_HASH:?set the independently approved signoff trust directory hash}
+      PILOT_FINAL_DELIVERY_SUMMARY_PATH: /app/release-evidence/final-delivery-verification.json
+      PILOT_FINAL_DELIVERY_SUMMARY_SHA256: ${PILOT_FINAL_DELIVERY_SUMMARY_SHA256:?set the independently confirmed summary SHA-256}
+    volumes:
+      - type: bind
+        source: ${PILOT_DUAL_SOURCE_EVIDENCE_DIR:?set the curated evidence directory}
+        target: /app/release-evidence
+        read_only: true
+        bind:
+          create_host_path: false

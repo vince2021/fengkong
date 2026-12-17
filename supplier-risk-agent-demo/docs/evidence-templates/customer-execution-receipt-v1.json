@@ -1,0 +1,88 @@
+{
+  "receipt_version": "customer-execution-receipt-v1",
+  "target": "pilot",
+  "execution_id": "<customer-run-reference>",
+  "release_batch_id": "<release-batch-id>",
+  "tenant_id": "<tenant-id>",
+  "source": "<customer-runner-reference>",
+  "customer_runner_summary_hash": "<canonical-sha256-of-runner-summary-json>",
+  "generated_at": "<ISO-8601-with-timezone>",
+  "deployment_identity": {
+    "image_digest": "sha256:<64-lowercase-hex-digest>",
+    "commit_sha": "<tested-commit-reference>",
+    "migration_head": "<tested-migration-head>"
+  },
+  "status": "not_run",
+  "attempt": 1,
+  "lifecycle_status": "active",
+  "supersedes_execution_id": null,
+  "revoked_at": null,
+  "required_checks": [
+    "oidc",
+    "database",
+    "backup_restore",
+    "workspace_smoke"
+  ],
+  "checks": [
+    {
+      "key": "oidc",
+      "status": "not_run",
+      "reference": "<oidc-run-reference>",
+      "evidence_hash": null,
+      "failure_code": null
+    },
+    {
+      "key": "database",
+      "status": "not_run",
+      "reference": "<database-run-reference>",
+      "evidence_hash": null,
+      "failure_code": null
+    },
+    {
+      "key": "backup_restore",
+      "status": "not_run",
+      "reference": "<backup-run-reference>",
+      "evidence_hash": null,
+      "failure_code": null
+    },
+    {
+      "key": "workspace_smoke",
+      "status": "not_run",
+      "reference": "<workspace-smoke-run-reference>",
+      "evidence_hash": null,
+      "failure_code": null
+    },
+    {
+      "key": "object_storage",
+      "status": "not_run",
+      "reference": "<object-storage-run-reference>",
+      "evidence_hash": null,
+      "retention_mode": null,
+      "retention_until": null,
+      "retention_lock_reference": null,
+      "retention_lock_evidence_hash": null,
+      "download_audit_reference": null,
+      "download_audit_evidence_hash": null,
+      "cross_tenant_denial_reference": null,
+      "cross_tenant_denial_evidence_hash": null,
+      "failure_code": null
+    }
+  ],
+  "signature": {
+    "algorithm": "ED25519-SHA256-CANONICAL-JSON",
+    "key_id": "<customer-signing-key-id>",
+    "public_key": "<base64-ed25519-public-key>",
+    "public_key_fingerprint": "<sha256-public-key-fingerprint>",
+    "value": "<base64-signature>",
+    "body": {
+      "receipt_version": "customer-execution-receipt-v1",
+      "target": "pilot",
+      "execution_id": "<customer-run-reference>",
+      "release_batch_id": "<release-batch-id>",
+      "tenant_id": "<tenant-id>",
+      "generated_at": "<ISO-8601-with-timezone>",
+      "receipt_hash": "<sha256-of-canonical-receipt-without-receipt_hash-and-signature>"
+    }
+  },
+  "receipt_hash": "<sha256-of-canonical-receipt-without-receipt_hash-and-signature>"
+}

@@ -1,6 +1,11 @@
+import { preflightActions, signoffMissingLabels, signoffRemediation } from "./releaseEvidenceRemediation";
+import { ReleaseIntakeGateIssues, expiredIntakeAction, intakeManifestSelectionAction, staticCheckIntakeAction, unrecognizedIntakeAction, unverifiedIntakeTimestampAction } from "./ReleaseIntakeGateIssues";
+import { ReleaseEvidencePreparation } from "./ReleaseEvidencePreparation";
+import { ReleaseWorkspaceEvidence } from "./ReleaseWorkspaceEvidence";
+import { ReleasePostgresEvidence } from "./ReleasePostgresEvidence";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "./api";
-import type { DocumentCorrection, DocumentCorrectionTask, NotificationDeliveryOperations, NotificationRecord, OperationsSummary, PersonalTask, PersonalTaskQueue, SlaScanExecution, SlaScanHistory, SlaScanRun, TaskAction, TeamTask, TeamTaskBoard } from "./types";
+import type { DocumentCorrection, DocumentCorrectionTask, NotificationDeliveryOperations, NotificationRecord, OperationsSummary, PersonalTask, PersonalTaskQueue, ReleaseReadiness, SlaScanExecution, SlaScanHistory, SlaScanRun, TaskAction, TeamTask, TeamTaskBoard } from "./types";
 
 type Notice = { kind: "error" | "success"; text: string };
 
@@ -12,6 +17,7 @@ export default function OperationsCenter({ canViewTasks, canViewOperations, canM
   const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
   const [correctionTasks, setCorrectionTasks] = useState<DocumentCorrectionTask[]>([]);
   const [deliveryOperations, setDeliveryOperations] = useState<NotificationDeliveryOperations | null>(null);
+  const [releaseReadiness, setReleaseReadiness] = useState<ReleaseReadiness | null>(null);
   const [unreadOnly, setUnreadOnly] = useState(true);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
@@ -23,7 +29,7 @@ export default function OperationsCenter({ canViewTasks, canViewOperations, canM
   const reload = useCallback(async () => {
     setLoading(true);
     try {
-      const [taskResult, teamResult, summaryResult, scanHistoryResult, notificationRows, correctionRows, deliveryResult] = await Promise.all([
+      const [taskResult, teamResult, summaryResult, scanHistoryResult, notificationRows, correctionRows, deliveryResult, readinessResult] = await Promise.all([
         canViewTasks ? api.personalTasks() : Promise.resolve(null),
         canViewOperations ? api.teamTasks() : Promise.resolve(null),
         canViewOperations ? api.operationsSummary() : Promise.resolve(null),
@@ -31,6 +37,7 @@ export default function OperationsCenter({ canViewTasks, canViewOperations, canM
         canViewNotifications ? api.notifications(unreadOnly) : Promise.resolve([]),
         canViewOperations ? api.documentCorrectionWorkbench() : Promise.resolve([]),
         canViewDeliveryOperations ? api.notificationDeliveryOperations() : Promise.resolve(null),
+        canViewOperations ? api.releaseReadiness() : Promise.resolve(null),
       ]);
       setTaskQueue(taskResult);
       setTeamBoard(teamResult);
@@ -39,6 +46,7 @@ export default function OperationsCenter({ canViewTasks, canViewOperations, canM
       setNotifications(notificationRows);
       setCorrectionTasks(correctionRows);
       setDeliveryOperations(deliveryResult);
+      setReleaseReadiness(readinessResult);
     } catch (error) {
       onNotice({ kind: "error", text: error instanceof Error ? error.message : "运营数据加载失败" });
     } finally {
@@ -206,6 +214,7 @@ export default function OperationsCenter({ canViewTasks, canViewOperations, canM
     </section>
 
     {deliveryOperations && <NotificationDeliveryOperationsPanel operations={deliveryOperations} />}
+    {releaseReadiness && <ReleaseReadinessPanel readiness={releaseReadiness} />}
 
     {taskQueue && <PersonalTaskPanel queue={taskQueue} assigningId={assigningId} onAssign={assignTask} onNavigate={onNavigate} />}
     {teamBoard && <TeamTaskBoardPanel board={teamBoard} canManage={canManageTasks} supervisingId={supervisingId} onRelease={supervisorRelease} onRemind={supervisorRemind} onNavigate={onNavigate} />}
@@ -348,6 +357,165 @@ function TeamTaskBoardPanel({ board, canManage, supervisingId, onRelease, onRemi
       {selectedId === task.id && <div className="team-release-form"><label><span>{action === "remind" ? task.claimable ? "定向催办原因" : `${teamRoleLabel(task.reminder_role ?? task.owner_roles[0])}角色催办原因` : "监督释放原因"}</span><input value={reason} maxLength={1000} onChange={(event) => setReason(event.target.value)} placeholder={action === "remind" ? task.claimable ? "说明催办事项和期望处理时点，至少 5 个字…" : "说明角色催办事项和期望处理时点，至少 5 个字…" : "说明离岗、误认领或应急接管依据，至少 5 个字…"} /></label><button onClick={() => setSelectedId("")}>取消</button><button className={action === "release" ? "danger" : "remind"} disabled={reason.trim().length < 5 || supervisingId === task.id} onClick={() => void submit(task)}>{supervisingId === task.id ? "提交中…" : action === "remind" ? task.claimable ? "发送个人催办" : "发送角色催办" : "确认释放并留痕"}</button></div>}
     </article>)}</div> : <div className="notification-empty compact"><strong>当前筛选条件下没有团队任务</strong><p>任务流转后会自动进入团队负载看板。</p></div>}
   </section>;
+}
+
+export function ReleaseReadinessPanel({ readiness }: { readiness: ReleaseReadiness }) {
+  const status = readiness.status;
+  const evidenceHours = readiness.release_chain?.evidence_max_age_hours;
+  const statusLabel = status === "ready" ? "报告检查通过" : status === "blocked" ? "存在阻断" : status === "incomplete" ? "证据未齐" : status === "invalid" ? "证据无效" : status === "stale" ? "报告已过期" : "未配置";
+  return <section className={`panel release-readiness-panel ${status}`}>
+    <header className="ops-section-head">
+      <div><span>RELEASE READINESS</span><h2>试点发布证据</h2></div>
+      <strong className="release-readiness-status">{statusLabel}</strong>
+    </header>
+    <p>报告检查只说明当前挂载证据的校验结果。独立复核、最终签收和发布授权由对应交付流程确认。</p>
+    {evidenceHours === null
+      ? <p className="release-chain-failures">证据有效期配置无效，请联系发布负责人。当前链路不能通过。</p>
+      : evidenceHours !== undefined && <p>证据有效期：{evidenceHours} 小时</p>}
+    <ReleaseEvidencePreparation readiness={readiness} />
+    {status === "unavailable" || status === "invalid" || status === "stale" ? <p className="release-readiness-empty">{status === "unavailable" ? "当前服务未挂载 pilot-readiness.json，普通业务运行不受影响。" : status === "stale" ? evidenceHours == null ? "发布报告已过期，不能作为当前交付依据。" : `发布报告已超过 ${evidenceHours} 小时有效期，不能作为当前交付依据。` : "发布报告格式或读取状态异常，请回到 CI artifact 检查来源。"}</p> : <>
+      <div className="release-readiness-summary">
+        <div><span>当前试点报告检查</span><strong>{readiness.current_gate ? readiness.current_gate.pilot.passed ? "检查通过" : "已阻断" : "未复核"}</strong><small>原报告：{readiness.pilot_status ?? "未知"}</small></div>
+        <div><span>当前生产报告检查</span><strong>{readiness.current_gate ? readiness.current_gate.production.passed ? "检查通过" : "已阻断" : "未复核"}</strong><small>原报告：{readiness.production_status ?? "未知"}</small></div>
+        <div><span>原报告缺失项</span><strong>{readiness.pilot_missing?.length ?? 0} / {readiness.production_missing?.length ?? 0}</strong><small>试点 / 生产，当前待补见上方清单</small></div>
+        <div><span>{readiness.current_gate ? "当前门禁问题" : "原报告阻断/降级"}</span><strong>{readiness.current_gate ? `${readiness.current_gate.pilot.failure_count} / ${readiness.current_gate.production.failure_count}` : (readiness.pilot_failures?.length ?? 0) + (readiness.production_failures?.length ?? 0) + (readiness.production_degradations?.length ?? 0)}</strong><small>{readiness.current_gate ? "试点 / 生产，按目标分别计数" : "历史计数，尚未复核当前门禁"}</small></div>
+      </div>
+      <ReleaseIntakeGateIssues readiness={readiness} />
+      {readiness.workspace_observation && <ReleaseWorkspaceEvidence evidence={readiness.workspace_observation} />}
+      {readiness.postgres_execution && <ReleasePostgresEvidence evidence={readiness.postgres_execution} />}
+      {readiness.intake && <div className={`release-intake-summary ${readiness.intake.status}`}><div><span>客户证据摄取</span><strong>{readiness.intake.status === "passed" ? "已验证" : readiness.intake.status === "warning" ? "有提示" : "批次未通过"}</strong><small>{readiness.intake.target || "未标记目标"} · manifest {readiness.intake.manifest_hash ? `${readiness.intake.manifest_hash.slice(0, 10)}…` : "缺失"}</small></div><div><span>确认接收</span><b>{readiness.intake.status === "invalid" ? "未确认" : readiness.intake.accepted.length}</b></div><div><span>缺失</span><b>{readiness.intake.missing.length}</b></div><div><span>无效</span><b>{readiness.intake.invalid.length}</b><small>另有 {readiness.intake.failures.length} 条清单校验问题</small></div></div>}
+      {readiness.release_chain && <ReleaseChainSummary chain={readiness.release_chain} />}
+      {readiness.rollback_decision && <RollbackDecisionSummary decision={readiness.rollback_decision} archive={readiness.release_archive} />}
+      {readiness.release_archive_history && <ReleaseArchiveHistorySummary history={readiness.release_archive_history} />}
+      {readiness.release_event_log && <ReleaseEventLogSummary log={readiness.release_event_log} />}
+      <h3>原报告检查记录</h3>
+      <div className="release-readiness-checks">{readiness.checks.map((check) => <div key={check.key} className={`release-check ${check.status}`}><span>{check.status === "passed" ? "✓" : check.status === "passed_with_degradation" ? "!" : "×"}</span><strong>{check.label || check.key}</strong><small>{check.key === "deployment_identity" && check.deployment_identity ? `版本已绑定 · ${check.deployment_identity.commit_sha} · ${check.deployment_identity.migration_head}` : check.status === "passed" ? check.provenance?.signature ? `已签名 · ${check.provenance.signature.key_id ?? "Ed25519"}` : "已通过 · 未签名" : check.reason || check.status}</small></div>)}</div>
+    </>}
+  </section>;
+}
+
+export function ReleaseChainSummary({ chain }: { chain: NonNullable<ReleaseReadiness["release_chain"]> }) {
+  const statusLabel = chain.status === "ready" ? "发布链路一致" : chain.status === "blocked" ? "发布链路阻断" : "发布链路未齐"
+  const batchLabel = chain.batch_status === "aligned" ? `批次 ${chain.batch_id ?? "已对齐"}` : chain.batch_status === "mismatch" ? "批次不一致" : "未声明批次";
+  const signoff = chain.final_acceptance;
+  const signoffMissing = signoffMissingLabels(signoff?.missing);
+  const preflightLabel = { ready: "已通过", not_configured: "未挂载", blocked: "已阻断", invalid: "报告无效", incomplete: "尚未齐备" }[chain.preflight.status];
+  const preflightEvidenceLabel = chain.preflight.customer_evidence === false
+    ? "本机诊断 · 非客户证据"
+    : chain.preflight.customer_evidence === true
+      ? "客户证据"
+      : "来源未声明";
+  const custodyLabel = chain.custody.status === "accepted" ? `${chain.custody.artifact_count} 项已接收` : chain.custody.status === "not_configured" ? "未挂载" : chain.custody.status;
+  const signature = chain.preflight.signature;
+  const signatureLabel = signature?.trust_status === "verified" ? `受信 · ${signature.key_id ?? "Ed25519"}` : signature?.status === "invalid" ? "签名无效" : signature?.status === "present" ? "已签名 · 待信任" : "未签名";
+  const trustLabel = chain.preflight.trust_directory?.status === "verified" ? (chain.preflight.trust_directory.directory_id ?? "目录已验证") : chain.preflight.trust_directory?.status === "invalid" ? "目录无效" : chain.preflight.trust_directory?.status === "blocked" ? "目录阻断" : "未配置目录";
+  const execution = chain.customer_execution_chain;
+  const executionLabel = !execution || execution.status === "not_configured" ? "未挂载" : execution.status === "passed" ? `已通过 · ${execution.attempt_count} 次尝试` : execution.status === "blocked" ? "链路阻断" : "格式无效";
+  const executionScope = execution?.required_checks?.length ? execution.required_checks.join(" · ") : "未声明检查范围";
+  const deploymentIdentity = execution?.deployment_identity;
+  const deploymentIdentityLabel = deploymentIdentity ? `${deploymentIdentity.commit_sha} · ${deploymentIdentity.migration_head} · ${deploymentIdentity.image_digest.slice(0, 18)}…` : "未声明版本摘要";
+  const acceptance = chain.customer_acceptance;
+  const acceptanceLabel = !acceptance || acceptance.status === "not_configured" ? "未挂载" : acceptance.status === "accepted" ? `已接受 · ${acceptance.approver_id ?? "独立批准"}` : acceptance.status === "conditional" ? "有条件接受" : "需整改";
+  const acceptanceSla = acceptance?.sla;
+  const acceptanceSlaStatus = !acceptanceSla || acceptanceSla.status === "not_configured" ? "未配置" : acceptanceSla.status === "met" ? `按时 · ${formatTime(acceptanceSla.due_at ?? null)}` : acceptanceSla.status === "pending" ? `待完成 · ${formatTime(acceptanceSla.due_at ?? acceptanceSla.remediation_due_at ?? null)}` : acceptanceSla.status === "overdue" ? `已逾期 · ${formatTime(acceptanceSla.remediation_due_at ?? acceptanceSla.due_at ?? null)}` : "策略不可计算";
+  const acceptanceSlaLabel = acceptanceSla?.policy?.status === "approved" && acceptanceSla.policy.policy_ref ? `${acceptanceSlaStatus} · ${acceptanceSla.policy.policy_ref}` : acceptanceSlaStatus;
+  return <div className={`release-chain-summary ${chain.status}`}>
+    <div className="release-chain-head"><div><span>RELEASE CHAIN</span><strong>{statusLabel}</strong></div><small>{batchLabel}</small></div>
+    <div className="release-chain-items"><span><small>Preflight</small><b>{preflightLabel}</b></span><span><small>证据来源</small><b>{preflightEvidenceLabel}</b></span><span><small>签名与信任</small><b>{signatureLabel}</b></span><span><small>受信目录</small><b>{trustLabel}</b></span><span><small>客户执行链</small><b>{executionLabel}</b></span><span><small>检查范围</small><b>{executionScope}</b></span><span><small>部署版本</small><b>{deploymentIdentityLabel}</b></span><span><small>Custody / 失败分类</small><b>{custodyLabel}{chain.failure_codes.length ? ` · ${chain.failure_codes.join(" · ")}` : " · 无"}</b></span><span><small>客户联演验收</small><b>{acceptanceLabel}</b></span><span><small>验收 SLA</small><b>{acceptanceSlaLabel}</b></span></div>
+    {chain.target === "production" && chain.failure_codes.includes("trust_directory_invalid") && (
+      <p className="release-chain-failures">生产签名信任配置未通过。请挂载受信签名目录，并配置独立确认的目录 SHA-256。</p>
+    )}
+    {signoff && <p className="release-chain-failures">独立后置签收{signoff.policy === "dual_source" ? "（要求签名及双来源摘要）" : signoff.policy === "signed" ? "（要求受信签名）" : signoff.policy === "required" ? "（必需）" : ""}：{
+      signoff.status === "verified"
+        ? signoff.verification === "pinned_dual_source_summary" ? "受信签名已核验，固定的双来源摘要与原件一致" : signoff.verification === "trusted_signature" ? "材料与受信签名已核验" : "材料绑定已核验（未验证签名）"
+        : signoff.reason_code === "invalid_signoff_policy" ? "签收策略配置无效，请联系发布负责人"
+        : signoff.reason_code === "invalid_evidence_max_age" ? "证据有效期配置无效"
+        : signoff.status === "blocked" ? signoffRemediation(signoff.reason_code) ?? "核验未通过，请检查签收和交付原件"
+        : signoff.status === "incomplete" ? (signoffMissing.length ? `待补：${signoffMissing.join("、")}` : "材料未齐，请核对签收和交付原件")
+        : "未挂载签收材料"
+    }{signoff.evidence_max_age_hours !== undefined && ` · 签收证据有效期：${signoff.evidence_max_age_hours} 小时`}</p>}
+    {signoff?.status === "verified" && signoff.verification === "pinned_dual_source_summary" && (
+      <p className="release-chain-failures">
+        {signoff.restore_verification_elapsed_ms === undefined
+          ? "双来源摘要未提供可展示的备份恢复核验耗时。"
+          : `备份恢复核验耗时：${signoff.restore_verification_elapsed_ms} 毫秒（来自已核验的双来源摘要）。此值不用于判断 RTO、RPO 或发布资格。`}
+      </p>
+    )}
+    {chain.failure_codes.includes("production_release_revoked") && (
+      <p className="release-chain-failures">已核验的生产事件日志记录本次发布已撤销。请停止继续发布，并联系发布负责人。</p>
+    )}
+    {chain.failure_codes.includes("production_rollback_requires_review") && (
+      <p className="release-chain-failures">生产回滚仍需人工核对。请查看发布事件日志及回滚结果，再决定后续操作。</p>
+    )}
+    {chain.target === "production" && ["production_release_archive_missing", "archive_blocked", "archive_invalid"].some(code => chain.failure_codes.includes(code)) && (
+      <p className="release-chain-failures">当前生产归档不可用。请挂载与当前批次和就绪报告匹配的交付归档，再核对客户联演验收记录。</p>
+    )}
+    {chain.failure_codes.includes("production_customer_acceptance_missing") && (
+      <p className="release-chain-failures">生产尚缺客户联演验收记录。请取得独立批准的接受记录后挂载，再核对发布链路。</p>
+    )}
+    {chain.failure_codes.includes("production_readiness_gate_blocked") && (
+      <p className="release-chain-failures">当前生产门禁未通过。请查看「生产摄取检查阻断」和当前门禁待补项，修复后重新执行发布检查。</p>
+    )}
+    {(["blocked", "incomplete"].includes(chain.preflight.status)) && (["failed", "not_run"] as const).map(state => {
+      const actions = preflightActions(chain.preflight[state]);
+      if (!actions.length) return null;
+      return <details className="release-preflight-tasks" key={state} open={state === "failed"}>
+        <summary>{state === "failed" ? "预检失败" : "尚未执行"} · {actions.length} 项</summary>
+        <ul>{actions.map(([name, action]) => <li key={name}><strong>{name}</strong>　{action}</li>)}</ul>
+      </details>;
+    })}
+    {chain.preflight.status === "blocked" && chain.preflight.intake_reason_code === "intake_unrecognized_input" &&
+      <p className="release-chain-failures">Preflight 摄取：{unrecognizedIntakeAction}</p>}
+    {chain.preflight.status === "blocked" && chain.preflight.intake_reason_code === "intake_static_check_input" &&
+      <p className="release-chain-failures">预检摄取：{staticCheckIntakeAction}</p>}
+    {chain.preflight.status === "blocked" && chain.preflight.intake_reason_code === "intake_evidence_expired" &&
+      <p className="release-chain-failures">预检摄取 · {expiredIntakeAction}</p>}
+    {chain.preflight.status === "blocked" && chain.preflight.intake_reason_code === "intake_timestamp_unverified" &&
+      <p className="release-chain-failures">预检摄取 · {unverifiedIntakeTimestampAction}</p>}
+    {chain.preflight.status === "blocked" && chain.preflight.intake_reason_code === "intake_manifest_selection_mismatch" &&
+      <p className="release-chain-failures">预检摄取 · {intakeManifestSelectionAction}</p>}
+    {chain.preflight.status === "blocked" && chain.preflight.final_check_failures?.length ? (
+      <p className="release-chain-failures">最终预检：{chain.preflight.final_check_failures.join(" · ")}</p>
+    ) : null}
+    {(chain.preflight.verification_failures?.length ?? 0) > 0 && <p className="release-chain-failures">Preflight 校验：{chain.preflight.verification_failures?.slice(0, 3).join(" · ")}</p>}
+    {acceptance?.acknowledged_failure_codes?.length ? <p className="release-chain-failures">客户已声明处置：{acceptance.acknowledged_failure_codes.slice(0, 5).join(" · ")}</p> : null}
+    {execution?.status === "blocked" && execution.failures?.length ? <p className="release-chain-failures">执行链校验：{execution.failures.slice(0, 3).join(" · ")}</p> : null}
+    {chain.custody.status === "blocked" && chain.custody.failures?.length ? <p className="release-chain-failures">交付保管校验：{chain.custody.failures.slice(0, 3).join(" · ")}</p> : null}
+    {acceptance && acceptance.status !== "not_configured" && acceptance.status !== "accepted" && <p className="release-chain-failures">验收记录：{acceptance.failures?.slice(0, 3).join(" · ") || "需要客户责任人补充或整改"}</p>}
+  </div>;
+}
+
+function RollbackDecisionSummary({ decision, archive }: { decision: NonNullable<ReleaseReadiness["rollback_decision"]>; archive: ReleaseReadiness["release_archive"] }) {
+  const actionLabel = decision.recommended_action === "continue_release" ? "可继续发布" : decision.recommended_action === "stop_release_before_activation" ? "发布前停止" : "进入人工回滚复核";
+  const archiveLabel = archive?.status === "ready" ? `${archive.release_id || "已归档"} · ${archive.artifact_count} 项` : archive?.status === "not_configured" ? "未挂载归档" : "归档不可用";
+  const retentionLabel = archive?.retention_status === "active" ? `保留至 ${formatTime(archive.retention_until ?? null)}` : archive?.retention_status === "expired" ? "保留期已过" : archive?.retention_status === "invalid" ? "保留元数据无效" : "未声明保留期";
+  return <div className={`rollback-decision-summary ${decision.decision}`}>
+    <div className="rollback-decision-head"><div><span>ROLLBACK DECISION</span><strong>{actionLabel}</strong></div><small>{decision.can_auto_execute ? "可自动执行" : "仅建议，不自动执行"}</small></div>
+    <p>{decision.reason}</p>
+    {archive?.status === "blocked" && archive.failures?.length ? <p className="release-chain-failures">归档版本校验：{archive.failures.slice(0, 3).join(" · ")}</p> : null}
+    <div className="rollback-decision-meta"><span><small>归档引用</small><b>{archiveLabel}</b></span><span><small>原因码</small><b>{decision.reason_codes.length ? decision.reason_codes.join(" · ") : "无"}</b></span><span><small>回滚前置</small><b>{decision.rollback_reference_available ? "已有 hash-only 引用" : "需补齐上一通过版本"}</b></span><span><small>保留策略</small><b>{retentionLabel}</b></span></div>
+  </div>;
+}
+
+function ReleaseArchiveHistorySummary({ history }: { history: NonNullable<ReleaseReadiness["release_archive_history"]> }) {
+  const comparison = history.comparison;
+  return <div className="release-archive-history-summary">
+    <div className="release-archive-history-head"><div><span>RELEASE HISTORY</span><strong>{history.status === "loaded" ? `${history.entries.length} 个 hash-only 版本` : history.status === "not_configured" ? "未挂载历史目录" : "暂无可用历史"}</strong></div><small>{history.invalid_count ? `${history.invalid_count} 项无效索引已隐藏` : "仅显示安全摘要"}</small></div>
+    {comparison?.status === "available" ? <div className="release-history-comparison"><span><small>当前 / 上一版本</small><b>{comparison.current_release_id} / {comparison.previous_release_id}</b></span><span><small>artifact 数量变化</small><b>{(comparison.artifact_count_delta ?? 0) > 0 ? "+" : ""}{comparison.artifact_count_delta ?? 0}</b></span><span><small>新增 / 移除类型</small><b>{(comparison.artifact_kinds_added?.length ?? 0)} / {comparison.artifact_kinds_removed?.length ?? 0}</b></span></div> : <p className="release-history-empty">至少挂载两个有效 archive 后，才能生成当前与上一通过版本的差异摘要。</p>}
+  </div>;
+}
+
+export function ReleaseEventLogSummary({ log }: { log: NonNullable<ReleaseReadiness["release_event_log"]> }) {
+  const stateLabels = { active: "当前生效", revoked: "已撤销", review: "回滚复核中", rollback_executed: "已执行回滚", rollback_failed: "回滚失败", restored: "已恢复", unknown: "状态未知" } as const;
+  const eventLabels: Record<string, string> = { published: "发布", revoked: "撤销", rollback_review_requested: "发起回滚复核", rollback_approved: "批准回滚", rollback_executed: "执行回滚", rollback_failed: "回滚失败", restored: "恢复完成" };
+  const state = log.rollback_state ? stateLabels[log.rollback_state] : "未记录";
+  const failures = log.failures ?? [];
+  const timeline = log.timeline ?? [];
+  return <div className={`release-event-log-summary ${log.status}`}>
+    <div className="release-event-log-head"><div><span>RELEASE EVENTS</span><strong>{log.status === "accepted" ? `${state} · ${log.event_count} 条事件` : log.status === "not_configured" ? "未挂载事件日志" : "事件日志不可用"}</strong></div><small>{failures.length ? failures.join(" · ") : `${log.release_batch_id ? `批次 ${log.release_batch_id} · ` : ""}${log.tenant_id ? `租户 ${log.tenant_id} · ` : ""}只显示哈希链摘要`}</small></div>
+    {(log.signature || log.trust_directory) && <div className="release-event-log-trust"><span><small>签名</small><b>{log.signature?.trust_status === "verified" ? `已验证 · ${log.signature.key_id ?? "Ed25519"}` : log.signature?.trust_status === "missing" ? "缺少签名" : log.signature?.trust_status === "blocked" ? "签名未通过" : "未配置受信校验"}</b></span><span><small>受信目录</small><b>{log.trust_directory?.status === "verified" ? (log.trust_directory.directory_id ?? "已验证") : log.trust_directory?.status === "invalid" ? "目录无效" : log.trust_directory?.status === "blocked" ? "目录阻断" : "未配置"}</b></span></div>}
+    {timeline.length ? <div className="release-event-timeline">{timeline.slice().reverse().map((event, index) => <div key={`${event.event_type}-${event.occurred_at}-${index}`}><i /><span><b>{eventLabels[event.event_type] ?? event.event_type}</b><small>{formatTime(event.occurred_at)}{event.change_ticket_ref ? ` · ${event.change_ticket_ref}` : ""}{event.reason_code ? ` · ${event.reason_code}` : ""}</small></span></div>)}</div> : <p className="release-history-empty">事件日志由受保护发布流程或客户变更系统生成后挂载。</p>}
+  </div>;
 }
 
 function OpsMetric({ label, value, detail, tone, unit = "笔" }: { label: string; value: number; detail: string; tone: string; unit?: string }) { return <div className={`ops-metric ${tone}`}><span>{label}</span><strong>{value}<small>{unit}</small></strong><p>{detail}</p><i /></div>; }

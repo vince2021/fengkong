@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
+from rating.input_contract import RESERVED_PROFILE_KEYS
 
 
 CounterpartyIdentifier = Annotated[
@@ -30,36 +31,6 @@ CreditCode = Annotated[
     StringConstraints(strip_whitespace=True, to_upper=True, min_length=8, max_length=64, pattern=r"^[0-9A-Z-]+$"),
 ]
 ChangeReason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=1000)]
-
-
-RESERVED_PROFILE_KEYS = {
-    "id",
-    "tenant_id",
-    "counterparty_id",
-    "credit_code",
-    "name",
-    "counterparty_type",
-    "industry",
-    "cooperation_status",
-    "is_key_counterparty",
-    "requested_limit",
-    "current_limit",
-    "current_payment_term_days",
-    "current_rating",
-    "current_segment",
-    "external",
-    "internal",
-    "financial",
-    "status",
-    "source_type",
-    "profile_hash",
-    "row_version",
-    "created_at",
-    "updated_at",
-    "archived_at",
-    "archived_by",
-    "archive_reason",
-}
 
 
 class CounterpartyCreate(BaseModel):
@@ -253,6 +224,29 @@ class CounterpartyImportCommit(BaseModel):
     reason: ChangeReason
 
 
+class CounterpartyImportContractField(BaseModel):
+    target_field: str
+    label: str
+    data_type: Literal["string", "enum", "boolean", "number", "integer", "object"]
+    required: bool
+    unit: str | None
+    enum_values: list[str]
+    purpose: str
+
+
+class CounterpartyImportContractView(BaseModel):
+    schema_version: Literal["counterparty-import-contract-v1"]
+    contract_version: str
+    contract_hash: str
+    file_formats: list[Literal["json", "csv"]]
+    max_rows: int
+    max_bytes: int
+    commit_mode: Literal["atomic_all_or_nothing"]
+    unknown_field_policy: Literal["preserve_as_extension"]
+    quality_gate: dict[str, float]
+    fields: list[CounterpartyImportContractField]
+
+
 class CounterpartyImportView(BaseModel):
     id: str
     tenant_id: str
@@ -273,6 +267,7 @@ class CounterpartyImportView(BaseModel):
     skip_count: int
     committed_count: int
     row_receipts: list[dict[str, Any]]
+    quality_report: dict[str, Any]
     precheck_reason: str
     commit_reason: str | None
     created_by: str
@@ -291,6 +286,35 @@ class CounterpartyImportPage(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class CounterpartyDecisionDraftItem(BaseModel):
+    id: str
+    name: str
+    counterparty_type: Literal["supplier", "customer"]
+    current_rating: str | None
+    source_type: str
+
+
+class CounterpartyDecisionDraftExclusion(BaseModel):
+    counterparty_id: str
+    reason: Literal["not_written_by_batch", "duplicate_subject", "counterparty_missing", "counterparty_archived", "profile_changed"]
+
+
+class CounterpartyImportDecisionDraft(BaseModel):
+    schema_version: Literal["counterparty-import-decision-draft-v1"]
+    tenant_id: str
+    source_batch_id: str
+    source_import_key: str
+    source_preview_hash: str
+    suggested_job_key: str
+    items: list[CounterpartyDecisionDraftItem]
+    total: int
+    limit: int
+    offset: int
+    excluded: list[CounterpartyDecisionDraftExclusion]
+    require_quality_evidence: Literal[True]
+    scope: Literal["selection_draft_only"]
 
 
 class CounterpartyImportCorrectionDraft(BaseModel):

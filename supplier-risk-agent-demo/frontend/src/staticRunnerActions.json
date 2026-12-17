@@ -1,0 +1,167 @@
+{
+  "actions": [
+    {
+      "keys": [
+        "runner_controlled_config_source",
+        "runner_controlled_config_content",
+        "config_fields",
+        "config_version"
+      ],
+      "label": "获批 Runner 主配置",
+      "owner": "客户环境管理员、Runner 管理员",
+      "action": "核对 CUSTOMER_EVIDENCE_CONFIG_PATH 指向批准提交中的普通 JSON 文件；按当前模板修正版本和字段后重新预检。"
+    },
+    {
+      "keys": [
+        "tenant_id",
+        "release_batch_id",
+        "execution_id",
+        "workflow_binding_target",
+        "workflow_binding_tenant_id",
+        "workflow_binding_release_batch_id",
+        "workflow_binding_execution_id"
+      ],
+      "label": "目标、租户、批次与执行编号",
+      "owner": "客户环境管理员",
+      "action": "按批准记录使工作流的目标、租户和批次与 Runner 配置一致；执行编号使用 workflow-execution 或本次实际运行尝试编号。"
+    },
+    {
+      "keys": [
+        "workflow_output_directory"
+      ],
+      "label": "本次执行目录",
+      "owner": "Runner 管理员",
+      "action": "为本次运行准备隔离的干净工作区；保留先前失败的受控记录，不覆盖原输出目录。"
+    },
+    {
+      "keys": [
+        "commit_sha",
+        "deployment_identity",
+        "deployment_commit",
+        "workflow_binding_commit_sha",
+        "workflow_binding_deployment_commit"
+      ],
+      "label": "批准提交与部署版本",
+      "owner": "交付负责人、客户环境管理员",
+      "action": "从待验收部署核对提交、镜像摘要和迁移版本，并与批准记录对齐。"
+    },
+    {
+      "keys": [
+        "signing_material",
+        "signing_key",
+        "signing_trust",
+        "ci_signing"
+      ],
+      "label": "执行证据签名",
+      "owner": "交付负责人、客户信任管理员",
+      "action": "在受控密钥存储内配置有效签发密钥及对应密钥编号。"
+    },
+    {
+      "keys": [
+        "trust_directory",
+        "trust_anchor",
+        "trust_directory_content",
+        "trust_controlled_config_source",
+        "trust_hash"
+      ],
+      "label": "公钥目录与独立摘要",
+      "owner": "客户信任管理员",
+      "action": "核对获批提交中的公钥目录及 CUSTOMER_EVIDENCE_TRUST_PATH，并通过独立批准渠道取得目录 SHA-256。"
+    },
+    {
+      "keys": [
+        "oidc_adapter",
+        "oidc_executable",
+        "oidc_script"
+      ],
+      "label": "OIDC 适配程序",
+      "owner": "客户身份管理员、Runner 管理员",
+      "action": "确定实际登录验收入口，在受控 Runner 安装所需工具及脚本。"
+    },
+    {
+      "keys": [
+        "oidc_browser_invocation",
+        "oidc_browser_script",
+        "oidc_browser_package_files",
+        "oidc_browser_executable"
+      ],
+      "label": "OIDC 浏览器运行环境",
+      "owner": "Runner 管理员",
+      "action": "核对内置浏览器启动方式，预装适配脚本、匹配的 Playwright 和 Chromium。"
+    },
+    {
+      "keys": [
+        "oidc_controlled_config_source"
+      ],
+      "label": "获批 OIDC 配置文件",
+      "owner": "客户身份管理员、平台实施人",
+      "action": "核对 CUSTOMER_OIDC_BROWSER_CONFIG_PATH 指向批准提交中的普通 JSON 文件；凭据仍由受控密钥存储注入。"
+    },
+    {
+      "keys": [
+        "oidc_browser_config_file",
+        "oidc_browser_config_contract",
+        "oidc_browser_endpoints",
+        "oidc_browser_timeout",
+        "oidc_browser_selectors"
+      ],
+      "label": "OIDC 浏览器配置",
+      "owner": "客户身份管理员、平台实施人",
+      "action": "核对获批平台与身份提供方地址、登录表单和浏览器配置。"
+    },
+    {
+      "keys": [
+        "oidc_browser_account_scope"
+      ],
+      "label": "OIDC 验收账号",
+      "owner": "客户身份管理员",
+      "action": "准备主租户两个角色和异租户对照账号；凭据仅通过受控存储注入。"
+    },
+    {
+      "keys": [
+        "workspace_executable",
+        "workspace_module_path",
+        "workspace_invocation"
+      ],
+      "label": "工作区适配程序",
+      "owner": "Runner 管理员",
+      "action": "在受控 Runner 安装项目依赖，并将批准检出的项目绝对路径加入 PYTHONPATH。"
+    },
+    {
+      "keys": [
+        "workspace_endpoint",
+        "workspace_credential",
+        "oidc_workspace_origin"
+      ],
+      "label": "工作区 HTTPS 地址与凭据",
+      "owner": "平台实施人、客户身份管理员",
+      "action": "提供获批的同源 HTTPS 工作区地址，通过受控环境注入受限凭据。"
+    },
+    {
+      "keys": [
+        "backup_adapter",
+        "backup_executable",
+        "backup_script",
+        "backup_client_tools"
+      ],
+      "label": "备份恢复适配程序",
+      "owner": "客户数据库和存储负责人、Runner 管理员",
+      "action": "提供获批的恢复入口与所需工具，在受控 Runner 复跑静态检查。"
+    },
+    {
+      "keys": [
+        "backup_config_file",
+        "backup_config_contract",
+        "backup_controlled_config_source"
+      ],
+      "label": "备份与恢复目标配置",
+      "owner": "客户数据库和存储负责人",
+      "action": "核对受控配置、源库和独立恢复目标的声明；执行前单独确认目标为空且已获批。"
+    }
+  ],
+  "fallback": {
+    "label": "其他阻断",
+    "owner": "Runner 管理员",
+    "action": "在受控 Runner 查看本次原始静态诊断，按未通过项逐一排查。"
+  }
+}

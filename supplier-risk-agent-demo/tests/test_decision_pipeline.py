@@ -19,6 +19,7 @@ from rating.decision_pipeline import (
     load_active_rule_set,
     load_rule_set_rules,
     run_decision_pipeline,
+    run_decision_pipeline_sandbox,
 )
 from rating.template_resolver import resolve_template
 from tests.database_support import IsolatedTestDatabase
@@ -106,6 +107,38 @@ def _fixtures() -> tuple[dict, dict]:
         (BASE_DIR / "data" / "counterparties.json").read_text(encoding="utf-8")
     )
     return deepcopy(counterparties[0]), resolve_template("general", templates)
+
+
+class DecisionPipelineRuntimeEvidenceTest(unittest.TestCase):
+    def test_complete_runtime_evidence_keeps_missing_nonhits_and_policy_skips(self):
+        counterparty, config = _fixtures()
+        context = {"counterparty": counterparty, "config": config}
+        pipeline = {"code": "TRACE", "version": 1, "stages_json": [
+            {"stage_type": "scoring"}, {"stage_type": "strong_rules", "rule_set_code": "SET"},
+            {"stage_type": "admission"},
+        ]}
+        definitions = {}
+        for index, (code, expression, enabled) in enumerate([
+            ("MISSING", "absent > 0", True),
+            ("HIT", "external_dishonesty_count == 0", True),
+            ("LATER", "another_absent > 0", True),
+            ("OFF", "disabled_field > 0", False),
+        ]):
+            definitions[code] = {"code": code, "name": code, "version": 1,
+                                 "enabled": enabled, "priority": index, "conditions_json": [{"expression": expression}],
+                                 "actions_json": []}
+        result = run_decision_pipeline_sandbox(pipeline, {"SET": {"code": "SET", "version": 1, "rule_codes": list(definitions), "evaluation_strategy": "first_hit"}}, definitions, context)
+        self.assertTrue(result["ok"])
+        evidence = context["pipeline_trace"]["stages"][1]["output"]["evaluation_evidence"]
+        self.assertEqual(evidence["schema_version"], "rule-runtime-evaluation-v1")
+        self.assertEqual(evidence["referenced_count"], 4)
+        self.assertEqual(evidence["evaluated_count"], 2)
+        self.assertEqual(evidence["degraded_count"], 1)
+        self.assertEqual(evidence["triggered_count"], 1)
+        self.assertEqual(evidence["skipped_first_hit_count"], 1)
+        self.assertEqual(evidence["skipped_disabled_count"], 1)
+        self.assertEqual(evidence["rules"][0]["conditions"][0]["missing_inputs"], ["absent"])
+        self.assertIsNone(evidence["rules"][2]["triggered"])
 
 
 class DecisionPipelineDatabaseTest(unittest.TestCase):

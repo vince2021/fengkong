@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.counterparty_repository import CounterpartyError, CounterpartyRepository
 from backend.dependencies import get_approval_repository, get_counterparty_repository, get_document_repository, get_object_storage
@@ -18,7 +19,7 @@ from backend.document_precheck import precheck_document
 from backend.repository import ApprovalCaseRepository, ConcurrentUpdateError, DocumentRepository, TaskOwnershipConflict
 from backend.schemas import DocumentCaseLinkRequest, DocumentReviewRequest, RenewalDocumentCarryoverRequest
 from backend.security import Principal, enforce_counterparty_scope, require_permissions
-from backend.storage import ObjectStorage
+from backend.storage import ObjectStorage, delete_stored_object, read_document_object
 
 
 router = APIRouter(prefix="/documents", tags=["documents"])
@@ -75,7 +76,7 @@ async def upload_document(
     document_id = str(uuid4())
     object_key = f"{principal.tenant_id}/{counterparty_id}/{document_id}{suffix}"
     digest = hashlib.sha256(content).hexdigest()
-    storage.put(object_key, content, content_type)
+    object_version_id = storage.put(object_key, content, content_type)
     try:
         return repository.create(
             principal.tenant_id,
@@ -86,6 +87,7 @@ async def upload_document(
                 "document_type": document_type,
                 "original_name": file.filename or "未命名文件",
                 "object_key": object_key,
+                "object_version_id": object_version_id,
                 "content_type": content_type,
                 "size_bytes": len(content),
                 "sha256": digest,
@@ -98,16 +100,16 @@ async def upload_document(
             principal.subject,
         )
     except (LookupError, ValueError) as exc:
-        storage.delete(object_key)
+        delete_stored_object(storage, object_key, object_version_id)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except TaskOwnershipConflict as exc:
-        storage.delete(object_key)
+        delete_stored_object(storage, object_key, object_version_id)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ConcurrentUpdateError as exc:
-        storage.delete(object_key)
+        delete_stored_object(storage, object_key, object_version_id)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception:
-        storage.delete(object_key)
+        delete_stored_object(storage, object_key, object_version_id)
         raise
 
 
@@ -188,14 +190,22 @@ def carry_over_renewal_documents(
             }
         raise HTTPException(status_code=422, detail="原授信没有符合时效与核验要求的可承接资料")
 
-    copied_objects: list[tuple[str, str]] = []
+    copied_objects: list[tuple[str, str, str | None]] = []
+
+    def cleanup_unused_objects() -> None:
+        while copied_objects:
+            # Remove before I/O: an ambiguous/denied delete must not be retried
+            # by another exception handler. Retain failures for manual review.
+            _, object_key, object_version_id = copied_objects.pop()
+            delete_stored_object(storage, object_key, object_version_id)
+
     metadata_rows = []
     now = datetime.now(timezone.utc)
     try:
         for item in reusable:
             source = item["source_document"]
             try:
-                content = storage.get(source["object_key"])
+                content = read_document_object(storage, source)
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=409, detail=f"来源资料对象不存在：{source['original_name']}") from exc
             if hashlib.sha256(content).hexdigest() != source["sha256"]:
@@ -203,8 +213,8 @@ def carry_over_renewal_documents(
             document_id = str(uuid4())
             suffix = _safe_suffix(source["original_name"])
             object_key = f"{principal.tenant_id}/{approval_case['counterparty_id']}/{document_id}{suffix}"
-            storage.put(object_key, content, source["content_type"])
-            copied_objects.append((document_id, object_key))
+            object_version_id = storage.put(object_key, content, source["content_type"])
+            copied_objects.append((document_id, object_key, object_version_id))
             metadata_rows.append(
                 {
                     "id": document_id,
@@ -213,6 +223,7 @@ def carry_over_renewal_documents(
                     "document_type": source["document_type"],
                     "original_name": source["original_name"],
                     "object_key": object_key,
+                    "object_version_id": object_version_id,
                     "content_type": source["content_type"],
                     "size_bytes": source["size_bytes"],
                     "sha256": source["sha256"],
@@ -232,9 +243,10 @@ def carry_over_renewal_documents(
             )
         result = repository.carry_over(principal.tenant_id, metadata_rows, principal.name)
         created_ids = set(result["created_ids"])
-        for document_id, object_key in copied_objects:
-            if document_id not in created_ids:
-                storage.delete(object_key)
+        # Metadata is committed. Later cleanup/refresh failures must never
+        # compensate objects now referenced by successfully created records.
+        copied_objects = [item for item in copied_objects if item[0] not in created_ids]
+        cleanup_unused_objects()
         refreshed = assess_renewal_document_carryover(
             repository.list(principal.tenant_id, case_id=source_case_id),
             repository.list(principal.tenant_id, case_id=request.case_id),
@@ -249,20 +261,16 @@ def carry_over_renewal_documents(
             "idempotent": result["idempotent"],
         }
     except HTTPException:
-        for _, object_key in copied_objects:
-            storage.delete(object_key)
+        cleanup_unused_objects()
         raise
     except (LookupError, ValueError) as exc:
-        for _, object_key in copied_objects:
-            storage.delete(object_key)
+        cleanup_unused_objects()
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ConcurrentUpdateError as exc:
-        for _, object_key in copied_objects:
-            storage.delete(object_key)
+        cleanup_unused_objects()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception:
-        for _, object_key in copied_objects:
-            storage.delete(object_key)
+        cleanup_unused_objects()
         raise
 
 
@@ -315,11 +323,11 @@ def get_document_correction_comparison(
     except CounterpartyError as exc:
         raise HTTPException(status_code=404, detail="客商不存在") from exc
     try:
-        previous_content = storage.get(previous_document["object_key"])
+        previous_content = read_document_object(storage, previous_document)
     except FileNotFoundError:
         previous_content = b""
     try:
-        current_content = storage.get(current_document["object_key"])
+        current_content = read_document_object(storage, current_document)
     except FileNotFoundError:
         current_content = b""
     return build_document_version_comparison(
@@ -358,7 +366,7 @@ def get_document_prechecks(
         except CounterpartyError as exc:
             raise HTTPException(status_code=404, detail="客商不存在") from exc
         try:
-            content = storage.get(document["object_key"])
+            content = read_document_object(storage, document)
         except FileNotFoundError:
             content = b""
         results.append(precheck_document(document, content, counterparty))
@@ -393,7 +401,7 @@ def review_document(
     ]
     integrity_check = next(item for item in canonical_checks if item["key"] == "integrity")
     try:
-        stored_content = storage.get(document["object_key"])
+        stored_content = read_document_object(storage, document)
         stored_hash_matches = hashlib.sha256(stored_content).hexdigest() == document["sha256"]
     except FileNotFoundError:
         stored_hash_matches = False
@@ -461,11 +469,26 @@ def download_document(
         raise HTTPException(status_code=404, detail="资料不存在")
     enforce_counterparty_scope(principal, document["counterparty_id"])
     try:
-        content = storage.get(document["object_key"])
+        content = read_document_object(storage, document)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="资料对象不存在") from exc
+    if len(content) != document["size_bytes"] or hashlib.sha256(content).hexdigest() != document["sha256"]:
+        raise HTTPException(status_code=409, detail="资料对象完整性校验失败，请联系管理员核查存储或恢复结果")
+    try:
+        audit = repository.record_download_prepared(principal.tenant_id, document, principal.subject, principal.client_id)
+    except ConcurrentUpdateError as exc:
+        repository.session.rollback()
+        raise HTTPException(status_code=409, detail="资料已更新，请刷新后重新下载") from exc
+    except SQLAlchemyError as exc:
+        repository.session.rollback()
+        raise HTTPException(status_code=503, detail="下载审计暂时不可用，请稍后重试") from exc
     filename = quote(document["original_name"])
-    return Response(content=content, media_type=document["content_type"], headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}", "X-Content-SHA256": document["sha256"]})
+    return Response(content=content, media_type=document["content_type"], headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{filename}", "X-Content-SHA256": document["sha256"],
+        "X-Download-Audit-Id": audit["id"], "X-Download-Audit-Hash": audit["event_hash"],
+        "Cache-Control": "private, no-store",
+        **({"X-Object-Version-Id": document["object_version_id"]} if document["object_version_id"] is not None else {}),
+    })
 
 
 def _renewal_document_context(

@@ -40,7 +40,9 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
     )
     for name in ("comparison_run_id", "comparison_evidence_hash", "status", "valid_until", "request_hash", "requested_by", "created_at"):
-        op.create_index(f"ix_rule_center_replay_comparison_exceptions_{name}", "rule_center_replay_comparison_exceptions", [name])
+        # ORM-generated names use SQLAlchemy's deterministic dialect truncation.
+        # Mark this equivalent generated name likewise for PostgreSQL's 63 limit.
+        op.create_index(op.f(f"ix_rule_center_replay_comparison_exceptions_{name}"), "rule_center_replay_comparison_exceptions", [name])
     op.create_index("ix_replay_comparison_exception_run_created", "rule_center_replay_comparison_exceptions", ["comparison_run_id", "created_at"])
 
 

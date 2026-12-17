@@ -16,7 +16,8 @@ if config.config_file_name is not None:
 
 database_url = os.getenv("DATABASE_URL")
 if database_url:
-    config.set_main_option("sqlalchemy.url", database_url)
+    # ConfigParser interpolation must preserve percent-encoded URL bytes.
+    config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 
@@ -31,6 +32,21 @@ def run_migrations_online() -> None:
     connectable = engine_from_config(config.get_section(config.config_ini_section, {}), prefix="sqlalchemy.", poolclass=pool.NullPool)
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
+        work_function = context.get_context().opts["fn"]
+
+        def checked_migration_plan(revisions, migration_context):
+            steps = list(work_function(revisions, migration_context))
+            # Check the entire downgrade path before SQLite can apply nontransactional DDL.
+            for step in steps:
+                if getattr(step, "is_upgrade", True):
+                    continue
+                module = getattr(getattr(step, "revision", None), "module", None)
+                preflight = getattr(module, "downgrade_preflight", None)
+                if preflight:
+                    preflight(connection)
+            return steps
+
+        context.configure(connection=connection, target_metadata=target_metadata, fn=checked_migration_plan)
         with context.begin_transaction():
             context.run_migrations()
 

@@ -5,10 +5,18 @@ import unittest
 from rating.expression_engine import (
     ExpressionSecurityError,
     evaluate_expression,
+    expression_dependencies,
 )
 
 
 class TestExpressionSecurity(unittest.TestCase):
+    def test_dependencies_are_static_and_share_security_validation(self):
+        self.assertEqual(expression_dependencies('round(a / b) > 0 and contains(["x"], status)'), ["a", "b", "status"])
+        self.assertEqual(expression_dependencies("1 / 0"), [])
+        for expression in ("().__class__", "import os", "x[0]", "eval('1')"):
+            with self.subTest(expression=expression), self.assertRaises(ExpressionSecurityError):
+                expression_dependencies(expression)
+
     def test_rejects_attribute_access(self):
         with self.assertRaises(ExpressionSecurityError):
             evaluate_expression("().__class__", {})

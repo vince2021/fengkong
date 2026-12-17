@@ -15,10 +15,13 @@ from uuid import uuid4
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from backend.counterparty_repository import CounterpartyRepository
-from backend.db_models import DecisionJobRecord, DecisionWebhookDeliveryRecord
+from backend.db_models import DecisionJobItemRecord, DecisionJobRecord, DecisionWebhookDeliveryRecord
 from backend.decision_api import DecisionApiError, execute_decision
+from backend.decision_input_snapshot import capture_decision_input, validate_input_snapshot, input_capture_summary
+from backend.decision_job_ownership import ExecutionLease, ExecutionOwnershipLost, LEASE_SECONDS, database_now, guard_ownership, claim_expired_execution, utc
 from backend.repository import AuditRepository, DemoRepository, ModelGovernanceRepository, content_hash
 from backend.schemas import DecisionFieldMappingPreview, DecisionJobCreate
 from backend.security import Principal
@@ -100,6 +103,7 @@ class DecisionJobRepository:
                 selection = item.assets
                 frozen_items.append({
                     "request_id": item.request_id,
+                    "input_snapshot": capture_decision_input(item, self.session, CounterpartyRepository(self.session), principal),
                     "assets": resolver.resolve_routed_graph(
                         principal.tenant_id, selection.model_key,
                         item.counterparty_id or str((item.input or {}).get("id") or item.request_id),
@@ -116,6 +120,7 @@ class DecisionJobRepository:
         asset_snapshot = {
             "schema_version": "tenant-runtime-assets-v1",
             "capture_status": "frozen_at_queue",
+            "input_capture_version": "decision-job-input-snapshot-v1",
             "items": frozen_items,
         }
         asset_snapshot["resolution_hash"] = content_hash([
@@ -137,9 +142,10 @@ class DecisionJobRepository:
         self.session.add(record)
         try:
             self.session.flush()
+            self._create_item_journal(record)
             self.audit.append(
                 "decision_job", record.id, "decision_job_queued", principal.subject,
-                {"job_key": record.job_key, "tenant_id": record.tenant_id, "total_count": record.total_count, "request_hash": record.request_hash, "assets_hash": assets_hash, "asset_resolution_hash": asset_snapshot["resolution_hash"]},
+                {"job_key": record.job_key, "tenant_id": record.tenant_id, "total_count": record.total_count, "request_hash": record.request_hash, "assets_hash": assets_hash, "asset_resolution_hash": asset_snapshot["resolution_hash"], "input_snapshot_hashes": [item["input_snapshot"]["snapshot_hash"] for item in frozen_items]},
             )
             self.session.commit()
         except IntegrityError:
@@ -161,6 +167,93 @@ class DecisionJobRepository:
         self.session.refresh(record)
         return serialize_job(record), False
 
+    def _create_item_journal(self, job: DecisionJobRecord) -> None:
+        frozen = {item["request_id"]: item["assets"] for item in job.asset_snapshot_json["items"]}
+        for index, request in enumerate(job.request_json["requests"]):
+            self.session.add(DecisionJobItemRecord(
+                job_id=job.id, item_index=index, tenant_id=job.tenant_id,
+                request_id=request["request_id"], request_hash=content_hash(request),
+                assets_hash=content_hash(frozen[request["request_id"]]), status="pending",
+                result_json={}, failure_json={},
+            ))
+        self.session.flush()
+
+    def progress(self, job_id: str, principal: Principal) -> dict:
+        job = self.get(job_id, principal)
+        rows = self.session.scalars(select(DecisionJobItemRecord).where(
+            DecisionJobItemRecord.job_id == job.id,
+            DecisionJobItemRecord.tenant_id == job.tenant_id,
+        ).order_by(DecisionJobItemRecord.item_index)).all()
+        if rows:
+            self._verify_item_journal(job, rows)
+        return {
+            "schema_version": "decision-job-progress-v1", "read_only": True,
+            "job_id": job.id, "job_status": job.status, "journal_available": bool(rows),
+            "total_count": job.total_count,
+            "settled_count": sum(row.status != "pending" for row in rows),
+            "items": [{**serialize_job_item(row), "input_capture": input_capture_summary(next(
+                (item.get("input_snapshot") for item in job.asset_snapshot_json.get("items", []) if item["request_id"] == row.request_id), None))} for row in rows],
+            "limitations": ["条目日志不是批量完成证据；普通run拒绝running，受控恢复需另行检查权限与过期租约",
+                            "新任务固定排队输入及质量证据，策略变化仍会阻断；历史无输入快照不能声称可复现",
+                            "历史任务无日志时不补造条目结果"],
+        }
+
+    def _verify_item_journal(self, job: DecisionJobRecord, rows: list[DecisionJobItemRecord]) -> None:
+        try:
+            self._check_item_journal(job, rows)
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
+            raise DecisionApiError("DECISION_JOB_JOURNAL_INTEGRITY_FAILED", "批量条目日志结构异常，请保留原任务并核对", 409, {"job_id": job.id}) from exc
+
+    def _check_item_journal(self, job: DecisionJobRecord, rows: list[DecisionJobItemRecord]) -> None:
+        requests = job.request_json["requests"]
+        frozen = {item["request_id"]: item["assets"] for item in job.asset_snapshot_json["items"]}
+        captured = {item["request_id"]: item.get("input_snapshot") for item in job.asset_snapshot_json["items"]}
+        valid = content_hash(job.request_json) == job.request_hash and content_hash(job.asset_snapshot_json) == job.assets_hash
+        valid = valid and len(rows) == job.total_count == len(requests)
+        parsed = DecisionJobCreate.model_validate(job.request_json).requests if job.asset_snapshot_json.get("input_capture_version") else None
+        for index, row in enumerate(rows):
+            if not valid:
+                break
+            request = requests[index]
+            if job.asset_snapshot_json.get("input_capture_version"):
+                validate_input_snapshot(captured.get(row.request_id), parsed[index], job.tenant_id)
+            valid = (row.item_index == index and row.tenant_id == job.tenant_id
+                     and row.request_id == request["request_id"] and row.request_hash == content_hash(request)
+                     and row.assets_hash == content_hash(frozen.get(row.request_id)))
+            if row.status == "pending":
+                valid = valid and row.execution_generation == 0 and not row.result_json and not row.failure_json and row.outcome_hash is None and row.completed_at is None
+            else:
+                valid = valid and row.status in {"succeeded", "failed"}
+                valid = valid and (row.execution_generation == 0 if job.execution_generation == 0
+                                   else 1 <= row.execution_generation <= job.execution_generation)
+                valid = valid and row.completed_at is not None and row.outcome_hash == content_hash(job_item_outcome(row))
+                outcome = row.result_json if row.status == "succeeded" else row.failure_json
+                valid = valid and outcome.get("index") == index and outcome.get("request_id") == row.request_id
+                valid = valid and bool(row.result_json) == (row.status == "succeeded") and bool(row.failure_json) == (row.status == "failed")
+        if valid and job.status in {"completed", "completed_with_errors", "failed"}:
+            results = [row.result_json for row in rows if row.status == "succeeded"]
+            failures = [row.failure_json for row in rows if row.status == "failed"]
+            valid = (all(row.status != "pending" for row in rows)
+                     and results == job.results_json and failures == job.failures_json
+                     and len(results) == job.succeeded_count and len(failures) == job.failed_count)
+        if not valid:
+            raise DecisionApiError("DECISION_JOB_JOURNAL_INTEGRITY_FAILED", "批量条目日志与原任务不一致，请保留原任务并核对", 409, {"job_id": job.id})
+
+    def _settle_item(self, job_id: str, index: int, result: dict | None, failure: dict | None, *, lease: ExecutionLease) -> None:
+        guard_ownership(self.session, lease)
+        row = self.session.get(DecisionJobItemRecord, (job_id, index))
+        if row is None or row.status != "pending":
+            raise DecisionApiError("DECISION_JOB_ITEM_STATE_CONFLICT", "批量条目状态已变化，不能覆盖原记录", 409)
+        row.execution_generation = lease.generation
+        row.status = "succeeded" if result is not None else "failed"
+        row.result_json, row.failure_json = result or {}, failure or {}
+        row.completed_at = datetime.now(timezone.utc)
+        row.outcome_hash = content_hash(job_item_outcome(row))
+        # The decision and its journal outcome share this commit. Do not put
+        # journal persistence inside the execution-error catch/retry path.
+        guard_ownership(self.session, lease, renew=True)
+        self.session.commit()
+
     def _check_capacity(self, profile: dict, requested_count: int) -> None:
         running = self.session.scalar(
             select(func.count(DecisionJobRecord.id)).where(
@@ -172,11 +265,14 @@ class DecisionJobRepository:
                 "RATE_LIMIT_EXCEEDED", "并行批量任务数已达到接入配额", 429,
                 {"limit_type": "concurrent_jobs", "limit": profile["concurrent_job_limit"], "retry_after_seconds": 5},
             )
-        today = datetime.now(timezone.utc).date().isoformat()
+        # UTC bounds avoid session-timezone date casts and work on both databases.
+        day_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        day_end = day_start + timedelta(days=1)
         used = self.session.scalar(
             select(func.coalesce(func.sum(DecisionJobRecord.total_count), 0)).where(
                 DecisionJobRecord.tenant_id == profile["tenant_id"],
-                func.date(DecisionJobRecord.created_at) == today,
+                DecisionJobRecord.created_at >= day_start,
+                DecisionJobRecord.created_at < day_end,
             )
         ) or 0
         if used + requested_count > profile["daily_item_quota"]:
@@ -211,16 +307,105 @@ class DecisionJobRepository:
         governance: ModelGovernanceRepository,
     ) -> dict:
         record = self.get(job_id, principal)
-        if record.status in {"completed", "completed_with_errors"}:
+        if record.status in {"completed", "completed_with_errors", "failed"}:
             return serialize_job(record, idempotent=True)
         if record.status == "running":
             raise DecisionApiError("DECISION_JOB_ALREADY_RUNNING", "批量任务正在执行", 409, {"job_id": job_id})
         if content_hash(record.asset_snapshot_json) != record.assets_hash:
             raise DecisionApiError("ASSET_INTEGRITY_FAILED", "批量任务冻结资产快照哈希不一致", 409, {"job_id": record.id})
 
+        if record.asset_snapshot_json.get("input_capture_version") != "decision-job-input-snapshot-v1":
+            raise DecisionApiError("DECISION_JOB_INPUT_SNAPSHOT_MISSING", "原待执行任务没有排队输入快照，请保留原记录并明确创建新的任务", 409, {"job_id": job_id})
+        rows = self.session.scalars(select(DecisionJobItemRecord).where(
+            DecisionJobItemRecord.job_id == record.id,
+        ).order_by(DecisionJobItemRecord.item_index)).all()
+        if not rows:  # legacy queued jobs only; terminal/running returned above
+            self._create_item_journal(record)
+            rows = self.session.scalars(select(DecisionJobItemRecord).where(
+                DecisionJobItemRecord.job_id == record.id,
+            ).order_by(DecisionJobItemRecord.item_index)).all()
+        self._verify_item_journal(record, rows)
+        if any(row.status != "pending" for row in rows):
+            raise DecisionApiError("DECISION_JOB_ITEM_STATE_CONFLICT", "待执行任务已有条目结果，不能重新执行", 409)
+        # Read before dirtying the optimistic claim: clock queries can autoflush.
+        # Stale writes must be handled inside the try below.
+        claim_expires_at = database_now(self.session) + timedelta(seconds=LEASE_SECONDS)
         record.status = "running"
         record.started_at = datetime.now(timezone.utc)
-        self.session.commit()
+        record.execution_generation += 1
+        record.execution_token = str(uuid4())
+        record.execution_owner = principal.subject
+        record.execution_lease_expires_at = claim_expires_at
+        lease = ExecutionLease(job_id, principal.tenant_id, record.execution_token, record.execution_generation)
+        try:
+            # Win the versioned job update before extending its audit chain.
+            # Both writes still commit together, but a loser cannot race an
+            # audit insertion against the winning claim's previous_hash.
+            self.session.flush()
+            self.audit.append("decision_job", job_id, "decision_job_execution_claimed", principal.subject,
+                              {"execution_generation": lease.generation})
+            self.session.commit()
+        except StaleDataError as exc:
+            self.session.rollback()
+            raise DecisionApiError(
+                "DECISION_JOB_STATE_CONFLICT", "批量任务已被其他请求更新，请只读查询原任务后再决定下一步", 409,
+                {"job_id": job_id},
+            ) from exc
+        return self._execute_claimed(record, lease, principal, demo_repository, counterparty_repository, governance)
+
+    def _validate_recovery_inputs(self, record, rows, principal):
+        from backend.decision_api import _resolve_input_quality_policy
+        requests = DecisionJobCreate.model_validate(record.request_json).requests
+        captures = {item["request_id"]: item["input_snapshot"] for item in record.asset_snapshot_json["items"]}
+        for row in rows:
+            if row.status != "pending":
+                continue
+            request = requests[row.item_index]
+            snapshot = validate_input_snapshot(captures[row.request_id], request, record.tenant_id)
+            if snapshot["mode"] == "ready" and _resolve_input_quality_policy(request, self.session, principal) != snapshot["enforcement_policy"]:
+                raise DecisionApiError("DECISION_JOB_INPUT_POLICY_CHANGED", "排队后输入质量策略已变化，请保留原任务并按当前策略重新准备", 409)
+
+    def recovery_readiness(self, job_id, principal):
+        record = self.get(job_id, principal)
+        if record.tenant_id != principal.tenant_id:
+            raise DecisionApiError("DECISION_JOB_NOT_FOUND", "批量决策任务不存在", 404)
+        now = database_now(self.session)
+        blockers = []
+        if record.status != "running":
+            blockers.append("DECISION_JOB_NOT_RUNNING")
+        if not record.execution_token or record.execution_generation < 1 or record.execution_lease_expires_at is None:
+            blockers.append("DECISION_JOB_OWNERSHIP_HISTORY_MISSING")
+        elif utc(record.execution_lease_expires_at) > now:
+            blockers.append("DECISION_JOB_LEASE_ACTIVE")
+        if record.asset_snapshot_json.get("input_capture_version") != "decision-job-input-snapshot-v1":
+            blockers.append("DECISION_JOB_INPUT_SNAPSHOT_MISSING")
+        rows = self.session.scalars(select(DecisionJobItemRecord).where(DecisionJobItemRecord.job_id == job_id).order_by(DecisionJobItemRecord.item_index)).all()
+        if not rows:
+            blockers.append("DECISION_JOB_JOURNAL_MISSING")
+        elif "DECISION_JOB_INPUT_SNAPSHOT_MISSING" not in blockers:
+            self._verify_item_journal(record, rows)
+            try:
+                self._validate_recovery_inputs(record, rows, principal)
+            except DecisionApiError as exc:
+                blockers.append(exc.code)
+        return {"schema_version": "decision-job-recovery-readiness-v1", "read_only": True,
+                "job_id": job_id, "execution_generation": record.execution_generation,
+                "lease_expires_at": utc(record.execution_lease_expires_at).isoformat() if record.execution_lease_expires_at else None,
+                "observed_at": now.isoformat(), "pending_count": sum(row.status == "pending" for row in rows),
+                "settled_count": sum(row.status != "pending" for row in rows),
+                "eligible": not blockers, "can_recover": principal.can("decision_api:recover") and principal.can("decision_api:execute"),
+                "blockers": blockers, "limitations": ["只读检查不领取任务；恢复时重新检查并竞争任务锁", "恢复只执行未结算条目，原成功和失败均保留", "沙箱回调仅为模拟投递"]}
+
+    def recover(self, job_id, payload, principal, demo_repository, counterparty_repository, governance):
+        if not principal.can("decision_api:recover") or not principal.can("decision_api:execute"):
+            raise DecisionApiError("DECISION_JOB_RECOVERY_FORBIDDEN", "当前身份没有批量恢复权限", 403)
+        lease = claim_expired_execution(self.session, job_id, principal,
+                                       expected_generation=payload.expected_generation, reason=payload.reason)
+        record = self.session.get(DecisionJobRecord, job_id, populate_existing=True)
+        return self._execute_claimed(record, lease, principal, demo_repository, counterparty_repository, governance)
+
+    def _execute_claimed(self, record, lease, principal, demo_repository, counterparty_repository, governance):
+        job_id = record.id
         results: list[dict] = []
         failures: list[dict] = []
         requests = DecisionJobCreate.model_validate(record.request_json).requests
@@ -228,34 +413,50 @@ class DecisionJobRepository:
             item["request_id"]: item["assets"]
             for item in record.asset_snapshot_json.get("items", [])
         }
+        input_by_request = {item["request_id"]: item["input_snapshot"] for item in record.asset_snapshot_json["items"]}
         for index, request in enumerate(requests):
+            guard_ownership(self.session, lease)
+            item = self.session.get(DecisionJobItemRecord, (job_id, index), populate_existing=True)
+            if item.status != "pending":
+                # Retain original result, failure, generation and outcome hash.
+                continue
+            result, failure = None, None
             try:
                 frozen_assets = frozen_by_request.get(request.request_id)
                 if frozen_assets is None:
                     raise DecisionApiError("ASSET_SNAPSHOT_MISSING", "批量任务缺少请求对应的冻结资产快照", 409, {"request_id": request.request_id})
                 response, item_idempotent = execute_decision(
-                    request, self.session, demo_repository, counterparty_repository, governance, principal, frozen_assets=frozen_assets
+                    request, self.session, demo_repository, counterparty_repository, governance, principal,
+                    frozen_assets=frozen_assets, frozen_input=input_by_request[request.request_id], commit=False,
                 )
-                results.append(
-                    {
-                        "index": index, "request_id": request.request_id, "counterparty_id": response["counterparty_id"],
-                        "rating": response["decision"].get("rating"), "final_admission": response["decision"].get("final_admission"),
-                        "total_score": response["decision"].get("total_score"), "trace_id": response["trace_id"],
-                        "evidence_hash": response["evidence"]["evidence_hash"], "idempotent": item_idempotent,
-                    }
-                )
+                result = {
+                    "index": index, "request_id": request.request_id, "counterparty_id": response["counterparty_id"],
+                    "rating": response["decision"].get("rating"), "final_admission": response["decision"].get("final_admission"),
+                    "total_score": response["decision"].get("total_score"), "trace_id": response["trace_id"],
+                    "evidence_hash": response["evidence"]["evidence_hash"], "idempotent": item_idempotent,
+                }
             except DecisionApiError as exc:
-                self.session.rollback()
-                failures.append(
-                    {"index": index, "request_id": request.request_id, "code": exc.code, "message": exc.message, "details": exc.details}
-                )
+                if isinstance(exc, ExecutionOwnershipLost):
+                    raise
+                if not exc.preserve_transaction:
+                    self.session.rollback()
+                failure = {"index": index, "request_id": request.request_id, "code": exc.code, "message": exc.message, "details": exc.details}
             except Exception:
                 self.session.rollback()
-                failures.append(
-                    {"index": index, "request_id": request.request_id, "code": "DECISION_EXECUTION_FAILED", "message": "决策执行发生未预期错误", "details": {}}
-                )
+                failure = {"index": index, "request_id": request.request_id, "code": "DECISION_EXECUTION_FAILED", "message": "决策执行发生未预期错误", "details": {}}
+            self._settle_item(job_id, index, result, failure, lease=lease)
 
-        record = self.get(job_id, principal)
+        guard_ownership(self.session, lease)
+        settled = self.session.scalars(select(DecisionJobItemRecord).where(
+            DecisionJobItemRecord.job_id == job_id,
+        ).order_by(DecisionJobItemRecord.item_index)).all()
+        self._verify_item_journal(record, settled)
+        if any(row.status == "pending" for row in settled):
+            raise DecisionApiError("DECISION_JOB_ITEMS_NOT_SETTLED", "批量任务仍有未结算条目", 409)
+        results = [deepcopy(row.result_json) for row in settled if row.status == "succeeded"]
+        failures = [deepcopy(row.failure_json) for row in settled if row.status == "failed"]
+
+        record = self.session.get(DecisionJobRecord, job_id, populate_existing=True)
         completed_at = datetime.now(timezone.utc)
         record.results_json = results
         record.failures_json = failures
@@ -271,10 +472,14 @@ class DecisionJobRepository:
             "decision_job", record.id, "decision_job_completed", principal.subject,
             {"status": record.status, "succeeded_count": len(results), "failed_count": len(failures), "assets_hash": record.assets_hash, "asset_resolution_hash": record.asset_snapshot_json.get("resolution_hash"), "result_hash": record.result_hash, "evidence_hash": record.evidence_hash},
         )
-        self.session.commit()
-        self.session.refresh(record)
+        # Sandbox delivery only records a simulated attempt; it performs no
+        # external I/O. Persist it with completion so neither evidence can be
+        # committed alone if the process exits between these operations.
         if record.request_json.get("callback", {}).get("mode") == "sandbox":
             self._create_and_attempt_webhook(record, principal)
+        guard_ownership(self.session, lease, completing=True)
+        self.session.commit()
+        self.session.refresh(record)
         return serialize_job(record)
 
     def _create_and_attempt_webhook(self, job: DecisionJobRecord, principal: Principal) -> None:
@@ -296,7 +501,7 @@ class DecisionJobRepository:
         )
         self.session.add(delivery)
         self.session.flush()
-        self._attempt_delivery(delivery, callback.get("simulate_status_sequence", [200]), principal, manual=False)
+        self._attempt_delivery(delivery, callback.get("simulate_status_sequence", [200]), principal, manual=False, commit=False)
 
     def retry_webhook(self, delivery_id: str, principal: Principal, redeliver: bool = False) -> dict:
         delivery = self.session.get(DecisionWebhookDeliveryRecord, delivery_id)
@@ -316,7 +521,7 @@ class DecisionJobRepository:
         self._attempt_delivery(delivery, callback.get("simulate_status_sequence", [200]), principal, manual=redeliver)
         return serialize_webhook(delivery)
 
-    def _attempt_delivery(self, delivery: DecisionWebhookDeliveryRecord, sequence: list[int], principal: Principal, manual: bool) -> None:
+    def _attempt_delivery(self, delivery: DecisionWebhookDeliveryRecord, sequence: list[int], principal: Principal, manual: bool, *, commit: bool = True) -> None:
         now = datetime.now(timezone.utc)
         history = list(delivery.delivery_history_json or [])
         status_code = sequence[min(len(history), len(sequence) - 1)]
@@ -345,8 +550,9 @@ class DecisionJobRepository:
             "decision_webhook", delivery.id, "decision_webhook_attempted", principal.subject,
             {"job_id": delivery.job_id, "attempt_count": delivery.attempt_count, "status": delivery.status, "status_code": status_code, "payload_hash": delivery.payload_hash, "signature": delivery.signature},
         )
-        self.session.commit()
-        self.session.refresh(delivery)
+        if commit:
+            self.session.commit()
+            self.session.refresh(delivery)
 
     def list_webhooks(self, job_id: str, principal: Principal) -> list[dict]:
         self.get(job_id, principal)
@@ -354,6 +560,25 @@ class DecisionJobRepository:
             select(DecisionWebhookDeliveryRecord).where(DecisionWebhookDeliveryRecord.job_id == job_id).order_by(DecisionWebhookDeliveryRecord.created_at)
         ).all()
         return [serialize_webhook(row) for row in rows]
+
+
+def job_item_outcome(row: DecisionJobItemRecord) -> dict:
+    completed = row.completed_at
+    if completed is not None:
+        completed = completed.replace(tzinfo=timezone.utc) if completed.tzinfo is None else completed.astimezone(timezone.utc)
+    outcome = {
+        "job_id": row.job_id, "item_index": row.item_index, "tenant_id": row.tenant_id,
+        "request_id": row.request_id, "request_hash": row.request_hash, "assets_hash": row.assets_hash,
+        "status": row.status, "result": row.result_json, "failure": row.failure_json,
+        "completed_at": completed.isoformat() if completed else None,
+    }
+    if row.execution_generation:
+        outcome["execution_generation"] = row.execution_generation
+    return outcome
+
+
+def serialize_job_item(row: DecisionJobItemRecord) -> dict:
+    return {**job_item_outcome(row), "outcome_hash": row.outcome_hash}
 
 
 def sign_webhook(timestamp: str, payload: dict, secret_reference: str) -> str:

@@ -15,13 +15,32 @@ from backend.counterparty_repository import CounterpartyRepository
 from backend.database import get_db_session
 from backend.decision_api import DecisionApiError
 from backend.decision_jobs import DecisionJobRepository, client_profile, preview_field_mapping, serialize_job
+from backend.decision_recovery import DecisionRecoveryError, recovery_draft
+from backend.decision_job_evidence import successful_item_evidence
+from backend.decision_batch_readiness import preflight_batch
 from backend.dependencies import get_counterparty_repository, get_demo_repository, get_model_governance_repository
 from backend.repository import DemoRepository, ModelGovernanceRepository
-from backend.schemas import DecisionFieldMappingPreview, DecisionJobCreate
+from backend.schemas import DecisionFieldMappingPreview, DecisionJobCreate, DecisionJobRecover
 from backend.security import Principal, require_permissions
 
 
 router = APIRouter(tags=["decision-jobs"])
+
+
+@router.post("/decision-jobs/input-readiness")
+def batch_input_readiness(
+    body: dict,
+    session: Session = Depends(get_db_session),
+    demo_repository: DemoRepository = Depends(get_demo_repository),
+    counterparty_repository: CounterpartyRepository = Depends(get_counterparty_repository),
+    principal: Principal = Depends(require_permissions("decision_api:execute")),
+):
+    try:
+        request = DecisionJobCreate.model_validate(body)
+        return JSONResponse(preflight_batch(request, session, demo_repository, counterparty_repository, principal), headers={"Cache-Control": "no-store"})
+    except ValidationError as exc:
+        return _error_response(DecisionApiError("DECISION_JOB_REQUEST_INVALID", "批量预检契约校验失败", 422,
+                                              {"validation_errors": exc.errors(include_url=False, include_context=False)}))
 
 
 @router.post("/decision-jobs", status_code=202)
@@ -65,6 +84,73 @@ def get_decision_job(
         return serialize_job(DecisionJobRepository(session).get(job_id, principal))
     except DecisionApiError as exc:
         return _error_response(exc)
+
+
+@router.get("/decision-jobs/{job_id}/failures/{item_index}/draft")
+def get_recovery_draft(
+    job_id: str, item_index: int,
+    session: Session = Depends(get_db_session),
+    principal: Principal = Depends(require_permissions("decision_api:execute")),
+):
+    try:
+        return JSONResponse(recovery_draft(session, principal.tenant_id, job_id, item_index), headers={"Cache-Control": "no-store"})
+    except DecisionRecoveryError as exc:
+        return _error_response(DecisionApiError(exc.code, exc.message, exc.status_code))
+
+
+@router.get("/decision-jobs/{job_id}/progress")
+def get_decision_job_progress(
+    job_id: str,
+    session: Session = Depends(get_db_session),
+    principal: Principal = Depends(require_permissions("decision_api:view")),
+):
+    try:
+        return JSONResponse(DecisionJobRepository(session).progress(job_id, principal), headers={"Cache-Control": "no-store"})
+    except DecisionApiError as exc:
+        return _error_response(exc)
+
+
+@router.get("/decision-jobs/{job_id}/results/{item_index}/evidence")
+def get_successful_item_evidence(
+    job_id: str, item_index: int,
+    session: Session = Depends(get_db_session),
+    principal: Principal = Depends(require_permissions("decision_api:view")),
+):
+    try:
+        return JSONResponse(successful_item_evidence(session, principal.tenant_id, job_id, item_index), headers={"Cache-Control": "no-store"})
+    except DecisionApiError as exc:
+        return _error_response(exc)
+
+
+@router.get("/decision-jobs/{job_id}/recovery-readiness")
+def get_recovery_readiness(
+    job_id: str,
+    session: Session = Depends(get_db_session),
+    principal: Principal = Depends(require_permissions("decision_api:view")),
+):
+    try:
+        return JSONResponse(DecisionJobRepository(session).recovery_readiness(job_id, principal), headers={"Cache-Control": "no-store"})
+    except DecisionApiError as exc:
+        return _error_response(exc)
+
+
+@router.post("/decision-jobs/{job_id}/recover")
+def recover_decision_job(
+    job_id: str, body: DecisionJobRecover,
+    session: Session = Depends(get_db_session),
+    demo_repository: DemoRepository = Depends(get_demo_repository),
+    counterparty_repository: CounterpartyRepository = Depends(get_counterparty_repository),
+    governance: ModelGovernanceRepository = Depends(get_model_governance_repository),
+    principal: Principal = Depends(require_permissions("decision_api:execute", "decision_api:recover")),
+):
+    try:
+        result = DecisionJobRepository(session).recover(job_id, body, principal, demo_repository, counterparty_repository, governance)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+    except DecisionApiError as exc:
+        return _error_response(exc)
+    except Exception:
+        session.rollback()
+        return _error_response(DecisionApiError("DECISION_JOB_RECOVERY_FAILED", "恢复执行中断，请只读查询原任务后再处理", 500))
 
 
 @router.post("/decision-jobs/{job_id}/run")

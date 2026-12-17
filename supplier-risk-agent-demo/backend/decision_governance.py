@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from rating.credit_policy import DECISION_RANK, MONITORING_RANK, STRATEGY_RANK
 
 
 REASON_CATEGORIES = {
@@ -12,20 +13,6 @@ REASON_CATEGORIES = {
     "业务例外",
     "其他",
 }
-
-STRATEGY_RANK = {
-    "自动准入": 0,
-    "准入": 1,
-    "限制准入": 2,
-    "审慎准入": 3,
-    "人工复核": 4,
-    "禁入": 5,
-    "不建议准入": 5,
-}
-
-MONITORING_RANK = {"年度": 0, "半年": 1, "季度": 2, "月度": 3, "实时监控": 4}
-DECISION_RANK = {"通过": 0, "有条件通过": 1, "拒绝": 2}
-
 
 def build_decision_variance(proposal: dict, decision: dict) -> dict:
     suggested_limit = _money(proposal.get("suggested_limit", 0))
@@ -138,7 +125,7 @@ def validate_decision_variance(variance: dict) -> None:
 def _decision_for_strategy(strategy: str) -> str:
     if strategy in {"禁入", "不建议准入"}:
         return "拒绝"
-    if strategy in {"自动准入", "准入"}:
+    if strategy in {"自动准入", "准入", "正常准入", "优先准入", "标准准入"}:
         return "通过"
     return "有条件通过"
 

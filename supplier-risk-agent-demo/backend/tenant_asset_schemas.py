@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from backend.schemas import DecisionAssetSelection
 
 
 AssetType = Literal["indicator", "scorecard", "model", "rule", "rule_set", "pipeline"]
@@ -82,6 +83,19 @@ class TenantAssetVersionAction(BaseModel):
 
     expected_row_version: int = Field(ge=1)
     reason: ChangeReason
+
+
+class TenantInputContractPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_row_version: int = Field(strict=True, ge=1)
+    assets: DecisionAssetSelection
+
+
+class TenantInputContractConsumersRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_row_version: int = Field(strict=True, ge=1)
+    offset: int = Field(default=0, strict=True, ge=0)
+    limit: int = Field(default=50, strict=True, ge=1, le=100)
 
 
 class TenantAssetOverrideReview(BaseModel):

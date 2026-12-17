@@ -1,0 +1,215 @@
+name: Customer Evidence
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '证据目标，必须与批准配置一致'
+        type: choice
+        options: [pilot, production]
+        required: true
+      tenant_id:
+        description: '批准配置中的客户租户'
+        type: string
+        required: true
+      release_batch_id:
+        description: '执行前已分配的发布批次'
+        type: string
+        required: true
+      mode:
+        description: 'check 仅离线检查；execute 才运行客户适配程序'
+        type: choice
+        options: [check, execute]
+        default: check
+        required: true
+      authorize_backup:
+        description: '明确授权配置中的真实备份/恢复操作；仅在批准的隔离目标执行'
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # Serialize all batches for the tenant to avoid concurrent restores.
+  group: customer-evidence-${{ inputs.tenant_id }}
+  cancel-in-progress: false
+
+jobs:
+  evidence:
+    # Administrators must configure reviewers and allowed branches/tags.
+    environment: customer-evidence
+    runs-on: ${{ vars.CUSTOMER_EVIDENCE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 190
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: supplier-risk-agent-demo/requirements.txt
+      - name: Install Runtime Dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Verify Runtime Dependency Health
+        run: python -m pip check
+      - name: Reserve Static Check Report Path
+        id: static_report
+        if: ${{ inputs.mode == 'check' }}
+        run: |
+          report_dir=$(mktemp -d "${RUNNER_TEMP}/customer-evidence-static.XXXXXXXX")
+          printf 'path=%s/runner-static-check.json\n' "$report_dir" >> "$GITHUB_OUTPUT"
+      - name: Check And Explicitly Execute Approved Adapters
+        id: evidence
+        env:
+          PYTHONPATH: ${{ github.workspace }}/supplier-risk-agent-demo
+          CUSTOMER_CI_MODE: ${{ inputs.mode }}
+          CUSTOMER_CI_TARGET: ${{ inputs.target }}
+          CUSTOMER_CI_TENANT_ID: ${{ inputs.tenant_id }}
+          CUSTOMER_CI_BATCH_ID: ${{ inputs.release_batch_id }}
+          CUSTOMER_CI_BACKUP_AUTHORIZED: ${{ inputs.authorize_backup }}
+          CUSTOMER_EVIDENCE_CONFIG_PATH: ${{ vars.CUSTOMER_EVIDENCE_CONFIG_PATH }}
+          CUSTOMER_EVIDENCE_TRUST_PATH: ${{ vars.CUSTOMER_EVIDENCE_TRUST_PATH }}
+          CUSTOMER_EVIDENCE_TRUST_HASH: ${{ vars.CUSTOMER_EVIDENCE_TRUST_HASH }}
+          EVIDENCE_ED25519_PRIVATE_KEY: ${{ secrets.EVIDENCE_ED25519_PRIVATE_KEY }}
+          EVIDENCE_SIGNING_KEY_ID: ${{ vars.EVIDENCE_SIGNING_KEY_ID }}
+          CUSTOMER_WORKSPACE_BASE_URL: ${{ vars.CUSTOMER_WORKSPACE_BASE_URL }}
+          RISK_PLATFORM_SMOKE_TOKEN: ${{ secrets.RISK_PLATFORM_SMOKE_TOKEN }}
+          CUSTOMER_OIDC_ADAPTER_CREDENTIAL: ${{ secrets.CUSTOMER_OIDC_ADAPTER_CREDENTIAL }}
+          CUSTOMER_OIDC_BROWSER_CONFIG_PATH: ${{ vars.CUSTOMER_OIDC_BROWSER_CONFIG_PATH }}
+          CUSTOMER_OIDC_BROWSER_EXECUTABLE: ${{ vars.CUSTOMER_OIDC_BROWSER_EXECUTABLE }}
+          NODE_PATH: ${{ vars.CUSTOMER_OIDC_NODE_PATH }}
+          PLAYWRIGHT_BROWSERS_PATH: ${{ vars.CUSTOMER_OIDC_BROWSERS_PATH }}
+          CUSTOMER_OIDC_OPERATOR_USER: ${{ secrets.CUSTOMER_OIDC_OPERATOR_USER }}
+          CUSTOMER_OIDC_OPERATOR_PASSWORD: ${{ secrets.CUSTOMER_OIDC_OPERATOR_PASSWORD }}
+          CUSTOMER_OIDC_LIMITED_USER: ${{ secrets.CUSTOMER_OIDC_LIMITED_USER }}
+          CUSTOMER_OIDC_LIMITED_PASSWORD: ${{ secrets.CUSTOMER_OIDC_LIMITED_PASSWORD }}
+          CUSTOMER_OIDC_OTHER_USER: ${{ secrets.CUSTOMER_OIDC_OTHER_USER }}
+          CUSTOMER_OIDC_OTHER_PASSWORD: ${{ secrets.CUSTOMER_OIDC_OTHER_PASSWORD }}
+          CUSTOMER_BACKUP_ADAPTER_CREDENTIAL: ${{ secrets.CUSTOMER_BACKUP_ADAPTER_CREDENTIAL }}
+          CUSTOMER_POSTGRES_BACKUP_CONFIG_PATH: ${{ vars.CUSTOMER_POSTGRES_BACKUP_CONFIG_PATH }}
+          CUSTOMER_POSTGRES_BIN: ${{ vars.CUSTOMER_POSTGRES_BIN }}
+          CUSTOMER_BACKUP_SOURCE_URL: ${{ secrets.CUSTOMER_BACKUP_SOURCE_URL }}
+          CUSTOMER_BACKUP_RESTORE_URL: ${{ secrets.CUSTOMER_BACKUP_RESTORE_URL }}
+          STATIC_REPORT_PATH: ${{ steps.static_report.outputs.path }}
+        run: |
+          args=(--github-output "$GITHUB_OUTPUT")
+          if [ "$CUSTOMER_CI_MODE" = check ]; then
+            args+=(--static-report "${STATIC_REPORT_PATH:?Missing static report path}")
+          fi
+          python -m scripts.customer_evidence_ci "${args[@]}"
+      - name: Upload Static Check Report
+        id: upload_static
+        if: ${{ !cancelled() && inputs.mode == 'check' && steps.evidence.outputs.static_report_ready == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-evidence-static-check-gha-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.static_report.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Link This Attempt's Static Report
+        if: ${{ !cancelled() && steps.upload_static.outcome == 'success' && steps.upload_static.outputs.artifact-url != '' }}
+        env:
+          STATIC_ARTIFACT_URL: ${{ steps.upload_static.outputs.artifact-url }}
+        run: |
+          printf '\n[下载本次尝试的静态预检报告（仅供排障）](%s)\n' "$STATIC_ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+      - name: Explain Missing Static Report
+        if: ${{ !cancelled() && inputs.mode == 'check' && (steps.upload_static.outcome != 'success' || steps.upload_static.outputs.artifact-url == '') }}
+        working-directory: ${{ runner.temp }}
+        env:
+          CHECK_OUTCOME: ${{ steps.evidence.outcome }}
+          REPORT_READY: ${{ steps.evidence.outputs.static_report_ready }}
+        run: |
+          {
+            printf '\n## 本次静态预检没有可用的报告链接\n\n'
+            if [ "$REPORT_READY" = true ]; then
+              printf '%s\n' '本次已生成静态报告，但未取得上传链接。请检查本次 Upload Static Check Report 步骤及工件列表。'
+            elif [ "$CHECK_OUTCOME" = skipped ] || [ -z "$CHECK_OUTCOME" ]; then
+              printf '%s\n' '预检尚未启动。请先检查本次的检出、运行依赖安装和静态报告目录准备步骤。'
+            else
+              printf '%s\n' '本次未确认静态报告可上传。请查看 Check And Explicitly Execute Approved Adapters 步骤的固定诊断和运行日志。'
+            fi
+            printf '%s\n' '仅用本次尝试的记录排障，不用历史工件替代；本提示不代表实际依赖验收。'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Verified Customer Evidence
+        id: upload
+        if: ${{ success() && steps.evidence.outputs.safe_for_upload == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-evidence-gha-${{ github.run_id }}-${{ github.run_attempt }}
+          path: supplier-risk-agent-demo/customer-evidence-run/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Describe Candidate Reception Request
+        id: reception_request
+        if: ${{ success() && inputs.mode == 'execute' && steps.upload.outcome == 'success' }}
+        env:
+          CUSTOMER_CI_BATCH_ID: ${{ inputs.release_batch_id }}
+          CUSTOMER_UPLOAD_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          CUSTOMER_UPLOAD_ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          request_dir=$(mktemp -d "${RUNNER_TEMP}/customer-evidence-request.XXXXXXXX")
+          request_path="$request_dir/customer-artifact-request.json"
+          python -m scripts.customer_evidence_ci --upload-request --request-output "$request_path"
+          printf 'path=%s\n' "$request_path" >> "$GITHUB_OUTPUT"
+      - name: Upload Candidate Reception Request
+        id: upload_request
+        if: ${{ success() && inputs.mode == 'execute' && steps.reception_request.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-evidence-request-gha-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.reception_request.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Link This Attempt's Candidate Request
+        id: confirm_request
+        if: ${{ success() && inputs.mode == 'execute' && steps.upload_request.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        env:
+          REQUEST_ARTIFACT_ID: ${{ steps.upload_request.outputs.artifact-id }}
+          REQUEST_ARTIFACT_URL: ${{ steps.upload_request.outputs.artifact-url }}
+        run: |
+          if [[ ! "$REQUEST_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+            printf '%s\n' '候选接收请求缺少有效的上传工件编号。' >&2
+            exit 1
+          fi
+          if [ -n "$REQUEST_ARTIFACT_URL" ]; then
+            printf '\n[下载本次尝试的候选接收请求](%s)\n' "$REQUEST_ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '\n从本次运行的工件列表下载候选接收请求：customer-evidence-request-gha-%s-%s。\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          printf '%s\n' '来源工作流成功结束后，解压取得 customer-artifact-request.json，交由独立接收器复核。此请求不代表发布批准。' >> "$GITHUB_STEP_SUMMARY"
+      - name: Explain Missing Candidate Reception Request
+        if: ${{ !cancelled() && inputs.mode == 'execute' && steps.confirm_request.outcome != 'success' }}
+        working-directory: ${{ runner.temp }}
+        env:
+          EVIDENCE_OUTCOME: ${{ steps.evidence.outcome }}
+          SAFE_FOR_UPLOAD: ${{ steps.evidence.outputs.safe_for_upload }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          REQUEST_OUTCOME: ${{ steps.reception_request.outcome }}
+          REQUEST_UPLOAD_OUTCOME: ${{ steps.upload_request.outcome }}
+        run: |
+          {
+            printf '\n## 本次执行没有可用的候选接收请求\n\n'
+            if [ "$REQUEST_UPLOAD_OUTCOME" = success ]; then
+              printf '%s\n' '本次候选请求上传步骤已结束，但未确认有效的上传回执或交接摘要。请核对本次确认步骤和工件列表。'
+            elif [ "$REQUEST_OUTCOME" = success ]; then
+              printf '%s\n' '本次候选请求已生成，但未确认独立请求工件已上传。检查 Upload Candidate Reception Request 步骤。若本次运行失败，不要把摘要中的请求交给独立接收器。'
+            elif [ "$UPLOAD_OUTCOME" = success ]; then
+              printf '%s\n' '本次正式工件上传步骤已完成，但候选请求未生成。检查本次 Describe Candidate Reception Request 步骤、工件 ID 与摘要。不要手填未核对的值。'
+            elif [ "$SAFE_FOR_UPLOAD" = true ]; then
+              printf '%s\n' '本次材料通过上传前检查，但未确认正式工件已上传。请核对本次 Upload Verified Customer Evidence 步骤和工件列表。'
+            elif [ "$EVIDENCE_OUTCOME" = skipped ] || [ -z "$EVIDENCE_OUTCOME" ]; then
+              printf '%s\n' '本次验收步骤未启动。请检查检出和依赖准备步骤。'
+            else
+              printf '%s\n' '本次没有通过正式工件上传前检查。请查看验收步骤的固定诊断；实际执行状态以其记录为准。'
+            fi
+            printf '%s\n' '本次来源工作流未确认可交接。不要使用日志中的预览、历史请求或手工拼接请求。涉及备份时，重试前先核对本次执行和恢复目标状态，再按批准流程处理。'
+          } >> "$GITHUB_STEP_SUMMARY"

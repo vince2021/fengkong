@@ -1,0 +1,16 @@
+{
+  "policy_version": "customer-acceptance-sla-policy-v1",
+  "policy_ref": "<customer-approved-policy-reference>",
+  "status": "draft",
+  "target": "production",
+  "tenant_id": "<tenant-id>",
+  "submission_hours": 0,
+  "remediation_hours": 0,
+  "effective_from": "<ISO-8601-with-timezone>",
+  "expires_at": "<ISO-8601-with-timezone>",
+  "approved_by": "<customer-approver-id>",
+  "approved_at": "<ISO-8601-with-timezone>",
+  "approval_reference": "<customer-change-or-policy-reference>",
+  "policy_hash": "<sha256-of-canonical-policy-without-policy_hash>",
+  "note": "模板保持 draft 且时限为 0，不能作为客户批准事实；客户治理流程确认数值、责任人与生效区间后再封存。"
+}

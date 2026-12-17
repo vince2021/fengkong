@@ -1,0 +1,28 @@
+{
+  "config_version": "customer-evidence-runner-config-v1",
+  "target": "production",
+  "tenant_id": "<customer-tenant-id>",
+  "release_batch_id": "<release-batch-id>",
+  "execution_id": "<unique-execution-id>",
+  "source": "customer-controlled-ci",
+  "commit_sha": "<tested-commit>",
+  "deployment_identity": {
+    "image_digest": "sha256:<64-lowercase-hex-digest>",
+    "commit_sha": "<tested-commit>",
+    "migration_head": "<migration-head>"
+  },
+  "adapters": {
+    "oidc": {
+      "argv": ["python", "/customer-controlled/oidc_e2e_adapter.py"],
+      "timeout_seconds": 300
+    },
+    "workspace": {
+      "argv": ["python", "-m", "scripts.customer_workspace_adapter"],
+      "timeout_seconds": 120
+    },
+    "backup": {
+      "argv": ["python", "/customer-controlled/backup_restore_adapter.py"],
+      "timeout_seconds": 1800
+    }
+  }
+}

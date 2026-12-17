@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import unittest
+from copy import deepcopy
+from unittest.mock import patch
 from uuid import uuid4
 
 from sqlalchemy import select
+from fastapi.testclient import TestClient
 
 import backend.database as database
 from backend.database import Base
@@ -17,6 +20,7 @@ from backend.repository import (
     ModelGovernanceRepository,
     content_hash,
 )
+from backend.main import app
 from rating.enterprise_indicator_pool import evaluate_indicator_pool
 from rating.risk_screening_policy import apply_risk_screening_policy
 from rating.indicator_evaluator import evaluate_indicator_pool_v2
@@ -62,7 +66,10 @@ class TestIndicatorGovernance(unittest.TestCase):
             "layer": "atomic",
             "data_type": "numeric",
             "field_path": f"enterprise_risk.{code}",
-            "scoring_json": {"type": "boolean_hit", "missing_score": 2},
+            "scoring_json": {"type": "boolean_hit", "missing_score": 2, "bands": [
+                {"operator": "==", "value": False, "score": 3},
+                {"operator": "==", "value": True, "score": 2},
+            ]},
             "max_score": 3.0,
             "default_weight": 1.0,
         }
@@ -155,6 +162,38 @@ class TestIndicatorGovernance(unittest.TestCase):
 
         self.assertEqual({item.entity_type for item in changes}, {"model", "indicator"})
         self.assertEqual([item["id"] for item in model_list], [model_change.id])
+
+    def test_invalid_platform_publish_leaves_the_active_version_and_audit_unchanged(self):
+        repository = IndicatorDefinitionRepository(self.session)
+        config = self._draft("PROTECTED")
+        active = repository.publish_indicator(config, "admin", "管理员")
+        before = (self.session.query(IndicatorDefinition).count(), self.session.query(ModelChangeRecord).count(), self.session.query(AuditEventRecord).count())
+        invalid = deepcopy(config)
+        invalid["scoring_json"]["bands"][-1]["score"] = "Infinity"
+        with self.assertRaisesRegex(ValueError, "bands\\[1\\].score"):
+            repository.publish_indicator(invalid, "admin", "管理员")
+        self.session.expire_all()
+        self.assertTrue(self.session.get(IndicatorDefinition, active.id).is_active)
+        self.assertEqual(before, (self.session.query(IndicatorDefinition).count(), self.session.query(ModelChangeRecord).count(), self.session.query(AuditEventRecord).count()))
+
+    def test_scorecard_catalog_uses_published_type_and_normalizes_numeric_subtypes(self):
+        repository = IndicatorDefinitionRepository(self.session)
+        for code in ("eri_2bba4d413562", "CUSTOM_YEARS"):
+            config = self._draft(code)
+            config["name"] = "已发布登记年限"
+            config["data_type"] = "years"
+            config["field_path"] = "external.established_years"
+            config["scoring_json"] = {"type": "numeric_bands", "missing_score": 2, "bands": [
+                {"operator": "<", "value": 3, "score": 1}, {"operator": ">=", "value": 3, "score": 3}]}
+            repository.publish_indicator(config, "admin", "管理员")
+        response = TestClient(app).get("/api/v1/indicator-center/catalog", headers={"Authorization": "Bearer dev-model-admin"})
+        self.assertEqual(response.status_code, 200, response.text)
+        items = {item["code"]: item for item in response.json()["items"]}
+        for code in ("eri_2bba4d413562", "CUSTOM_YEARS"):
+            self.assertEqual(items[code]["data_type"], "numeric")
+            self.assertEqual(items[code]["name"], "已发布登记年限")
+            self.assertEqual(items[code]["field_path"], "external.established_years")
+            self.assertEqual(items[code]["version_source"], "indicator_factory")
 
 
 class TestDualTrackRiskScreening(unittest.TestCase):
@@ -317,6 +356,20 @@ class TestSeedPoolJson(unittest.TestCase):
         self.assertIn(".", sample["field_path"])
         self.assertIsNone(sample["expression"])
 
+    def test_invalid_last_seed_is_rejected_before_any_indicator_or_audit_is_written(self):
+        from scripts.seed_indicators import _load_pool_json
+
+        source = _load_pool_json()
+        source["indicators"][-1]["scoring"]["missing_score"] = 0
+        with patch("scripts.seed_indicators._load_pool_json", return_value=source):
+            with self.assertRaisesRegex(ValueError, "missing_score"):
+                dry_run_pool_json()
+            with self.assertRaisesRegex(ValueError, "missing_score"):
+                seed_from_pool_json(self.session)
+        self.assertEqual(self.session.query(IndicatorDefinition).count(), 0)
+        self.assertEqual(self.session.query(ModelChangeRecord).count(), 0)
+        self.assertEqual(self.session.query(AuditEventRecord).count(), 0)
+
     def test_seed_publishes_every_pool_indicator_with_governance_evidence(self):
         count = seed_from_pool_json(
             self.session, actor="seeder", actor_name="灌入脚本"
@@ -390,6 +443,42 @@ class TestSeedPoolJson(unittest.TestCase):
         self.assertEqual(v2["details"][0]["score"], v1["details"][0]["score"])
         self.assertEqual(v2["normalized_score"], v1["normalized_score"])
 
+    def test_seeded_legacy_and_factory_pools_reject_coerced_values_consistently(self):
+        seed_from_pool_json(self.session)
+        cases = [
+            ("eri_2bba4d413562", {"enterprise_risk": {"eri_2bba4d413562": "false"}}),
+            ("eri_2bba4d413562", {"enterprise_risk": {"eri_2bba4d413562": {}}}),
+            ("eri_legal_key_person_joint_change_1y", {"external": {
+                "legal_representative_change_count_1y": "0", "key_person_change_count_1y": 1}}),
+            ("eri_shareholder_changes_1y", {"external": {"shareholder_change_count_1y": "Infinity"}}),
+        ]
+        for code, data in cases:
+            with self.subTest(code=code, data=data):
+                config = {"indicator_selection": [{"indicator_id": code, "weight": 1, "enabled": True}]}
+                legacy = evaluate_indicator_pool(data, config)
+                factory = evaluate_indicator_pool_v2(data, config)
+                for result in (legacy, factory):
+                    self.assertEqual(result["available_count"], 0)
+                    self.assertEqual(result["missing_count"], 1)
+                    self.assertEqual(result["details"][0]["score"], 2)
+                    self.assertEqual(result["details"][0]["error_code"], "INDICATOR_INPUT_TYPE_INVALID")
+                    self.assertIsNone(result["details"][0]["actual_value"])
+
+    def test_joint_change_counts_and_numeric_flags_keep_their_existing_semantics(self):
+        seed_from_pool_json(self.session)
+        for first, second, score in ((0, 0, 3), (1, 0, 2), (1, 2, 1), (False, False, 3), (True, False, 2)):
+            config = {"indicator_selection": [{"indicator_id": "eri_legal_key_person_joint_change_1y", "weight": 1, "enabled": True}]}
+            data = {"external": {"legal_representative_change_count_1y": first, "key_person_change_count_1y": second}}
+            for result in (evaluate_indicator_pool(data, config), evaluate_indicator_pool_v2(data, config)):
+                self.assertEqual(result["available_count"], 1)
+                self.assertEqual(result["details"][0]["score"], score)
+        for value, score in ((False, 3), (True, 2), (0, 3), (1, 2)):
+            config = {"indicator_selection": [{"indicator_id": "eri_2bba4d413562", "weight": 1, "enabled": True}]}
+            data = {"enterprise_risk": {"eri_2bba4d413562": value}}
+            for result in (evaluate_indicator_pool(data, config), evaluate_indicator_pool_v2(data, config)):
+                self.assertEqual(result["available_count"], 1)
+                self.assertEqual(result["details"][0]["score"], score)
+
 
 class TestSeedTechAndActivation(unittest.TestCase):
     @classmethod
@@ -457,6 +546,20 @@ class TestSeedTechAndActivation(unittest.TestCase):
                 for detail in result["details"]
             )
         )
+
+    def test_seeded_pool_does_not_implicitly_bind_every_indicator_to_model(self):
+        seed_from_pool_json(
+            self.session, actor="seeder", actor_name="灌入脚本"
+        )
+
+        result = evaluate_indicator_pool_v2(
+            {"id": "x"}, {"industry_template": "general"}
+        )
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result["selected_count"], 8)
+        self.assertLess(result["selected_count"], 201)
 
 
 if __name__ == "__main__":

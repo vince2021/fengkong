@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, Response
@@ -460,7 +461,11 @@ def download_supervised_validation_attachment(
         metadata, content = repository.download(principal.tenant_id, attachment_id, principal.subject)
     except ValidationAttachmentError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-    return Response(content, media_type=metadata["content_type"], headers={"Content-Disposition": f'attachment; filename="{metadata["name"]}"', "X-Content-SHA256": metadata["sha256"]})
+    return Response(content, media_type=metadata["content_type"], headers={
+        "Content-Disposition": "attachment; filename*=UTF-8''" + quote(metadata["name"], safe=""), "X-Content-SHA256": metadata["sha256"],
+        "Cache-Control": "private, no-store",
+        **({"X-Object-Version-Id": metadata["object_version_id"]} if metadata["object_version_id"] is not None else {}),
+    })
 
 
 @router.post("/supervised-validation/attachments/{attachment_id}/revoke")
@@ -1164,12 +1169,10 @@ def review_supervised_validation(
     change_id: str,
     request: SupervisedValidationReview,
     repository: ModelGovernanceRepository = Depends(get_model_governance_repository),
-    attachment_repository: SupervisedValidationAttachmentRepository = Depends(get_supervised_validation_attachment_repository),
     principal: Principal = Depends(require_permissions("models:review")),
 ) -> dict:
     try:
-        attachment_repository.assert_active_for_change(principal.tenant_id, change_id, [item.model_dump() for item in request.attachments])
-        return repository.review_supervised_validation(change_id, request.model_dump(), principal.subject, principal.name)
+        return repository.review_supervised_validation(change_id, request.model_dump(), principal.subject, principal.name, principal.tenant_id)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:

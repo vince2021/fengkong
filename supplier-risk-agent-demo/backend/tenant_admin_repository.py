@@ -12,6 +12,12 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
 from backend.db_models import ApiClientRecord, TenantMembershipRecord, TenantRecord
+from backend.decision_input_policy import (
+    DEFAULT_POLICY,
+    decision_input_policy_hash,
+    decision_input_policy_changes,
+    normalize_decision_input_policy,
+)
 from backend.repository import AuditRepository
 
 if TYPE_CHECKING:
@@ -82,6 +88,9 @@ class TenantAdminRepository:
             deployment_mode=payload["deployment_mode"],
             status="active",
             data_region=payload["data_region"],
+            decision_input_policy_json=deepcopy(DEFAULT_POLICY),
+            decision_input_policy_hash=decision_input_policy_hash(DEFAULT_POLICY),
+            decision_input_policy_version=1,
         )
         self.session.add(record)
         try:
@@ -100,6 +109,46 @@ class TenantAdminRepository:
             raise TenantAdminError("TENANT_ALREADY_EXISTS", "租户标识已存在", 409) from exc
         self.session.refresh(record)
         return self._tenant_view(record)
+
+    def update_decision_input_policy(self, tenant_id: str, payload: dict, principal: "Principal") -> dict:
+        record = self._tenant(tenant_id)
+        self._check_version(record.row_version, payload["expected_row_version"], "租户")
+        try:
+            policy = normalize_decision_input_policy({
+                "default_mode": payload["default_mode"],
+                "scenario_modes": payload.get("scenario_modes") or {},
+            })
+        except ValueError as exc:
+            raise TenantAdminError("DECISION_INPUT_POLICY_INVALID", str(exc), 422) from exc
+        current = self._verified_input_policy(record)
+        if policy == current:
+            raise TenantAdminError("DECISION_INPUT_POLICY_UNCHANGED", "决策输入质量策略未发生变化", 422)
+        if any(item["direction"] == "relax" for item in decision_input_policy_changes(current, policy)):
+            raise TenantAdminError("DECISION_INPUT_POLICY_REVIEW_REQUIRED", "质量门禁放宽须提交变更，由另一名平台人员独立复核后生效", 409)
+        before = self._tenant_snapshot(record)
+        self._set_input_policy(record, policy)
+        self._commit_change(
+            "tenant", tenant_id, "tenant_decision_input_quality_policy_updated", principal,
+            payload["reason"], before, lambda: self._tenant_snapshot(record),
+            "租户决策输入质量策略已被其他管理员更新，请刷新后重试",
+        )
+        return self._tenant_view(record)
+
+    @staticmethod
+    def _verified_input_policy(record: TenantRecord) -> dict:
+        try:
+            policy = normalize_decision_input_policy(record.decision_input_policy_json)
+            if decision_input_policy_hash(policy) != record.decision_input_policy_hash:
+                raise ValueError("策略哈希不一致")
+            return policy
+        except ValueError as exc:
+            raise TenantAdminError("DECISION_INPUT_POLICY_INVALID", "当前质量策略完整性校验失败，不能覆盖治理基线", 503) from exc
+
+    @staticmethod
+    def _set_input_policy(record: TenantRecord, policy: dict) -> None:
+        record.decision_input_policy_json = deepcopy(policy)
+        record.decision_input_policy_hash = decision_input_policy_hash(policy)
+        record.decision_input_policy_version += 1
 
     def update_tenant_status(self, tenant_id: str, payload: dict, principal: "Principal") -> dict:
         record = self._tenant(tenant_id)
@@ -360,6 +409,9 @@ class TenantAdminRepository:
             "deployment_mode": record.deployment_mode,
             "status": record.status,
             "data_region": record.data_region,
+            "decision_input_policy": normalize_decision_input_policy(record.decision_input_policy_json),
+            "decision_input_policy_hash": record.decision_input_policy_hash,
+            "decision_input_policy_version": record.decision_input_policy_version,
             "row_version": record.row_version,
         }
 

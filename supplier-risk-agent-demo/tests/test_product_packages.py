@@ -211,10 +211,15 @@ class ProductPackageApiTest(unittest.TestCase):
         )
         self.assertEqual(activated_response.status_code, 200, activated_response.text)
         self._as(principal("tenant-model-admin", "model_admin", PRIMARY_TENANT))
-        with patch.dict(os.environ, {"APP_ENV": "production"}):
-            blocked = self.client.get(f"/api/v1/tenant-assets/rule/{RULE_CODE}/resolve")
-        self.assertEqual(blocked.status_code, 403, blocked.text)
-        self.assertEqual(blocked.json()["detail"]["code"], "TENANT_ENVIRONMENT_NOT_ENTITLED")
+        for app_env in (None, "production", " PRODUCTION "):
+            config = {} if app_env is None else {"APP_ENV": app_env}
+            with self.subTest(app_env=app_env), patch.dict(os.environ, config, clear=True):
+                blocked = self.client.get(f"/api/v1/tenant-assets/rule/{RULE_CODE}/resolve")
+                self.assertEqual(blocked.status_code, 403, blocked.text)
+                self.assertEqual(blocked.json()["detail"]["code"], "TENANT_ENVIRONMENT_NOT_ENTITLED")
+        with patch.dict(os.environ, {"APP_ENV": "development"}):
+            allowed = self.client.get(f"/api/v1/tenant-assets/rule/{RULE_CODE}/resolve")
+        self.assertEqual(allowed.status_code, 200, allowed.text)
 
 
 if __name__ == "__main__":

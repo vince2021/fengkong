@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import unittest
+import hashlib
 import io
 import json
 import zipfile
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 import backend.database as database
 from backend.main import app
 from backend.repository import clear_persistent_data
+from scripts.seed_indicators import seed_from_pool_json
+from scripts.verify_roadshow_package import main as verify_roadshow_cli, verify_package
 from tests.database_support import IsolatedTestDatabase
 
 
@@ -49,13 +55,30 @@ class SalesDemoApiTest(unittest.TestCase):
     def test_same_fixed_scenario_produces_identical_evidence(self) -> None:
         url = "/api/v1/sales-demo/scenarios/manufacturing_supplier?story=stable"
 
-        first = self.client.get(url, headers=self.headers)
-        second = self.client.get(url, headers=self.headers)
+        responses = [self.client.get(url, headers=self.headers) for _ in range(10)]
+        first = responses[0]
 
         self.assertEqual(first.status_code, 200, first.text)
-        self.assertEqual(second.status_code, 200, second.text)
-        self.assertEqual(first.json()["evidence"], second.json()["evidence"])
-        self.assertEqual(first.json()["result"], second.json()["result"])
+        self.assertTrue(all(response.status_code == 200 for response in responses))
+        self.assertTrue(all(response.json()["evidence"] == first.json()["evidence"] for response in responses))
+        self.assertTrue(all(response.json()["result"] == first.json()["result"] for response in responses))
+
+    def test_manufacturing_demo_covers_automatic_review_and_reject_outcomes(self) -> None:
+        runs = {
+            story: self.client.get(
+                f"/api/v1/sales-demo/scenarios/manufacturing_supplier?story={story}",
+                headers=self.headers,
+            ).json()
+            for story in ("stable", "review", "reject")
+        }
+
+        stable = runs["stable"]["result"]
+        self.assertIn(stable["access_strategy"], {"自动准入", "准入", "优先准入", "正常准入"})
+        self.assertFalse(stable["review_required"])
+        self.assertGreaterEqual(stable["enterprise_risk_screening"]["completeness"], 0.75)
+        self.assertTrue(runs["review"]["result"]["review_required"])
+        self.assertNotIn(runs["review"]["result"]["access_strategy"], {"禁入", "拒绝"})
+        self.assertIn(runs["reject"]["result"]["access_strategy"], {"禁入", "拒绝"})
 
     def test_restricted_technology_story_demonstrates_policy_tightening(self) -> None:
         response = self.client.get(
@@ -135,6 +158,9 @@ class SalesDemoApiTest(unittest.TestCase):
         self.assertEqual(body["metrics"]["source_counterparty_count"], 14)
         self.assertEqual(body["metrics"]["model_count"], 3)
         self.assertEqual(body["metrics"]["execution_success_rate"], 1.0)
+        self.assertGreater(body["metrics"]["automatic_admission_rate"], 0)
+        self.assertGreater(body["metrics"]["manual_review_rate"], 0)
+        self.assertGreater(body["metrics"]["reject_rate"], 0)
         self.assertEqual(len(body["cases"]), 42)
         self.assertEqual(len({item["case_id"] for item in body["cases"]}), 42)
         self.assertTrue(all(item["data_classification"] == "synthetic_demo" for item in body["cases"]))
@@ -142,6 +168,18 @@ class SalesDemoApiTest(unittest.TestCase):
         self.assertIsNone(body["supervised_metrics"]["risk_capture_rate"])
         self.assertIsNone(body["supervised_metrics"]["ks"])
         self.assertEqual(body["evidence"], second.json()["evidence"])
+
+    def test_value_dashboard_keeps_three_outcome_types_after_indicator_pool_seed(self) -> None:
+        with database.SessionLocal() as session:
+            self.assertEqual(seed_from_pool_json(session), 201)
+
+        response = self.client.get("/api/v1/sales-demo/value-dashboard", headers=self.headers)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        metrics = response.json()["metrics"]
+        self.assertGreater(metrics["automatic_admission_rate"], 0)
+        self.assertGreater(metrics["manual_review_rate"], 0)
+        self.assertGreater(metrics["reject_rate"], 0)
 
     def test_champion_challenger_is_fixed_and_degrades_without_labels(self) -> None:
         response = self.client.get(
@@ -195,12 +233,63 @@ class SalesDemoApiTest(unittest.TestCase):
             self.assertTrue({
                 "README.md", "15-minute-roadshow.md", "5-minute-demo.md", "faq.md",
                 "data-field-template.csv", "api-quick-start.md", "pilot-scope-and-acceptance.md",
-                "responsibility-matrix.md", "solution-cards.md", "evidence-manifest.json",
+                "responsibility-matrix.md", "solution-cards.md", "evidence-manifest.json", "pilot-business-uat.md",
             }.issubset(names))
             manifest = json.loads(archive.read("evidence-manifest.json"))
+            uat = archive.read("pilot-business-uat.md")
+            uat_text = uat.decode("utf-8")
+            self.assertEqual(uat_text.count("| 待填写 | 未执行 |"), 6)
+            self.assertIn("准备客户接入材料", uat_text)
+            self.assertIn("冻结交接索引的执行编号", uat_text)
+            self.assertIn("本次复核回执", uat_text)
+            self.assertEqual(
+                next(item["sha256"] for item in manifest["files"] if item["path"] == "pilot-business-uat.md"),
+                hashlib.sha256(uat).hexdigest(),
+            )
+            text = uat.decode("utf-8")
+            for requirement in ("UAT-01", "UAT-06", "只生成一笔", "未执行 / 通过 / 不通过", "同一执行编号"):
+                self.assertIn(requirement, text)
+            for section in ("核对补件和资料门禁（UAT-02）",
+                            "核对同快照双模型比较（UAT-05）", "核对贷后预警与处置（UAT-06）"):
+                self.assertIn(f"## {section}", text)
+            self.assertIn("已运行但结果尚未核实或证据不全时填「待复核」", text)
         self.assertEqual(manifest["fixed_case_count"], 42)
         self.assertEqual(manifest["data_classification"], "synthetic_demo")
         self.assertEqual(manifest["manifest_hash"], first.headers["x-evidence-hash"])
+
+    def test_offline_cli_accepts_matching_receipt_and_rejects_conflicting_digest(self) -> None:
+        response = self.client.get("/api/v1/sales-demo/pilot-package", headers=self.headers)
+        with TemporaryDirectory() as directory:
+            archive = Path(directory) / "handoff.zip"
+            archive.write_bytes(response.content)
+            receipt = Path(directory) / "receipt.json"
+            receipt.write_text(json.dumps({
+                "schema_version": "roadshow-package-download-v1",
+                "filename": "original.zip",
+                "package_hash": response.headers["x-package-hash"],
+                "manifest_hash": response.headers["x-evidence-hash"],
+            }))
+            argv = ["verify", str(archive), "--download-receipt", str(receipt)]
+            with patch("sys.argv", argv):
+                self.assertEqual(verify_roadshow_cli(), 0)
+            with patch("sys.argv", [*argv, "--expected-package-hash", "0" * 64]):
+                self.assertEqual(verify_roadshow_cli(), 1)
+
+    def test_offline_verifier_rejects_modified_file_and_wrong_reference(self) -> None:
+        response = self.client.get("/api/v1/sales-demo/pilot-package", headers=self.headers)
+        result = verify_package(response.content, package_hash=response.headers["x-package-hash"],
+                                manifest_hash=response.headers["x-evidence-hash"])
+        self.assertEqual(result["status"], "passed")
+        with self.assertRaisesRegex(ValueError, "^package_comparison_hash_mismatch$"):
+            verify_package(response.content, comparison_hash="0" * 64)
+        modified = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(response.content)) as source, zipfile.ZipFile(modified, "w") as output:
+            for name in source.namelist():
+                data = source.read(name)
+                output.writestr(name, data + b" changed" if name == "README.md" else data)
+        with self.assertRaisesRegex(ValueError, "^package_file_hash_mismatch$"):
+            verify_package(modified.getvalue())
+
 
 
 if __name__ == "__main__":

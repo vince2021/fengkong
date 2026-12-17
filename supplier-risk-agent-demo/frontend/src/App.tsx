@@ -1,20 +1,34 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import ApprovalTermsSummary from "./ApprovalTermsSummary";
+import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type FormEvent, type ReactNode } from "react";
 import { API_STATUS_EVENT, api, devIdentities, getToken, setToken } from "./api";
-import AuthorityPolicyCenter from "./AuthorityPolicyCenter";
-import ModelLab from "./ModelLab";
-import RuleCenter from "./RuleCenter";
-import IndicatorCenter from "./IndicatorCenter";
-import SalesDemoHome from "./SalesDemoHome";
-import DecisionSandbox from "./DecisionSandbox";
-import CounterpartyImportPanel from "./CounterpartyImportPanel";
-import CounterpartyMasterPanel from "./CounterpartyMasterPanel";
-import CounterpartyGovernanceEvidencePanel from "./CounterpartyGovernanceEvidencePanel";
-import TenantProductAdminPanel from "./TenantProductAdminPanel";
-import type { ApprovalAction, ApprovalCase, Counterparty, CreditAuthority, CreditFacility, CreditReport, DecisionGovernanceSummary, DecisionVariance, DocumentCheckResult, DocumentChecklist, DocumentCorrection, DocumentPrecheck, DocumentRecord, DocumentVersionComparison, EnterpriseDataConflict, EnterpriseDataImport, EnterpriseDataProfile, EnterpriseDataResolution, EnterpriseFieldLineage, ModelSummary, PortfolioRatingBatch, PortfolioRatingResult, Principal, RatingReadiness, RatingResult, RawEnterpriseProfile, RenewalDocumentCarryover, RenewalRiskBaseline, RenewalRiskReview, TaskAction } from "./types";
+import { AUTH_SESSION_EVENT, authMode, initializeAuth, signIn, signOut } from "./auth";
+import type { CounterpartyImportDecisionDraft } from "./types";
+import type { ModelImportDraft } from "./modelImportPreparation";
+import { formatWorkflowTime } from "./workflowTime";
+import { approvalNumericInput } from "./approvalNumericInput";
+import { buildDocumentReviewDraft, documentReviewReadiness, type DocumentReviewChoices } from "./documentReviewDraft";
+import ApprovalDecisionReference from "./ApprovalDecisionReference";
+import DocumentApprovalReturn from "./DocumentApprovalReturnPanel";
+import { CompletedDocumentGateEvidence, DocumentStageGate, diagnoseDocumentGate, documentGateInScope, currentDocumentGate, type ApprovalDocumentGateState } from "./ApprovalDocumentGate";
+import { createModelDecisionHandoff, type ModelDecisionHandoff } from "./modelDecisionHandoff";
+import { preparationFocusInScope, type ModelAnalysisFocus, type ModelPreparationFocus } from "./modelPreparationNavigation";
+import type { ApprovalAction, ApprovalCase, Counterparty, CreditAuthority, CreditFacility, CreditReport, DecisionGovernanceSummary, DecisionVariance, DocumentChecklist, DocumentCorrection, DocumentPrecheck, DocumentRecord, DocumentVersionComparison, EnterpriseDataConflict, EnterpriseDataImport, EnterpriseDataProfile, EnterpriseDataResolution, EnterpriseFieldLineage, ModelSummary, PortfolioRatingBatch, PortfolioRatingResult, Principal, RatingReadiness, RatingResult, RawEnterpriseProfile, RenewalDocumentCarryover, RenewalRiskBaseline, RenewalRiskReview, TaskAction, WorkspaceRuntimeDiagnostic } from "./types";
 
+const AuthorityPolicyCenter = lazy(() => import("./AuthorityPolicyCenter"));
+const ModelLab = lazy(() => import("./ModelLab"));
+const RuleCenter = lazy(() => import("./RuleCenter"));
+const IndicatorCenter = lazy(() => import("./IndicatorCenter"));
+const SalesDemoHome = lazy(() => import("./SalesDemoHome"));
+const DecisionSandbox = lazy(() => import("./DecisionSandbox"));
+const CounterpartyImportPanel = lazy(() => import("./CounterpartyImportPanel"));
+const CounterpartyMasterPanel = lazy(() => import("./CounterpartyMasterPanel"));
+const CounterpartyModelPreparationPanel = lazy(() => import("./CounterpartyModelPreparationPanel"));
+const CounterpartyGovernanceEvidencePanel = lazy(() => import("./CounterpartyGovernanceEvidencePanel"));
+const TenantProductAdminPanel = lazy(() => import("./TenantProductAdminPanel"));
 const PostCreditCenter = lazy(() => import("./PostCreditCenter"));
 const OperationsCenter = lazy(() => import("./OperationsCenter"));
 
+import type { SupplyAssetTarget } from "./types";
 type PageKey = "overview" | "counterparties" | "approvals" | "indicators" | "models" | "rules" | "sandbox" | "documents" | "operations" | "facilities" | "tenants";
 type ApprovalQueueFilter = "all" | "active" | "mine" | "urgent" | "supplement" | "completed";
 
@@ -34,7 +48,7 @@ const navItems: Array<{ key: PageKey; label: string; caption: string; icon: stri
 
 const pageMeta: Record<PageKey, { eyebrow: string; description: string; zones: string[]; actionHint: string }> = {
   overview: { eyebrow: "MANAGEMENT OVERVIEW", description: "集中查看组合风险、审批态势与授信敞口，再进入对应业务工作台处理。", zones: ["经营指标", "近期审批", "组合风险"], actionHint: "先识别风险，再进入业务模块" },
-  counterparties: { eyebrow: "COUNTERPARTY WORKSPACE", description: "从组合筛查进入单户画像，核对原始资料、治理数据和模型结果。", zones: ["组合评级", "企业画像", "原始数据", "数据治理"], actionHint: "筛选企业后查看完整风险证据" },
+  counterparties: { eyebrow: "COUNTERPARTY WORKSPACE", description: "按模型核对客商资料并准备供数，再通过统一导入、组合评级和企业画像继续业务处理。", zones: ["模型供数", "主数据导入", "组合评级", "企业画像"], actionHint: "先核对资料缺口，再显式导入或执行评级" },
   approvals: { eyebrow: "CREDIT WORKFLOW", description: "按申请队列、当前责任人和资料门禁推动八阶段审批，所有决策均保留审计轨迹。", zones: ["申请队列", "流程指引", "当前办理", "决策与授权"], actionHint: "主按钮推动当前环节，异常操作独立标识" },
   indicators: { eyebrow: "INDICATOR FACTORY", description: "从指标目录选择固定版本，配置分箱、分值和权重，形成经独立复核的评分卡资产。", zones: ["指标目录", "分箱设计", "权重刻度", "变更治理"], actionHint: "先完成分箱校验，再提交独立复核" },
   models: { eyebrow: "MODEL WORKSPACE", description: "从结果概览向下追溯运算链、风险指标、决策规则与模型发布治理。", zones: ["结果概览", "评分与模拟", "风险指标", "决策规则", "治理发布"], actionHint: "先看结果，再逐层解释与配置" },
@@ -79,10 +93,14 @@ const workflowStageGuides: Record<string, { owner: string; action: string; compl
   final_strategy: { owner: "有权审批人", action: "按授权席位依次独立会签；最后一名审批人确认最终额度、账期、有效期和风险措施。", completion: "全部会签完成，最终决策及偏差原因留痕。", next: "生成授信台账与归档报告" },
 };
 
-const money = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY", maximumFractionDigits: 0 });
-const dateTime = new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+const money = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY", minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const dateTime = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 
 function App() {
+  const workspaceEpoch = useRef(0);
+  const navigationEpoch = workspaceEpoch.current;
+  const [authState, setAuthState] = useState<"loading" | "authenticated" | "signed_out" | "error">("loading");
+  const [authError, setAuthError] = useState("");
   const [page, setPage] = useState<PageKey>("overview");
   const [principal, setPrincipal] = useState<Principal | null>(null);
   const [counterparties, setCounterparties] = useState<Counterparty[]>([]);
@@ -91,38 +109,119 @@ function App() {
   const [documentFocus, setDocumentFocus] = useState<{ counterpartyId: string; caseId?: string; correctionId?: string } | null>(null);
   const [facilityFocus, setFacilityFocus] = useState<{ caseId: string; facilityId?: string; conditionId?: string } | null>(null);
   const [indicatorFocus, setIndicatorFocus] = useState<{ monitoringEventId?: string; runId?: string | null } | null>(null);
-  const [modelFocus, setModelFocus] = useState<{ modelKey: string; requestId: number } | null>(null);
+  const [modelFocus, setModelFocus] = useState<ModelAnalysisFocus | null>(null);
+  const [modelPreparationFocus, setModelPreparationFocus] = useState<ModelPreparationFocus | null>(null);
+  const [assetFocus,setAssetFocus]=useState<(SupplyAssetTarget & {requestId:number})|null>(null);
+  const [modelDecisionHandoff, setModelDecisionHandoff] = useState<ModelDecisionHandoff | null>(null);
+  const [decisionImportDraft, setDecisionImportDraft] = useState<CounterpartyImportDecisionDraft | null>(null);
+  const [modelImportDraft, setModelImportDraft] = useState<ModelImportDraft | null>(null);
   const [selectedCaseId, setSelectedCaseId] = useState<string | null>(null);
   const [selectedCase, setSelectedCase] = useState<ApprovalCase | null>(null);
   const [busy, setBusy] = useState(true);
   const [apiConnected, setApiConnected] = useState(false);
+  const [runtimeDiagnostic, setRuntimeDiagnostic] = useState<WorkspaceRuntimeDiagnostic | null>(null);
   const [notice, setNotice] = useState<{ kind: "error" | "success"; text: string } | null>(null);
 
   const can = useCallback((permission: string) => principal?.permissions.includes("*") || principal?.permissions.includes(permission), [principal]);
+  const preparationFocus = preparationFocusInScope(modelPreparationFocus, principal?.tenant_id ?? "", principal?.subject ?? "") ? modelPreparationFocus : null;
+  function openSupplyAsset(target:SupplyAssetTarget) {
+    if (!can("models:view") || !can("tenant_assets:view")) return;
+    if (target.tenantId !== principal?.tenant_id) {
+      setNotice({kind:"error",text:"资产定位租户与当前身份不一致，请重新检查。"});
+      return;
+    }
+    if (target.counterpartyId && !counterparties.some(row=>row.id===target.counterpartyId && row.status!=="archived"
+      && (!row.tenant_id || row.tenant_id===target.tenantId))) {
+      setNotice({kind:"error",text:"资料检查客商已不在当前数据范围，请刷新后重新检查。"});
+      return;
+    }
+    const requestId=Date.now();
+    setAssetFocus({...target,requestId});
+    setModelFocus({modelKey:target.modelKey,counterpartyId:target.counterpartyId,requestId});
+    setPage("models");
+  }
+  function openTrialModelAnalysis(counterpartyId: string, modelKey: string) {
+    if (workspaceEpoch.current !== navigationEpoch || !principal || !modelKey
+      || !["counterparties:view", "models:view", "ratings:view", "indicator_data:view"].every(can)) return;
+    if (!counterparties.some((row) => row.id === counterpartyId && row.status !== "archived"
+      && (!row.tenant_id || row.tenant_id === principal.tenant_id))) {
+      setNotice({kind:"error",text:"所选客商已不在当前数据范围，请刷新后重新选择。"});
+      return;
+    }
+    setAssetFocus(null);
+    setModelPreparationFocus(null);
+    setModelDecisionHandoff(null);
+    setDecisionImportDraft(null);
+    setModelFocus({counterpartyId,modelKey,section:"analysis",requestId:Date.now()});
+    setNotice(null);
+    setPage("models");
+  }
+  function openModelPreparation(counterpartyId: string, modelKey: string) {
+    if (!principal || !can("counterparties:view") || !can("decision_api:view") || !can("decision_api:execute")) return;
+    if (!counterparties.some(row => row.id === counterpartyId && row.status !== "archived"
+      && (!row.tenant_id || row.tenant_id === principal.tenant_id))) {
+      setNotice({kind:"error",text:"所选客商已不在当前数据范围，请刷新后重新选择。"});
+      return;
+    }
+    setModelPreparationFocus({tenantId:principal.tenant_id,subject:principal.subject,counterpartyId,modelKey,requestId:crypto.randomUUID()});
+    setPage("counterparties");
+    setNotice(null);
+  }
+  function returnToModelAnalysis(target: ModelPreparationFocus) {
+    if (!can("models:view") || !preparationFocusInScope(target, principal?.tenant_id ?? "", principal?.subject ?? "")) return;
+    if (!counterparties.some(row=>row.id===target.counterpartyId && row.status!=="archived"
+      && (!row.tenant_id || row.tenant_id===target.tenantId))) {
+      setNotice({kind:"error",text:"原客商已不在当前数据范围，请刷新后重新选择。"});
+      return;
+    }
+    setModelPreparationFocus(null);
+    setAssetFocus(null);
+    setModelFocus({modelKey:target.modelKey,counterpartyId:target.counterpartyId,section:"analysis",requestId:Date.now()});
+    setPage("models");
+    setNotice(null);
+  }
+  const prepareModelImport = can("counterparties:manage") && can("counterparties:view") && can("counterparties:imports:view") ? (draft:ModelImportDraft) => {
+    if(draft.tenant_id !== principal?.tenant_id) {setNotice({kind:"error",text:"供数草稿租户与当前身份不一致，请重新检查。"});return;}
+    setModelImportDraft(draft);setPage("counterparties");
+    setNotice({kind:"success",text:"供数草稿已送至客商导入区，请核对并确认载入；尚未预检或提交。"});
+  } : undefined;
 
   const loadWorkspace = useCallback(async (focusCaseId?: string) => {
+    const epoch = ++workspaceEpoch.current;
     setBusy(true);
     setNotice(null);
     try {
       const user = await api.me();
+      if (workspaceEpoch.current !== epoch) return;
       setPrincipal(user);
-      const [partyRows, caseRows, documentRows] = await Promise.all([
+      const [partyRows, caseRows, documentRows, runtime] = await Promise.all([
         user.permissions.includes("*") || user.permissions.includes("counterparties:view") ? api.counterparties() : Promise.resolve([]),
         user.permissions.includes("*") || user.permissions.includes("approvals:view") ? api.approvalCases() : Promise.resolve([]),
         user.permissions.includes("*") || user.permissions.includes("documents:view") ? api.documents() : Promise.resolve([]),
+        api.workspaceRuntimeDiagnostic().catch(() => null),
       ]);
+      if (workspaceEpoch.current !== epoch) return;
       setCounterparties(partyRows);
       setCases(caseRows);
       setDocuments(documentRows);
+      setRuntimeDiagnostic(runtime);
       setSelectedCaseId((current) => {
         const preferred = focusCaseId ?? current;
         return preferred && caseRows.some((item) => item.case_id === preferred) ? preferred : caseRows[0]?.case_id ?? null;
       });
     } catch (error) {
+      if (workspaceEpoch.current !== epoch) return;
       setNotice({ kind: "error", text: error instanceof Error ? error.message : "工作台加载失败" });
       setPrincipal(null);
+      setModelDecisionHandoff(null);
+      setModelImportDraft(null);
+      setModelPreparationFocus(null);
+      setModelFocus(null);
+      setAssetFocus(null);
+      setRuntimeDiagnostic(null);
+      if (authMode === "oidc" && error instanceof Error && ("status" in error && error.status === 401)) setAuthState("signed_out");
     } finally {
-      setBusy(false);
+      if (workspaceEpoch.current === epoch) setBusy(false);
     }
   }, []);
 
@@ -132,23 +231,59 @@ function App() {
     return () => window.removeEventListener(API_STATUS_EVENT, updateApiStatus);
   }, []);
 
-  useEffect(() => { void loadWorkspace(); }, [loadWorkspace]);
+  useEffect(() => {
+    let active = true;
+    void initializeAuth().then((authenticated) => {
+      if (!active) return;
+      setAuthState(authenticated ? "authenticated" : "signed_out");
+      if (authenticated) void loadWorkspace();
+    }).catch((error: Error) => {
+      if (!active) return;
+      setAuthError(error.message);
+      setAuthState("error");
+    });
+    return () => { active = false; };
+  }, [loadWorkspace]);
+
+  useEffect(() => {
+    const expired = () => { workspaceEpoch.current++; setPrincipal(null); setModelDecisionHandoff(null); setDecisionImportDraft(null); setModelImportDraft(null); setModelPreparationFocus(null); setModelFocus(null); setAssetFocus(null); setAuthState("signed_out"); };
+    window.addEventListener(AUTH_SESSION_EVENT, expired);
+    return () => window.removeEventListener(AUTH_SESSION_EVENT, expired);
+  }, []);
 
   useEffect(() => {
     if (principal && page === "tenants" && !can("tenant_admin:view")) setPage("overview");
   }, [principal, page, can]);
 
   useEffect(() => {
-    if (!selectedCaseId || !can("approvals:view")) {
-      setSelectedCase(null);
-      return;
-    }
-    void api.approvalCase(selectedCaseId).then(setSelectedCase).catch((error: Error) => setNotice({ kind: "error", text: error.message }));
-  }, [selectedCaseId, can]);
+    setSelectedCase(null);
+    if (busy || !selectedCaseId || !can("approvals:view") || !cases.some((item) => item.case_id === selectedCaseId)) return;
+    const epoch = workspaceEpoch.current;
+    const controller = new AbortController();
+    let active = true;
+    void api.approvalCase(selectedCaseId, controller.signal).then((detail) => {
+      if (active && workspaceEpoch.current === epoch) setSelectedCase(detail);
+    }).catch((error: Error) => {
+      if (active && workspaceEpoch.current === epoch) setNotice({ kind: "error", text: error.message });
+    });
+    return () => { active = false; controller.abort(); };
+  }, [busy, selectedCaseId, can, cases]);
 
   function switchIdentity(token: string) {
+    if (authMode !== "dev") return;
+    setDecisionImportDraft(null);
+    setModelDecisionHandoff(null);
+    setModelImportDraft(null);
+    setModelPreparationFocus(null);
+    setModelFocus(null);
+    setAssetFocus(null);
+    setSelectedCaseId(null);
+    setSelectedCase(null);
+    setDocumentFocus(null);
+    setFacilityFocus(null);
+    setIndicatorFocus(null);
     setToken(token);
-    void loadWorkspace(selectedCaseId ?? undefined);
+    void loadWorkspace();
   }
 
   function openDocuments(counterpartyId: string, caseId?: string) {
@@ -188,19 +323,50 @@ function App() {
     }
   }
 
-  async function refreshCases(focusId?: string) {
-    const next = await api.approvalCases();
-    setCases(next);
-    const target = focusId ?? selectedCaseId ?? next[0]?.case_id;
-    if (target) {
-      setSelectedCaseId(target);
-      setSelectedCase(await api.approvalCase(target));
+  async function refreshCases(focusId?: string, requireFocus = false) {
+    const epoch = navigationEpoch;
+    if (workspaceEpoch.current !== epoch) return;
+    try {
+      const next = await api.approvalCases();
+      if (workspaceEpoch.current !== epoch) return;
+      setCases(next);
+      const preferred = focusId ?? selectedCaseId;
+      const target = next.some((item) => item.case_id === preferred) ? preferred : next[0]?.case_id;
+      if (requireFocus) {
+        if (!focusId || target !== focusId) throw new Error("当前身份无法查看这笔来源审批。");
+        const detail = await api.approvalCase(focusId);
+        if (workspaceEpoch.current !== epoch) return;
+        setSelectedCaseId(focusId);
+        setSelectedCase(detail);
+        return;
+      }
+      setSelectedCaseId(target ?? null);
+      if (!target) { setSelectedCase(null); return; }
+      const detail = await api.approvalCase(target);
+      if (workspaceEpoch.current === epoch) setSelectedCase(detail);
+    } catch (error) {
+      if (workspaceEpoch.current === epoch) throw error;
     }
   }
 
-  const selectedIdentity = devIdentities.find((identity) => identity.token === getToken()) ?? devIdentities[0];
+  const selectedIdentity = authMode === "dev"
+    ? devIdentities.find((identity) => identity.token === getToken()) ?? devIdentities[0]
+    : identityForPrincipal(principal);
   const currentPageMeta = pageMeta[page];
   const visibleNavItems = navItems.filter((item) => item.key !== "tenants" || can("tenant_admin:view"));
+
+  if (authState !== "authenticated") {
+    return <main className="auth-screen">
+      <div className="auth-brand"><span>衡</span><div><strong>衡信</strong><small>客商信用风险与授信决策平台</small></div></div>
+      <div className="auth-content">
+        <span className="eyebrow">ACCESS CONTROL</span>
+        <h1>{authState === "loading" ? "正在核验会话" : authState === "error" ? "登录配置不可用" : "请登录工作台"}</h1>
+        <p>{authState === "error" ? authError : authState === "signed_out" ? "使用机构身份账号继续访问当前租户工作区。" : "正在检查身份提供方会话。"}</p>
+        {authState === "signed_out" && <button type="button" onClick={() => void signIn().catch((error: Error) => { setAuthError(error.message); setAuthState("error"); })}>机构账号登录</button>}
+        {authState === "error" && <button type="button" onClick={() => window.location.assign("/")}>重新检查</button>}
+      </div>
+    </main>;
+  }
 
   return (
     <div className="app-shell">
@@ -210,18 +376,15 @@ function App() {
           <div><strong>衡信</strong><span>Credit Intelligence</span></div>
         </div>
         <div className="nav-label">业务工作台</div>
-        <nav>
+        <nav aria-label="业务工作台">
           {visibleNavItems.map((item) => (
-            <button key={item.key} className={`nav-item ${page === item.key ? "active" : ""}`} onClick={() => setPage(item.key)}>
-              <span className="nav-icon">{item.icon}</span>
+            <button key={item.key} className={`nav-item ${page === item.key ? "active" : ""}`} aria-current={page === item.key ? "page" : undefined} onClick={() => setPage(item.key)}>
+              <span className="nav-icon" aria-hidden="true">{item.icon}</span>
               <span><b>{item.label}</b><small>{item.caption}</small></span>
             </button>
           ))}
         </nav>
-        <div className={`sidebar-foot ${apiConnected ? "connected" : "disconnected"}`}>
-          <span className="pulse-dot" /> {apiConnected ? "API 已连接" : "API 连接中断"}
-          <small>FastAPI · v0.1</small>
-        </div>
+        <RuntimeConnectionStatus connected={apiConnected} diagnostic={runtimeDiagnostic} />
       </aside>
 
       <main className="main-area">
@@ -234,33 +397,73 @@ function App() {
             <div className="avatar">{principal?.name?.slice(0, 1) ?? "?"}</div>
             <label>
               <span>{principal?.name ?? "正在识别身份"}</span>
-              <select value={getToken()} onChange={(event) => switchIdentity(event.target.value)} aria-label="切换演示身份">
+              {authMode === "dev" ? <select value={getToken()} onChange={(event) => switchIdentity(event.target.value)} aria-label="切换演示身份">
                 {devIdentities.map((identity) => <option key={identity.token} value={identity.token}>{identity.label}</option>)}
-              </select>
+              </select> : <small>{principal?.tenant_id ?? ""}</small>}
             </label>
+            {authMode === "oidc" && <button className="signout-button" type="button" onClick={() => void signOut().catch((error: Error) => { setAuthError(error.message); setAuthState("error"); })}>退出</button>}
           </div>
         </header>
 
         {notice && <div className={`notice ${notice.kind}`}><span>{notice.kind === "error" ? "!" : "✓"}</span>{notice.text}<button onClick={() => setNotice(null)}>×</button></div>}
         {busy ? <LoadingState /> : (
           <div className="page-content">
-            <PageContextBar page={page} meta={currentPageMeta} role={selectedIdentity.label} />
-            {page === "overview" && <SalesDemoHome counterparties={counterparties} cases={cases} documents={documents} identity={selectedIdentity} canViewDemo={Boolean(can("models:view"))} onNavigate={setPage} onNotice={setNotice} />}
-            {page === "counterparties" && <CounterpartyCenter rows={counterparties} canManageCounterparties={Boolean(can("counterparties:manage"))} canViewGovernanceEvidence={Boolean(can("governance_evidence:view"))} canRate={Boolean(can("ratings:run"))} canViewDataGovernance={Boolean(can("data_governance:view"))} canImportData={Boolean(can("data_governance:import"))} canResolveData={Boolean(can("data_governance:resolve"))} canReviewData={Boolean(can("data_governance:review"))} onRefresh={async () => setCounterparties(await api.counterparties())} onResult={(text) => setNotice({ kind: "success", text })} onError={(text) => setNotice({ kind: "error", text })} />}
-            {page === "approvals" && <ApprovalCenter rows={cases} counterparties={counterparties} selected={selectedCase} principal={principal} canCreate={Boolean(can("approvals:create"))} canAdvance={Boolean(can("approvals:act"))} canViewDocuments={Boolean(can("documents:view"))} canViewReports={Boolean(can("reports:view"))} canGenerateReports={Boolean(can("reports:generate"))} canViewFacilities={Boolean(can("facilities:view"))} canViewDecisionGovernance={Boolean(can("decisions:view"))} canViewAuthorityPolicy={Boolean(can("authority_policy:view"))} canManageAuthorityPolicy={Boolean(can("authority_policy:manage"))} canReviewAuthorityPolicy={Boolean(can("authority_policy:review"))} canAnchorAuthorityPolicy={Boolean(can("authority_policy:anchor"))} canRevokeAuthorityPolicyAnchor={Boolean(can("authority_policy:anchor_revoke"))} onSelect={setSelectedCaseId} onRefresh={refreshCases} onOpenDocuments={openDocuments} onOpenFacilities={(caseId) => { setFacilityFocus({ caseId }); setPage("facilities"); }} onSwitchIdentity={switchIdentity} onNotice={setNotice} />}
-            {page === "indicators" && <IndicatorCenter currentSubject={principal?.subject ?? ""} focusMonitoringEventId={indicatorFocus?.monitoringEventId} focusRunId={indicatorFocus?.runId} canView={Boolean(can("models:view"))} canManage={Boolean(can("models:manage"))} canReview={Boolean(can("models:review"))} onOpenModelGovernance={openModelGovernance} onNotice={setNotice} />}
-            {page === "models" && <ModelLab focus={modelFocus} counterparties={counterparties} currentSubject={principal?.subject ?? ""} currentRoles={principal?.roles ?? []} canView={Boolean(can("models:view"))} canSimulate={Boolean(can("ratings:run"))} canManage={Boolean(can("models:manage"))} canReview={Boolean(can("models:review"))} canManageIndicatorData={Boolean(can("indicator_data:manage"))} canReviewIndicatorData={Boolean(can("indicator_data:review"))} canViewTenantAssets={Boolean(can("tenant_assets:view"))} canManageTenantAssets={Boolean(can("tenant_assets:manage"))} canReviewTenantAssets={Boolean(can("tenant_assets:review"))} onNotice={setNotice} />}
+            {page !== "models" && <PageContextBar page={page} meta={currentPageMeta} role={selectedIdentity.label} />}
+            <RouteErrorBoundary key={page}>
+            <Suspense fallback={<LoadingState />}>
+            {page === "overview" && <SalesDemoHome key={principal ? JSON.stringify([principal.tenant_id, principal.subject, principal.client_id]) : "anonymous"} tenantId={principal?.tenant_id ?? ""} onOpenAnalysis={["counterparties:view", "models:view", "ratings:view", "indicator_data:view"].every(can) ? openTrialModelAnalysis : undefined} counterparties={counterparties} cases={cases} documents={documents} identity={selectedIdentity} canViewDemo={Boolean(can("models:view"))} onNavigate={setPage} onNotice={setNotice} />}
+            {page === "counterparties" && <CounterpartyCenter key={`${principal?.tenant_id}:${principal?.subject}`}
+              preparationFocus={preparationFocus} onReturnToAnalysis={can("models:view") ? returnToModelAnalysis : undefined}
+              onOpenAsset={can("models:view") && can("tenant_assets:view") ? openSupplyAsset : undefined} tenantId={principal?.tenant_id ?? ""} canPrepareModelInputs={Boolean(can("decision_api:view") && can("decision_api:execute"))} onPrepareModelImport={prepareModelImport} modelImportDraft={modelImportDraft?.tenant_id === principal?.tenant_id ? modelImportDraft : null} onModelImportDraftConsumed={() => setModelImportDraft(null)} rows={counterparties} canManageCounterparties={Boolean(can("counterparties:manage"))} canViewGovernanceEvidence={Boolean(can("governance_evidence:view"))} canRate={Boolean(can("ratings:run"))} canViewDataGovernance={Boolean(can("data_governance:view"))} canImportData={Boolean(can("data_governance:import"))} canResolveData={Boolean(can("data_governance:resolve"))} canReviewData={Boolean(can("data_governance:review"))} onPrepareDecisionDraft={can("decision_api:execute") && can("decision_api:view") ? (draft) => { if (draft.tenant_id !== principal?.tenant_id) { setNotice({kind:"error",text:"草稿租户与当前登录身份不一致，请重新加载。"}); return; } setDecisionImportDraft(draft); setPage("sandbox"); } : undefined} onRefresh={async () => setCounterparties(await api.counterparties())} onResult={(text) => setNotice({ kind: "success", text })} onError={(text) => setNotice({ kind: "error", text })} />}
+            {page === "approvals" && <ApprovalCenter rows={cases} counterparties={counterparties} selected={selectedCase} principal={principal} canCreate={Boolean(can("approvals:create"))} canAdvance={Boolean(can("approvals:act"))} canViewDocuments={Boolean(can("documents:view"))} canViewReports={Boolean(can("reports:view"))} canGenerateReports={Boolean(can("reports:generate"))} canViewFacilities={Boolean(can("facilities:view"))} canViewDecisionGovernance={Boolean(can("decisions:view"))} canVerifyDecisionOrigin={Boolean(can("decisions:view") || can("decision_api:view"))} workspaceEpoch={navigationEpoch} canViewAuthorityPolicy={Boolean(can("authority_policy:view"))} canManageAuthorityPolicy={Boolean(can("authority_policy:manage"))} canReviewAuthorityPolicy={Boolean(can("authority_policy:review"))} canAnchorAuthorityPolicy={Boolean(can("authority_policy:anchor"))} canRevokeAuthorityPolicyAnchor={Boolean(can("authority_policy:anchor_revoke"))} onSelect={setSelectedCaseId} onRefresh={refreshCases} onOpenDocuments={openDocuments} onOpenFacilities={(caseId) => { setFacilityFocus({ caseId }); setPage("facilities"); }} onSwitchIdentity={switchIdentity} onNotice={setNotice} />}
+            {page === "indicators" && <IndicatorCenter key={`${principal?.tenant_id}:${principal?.subject}`} currentSubject={principal?.subject ?? ""} focusMonitoringEventId={indicatorFocus?.monitoringEventId} focusRunId={indicatorFocus?.runId} canView={Boolean(can("models:view"))} canManage={Boolean(can("models:manage"))} canReview={Boolean(can("models:review"))} onOpenModelGovernance={openModelGovernance} onNotice={setNotice} />}
+            {page === "models" && <ModelLab currentTenantId={principal?.tenant_id ?? ""} focus={modelFocus}
+              onPrepareDecision={can("counterparties:view") && can("decision_api:view") && can("decision_api:execute") ? (counterpartyId, modelKey, trace) => {
+                if (!principal || !counterparties.some(row => row.id === counterpartyId && row.status !== "archived" && (!row.tenant_id || row.tenant_id === principal.tenant_id))) { setNotice({kind:"error",text:"原客商已不在当前数据范围，请重新选择。"}); return; }
+                try {
+                  const draft = createModelDecisionHandoff(principal.tenant_id, principal.subject, counterpartyId, modelKey, trace, `MODEL-${crypto.randomUUID()}`);
+                  setDecisionImportDraft(null); setModelDecisionHandoff(draft); setPage("sandbox"); setNotice(null);
+                } catch (error) { setNotice({kind:"error",text:error instanceof Error ? error.message : "无法准备决策请求"}); }
+              } : undefined}
+              onPrepareInputs={can("counterparties:view") && can("decision_api:view") && can("decision_api:execute") ? openModelPreparation : undefined}
+              assetFocus={assetFocus?.tenantId === principal?.tenant_id ? assetFocus : null} counterparties={counterparties} currentSubject={principal?.subject ?? ""} currentRoles={principal?.roles ?? []} canView={Boolean(can("models:view"))} canSimulate={Boolean(can("ratings:run"))} canManage={Boolean(can("models:manage"))} canReview={Boolean(can("models:review"))} canManageIndicatorData={Boolean(can("indicator_data:manage"))} canReviewIndicatorData={Boolean(can("indicator_data:review"))} canViewTenantAssets={Boolean(can("tenant_assets:view"))} canManageTenantAssets={Boolean(can("tenant_assets:manage"))} canReviewTenantAssets={Boolean(can("tenant_assets:review"))} onNotice={setNotice} />}
             {page === "rules" && <RuleCenter counterparties={counterparties} currentSubject={principal?.subject ?? ""} canView={Boolean(can("models:view"))} canManage={Boolean(can("models:manage"))} canReview={Boolean(can("models:review"))} onNotice={setNotice} />}
-            {page === "sandbox" && <DecisionSandbox canView={Boolean(can("decision_api:view"))} canExecute={Boolean(can("decision_api:execute"))} onNotice={setNotice} />}
-            {page === "documents" && <DocumentCenter rows={documents} counterparties={counterparties} cases={cases} principal={principal} focus={documentFocus} canUpload={Boolean(can("documents:upload"))} canReview={Boolean(can("documents:review"))} onSwitchToReviewer={() => switchIdentity("dev-risk")} onRefresh={async () => setDocuments(await api.documents())} onNotice={setNotice} />}
-            {page === "operations" && <Suspense fallback={<LoadingState />}><OperationsCenter canViewTasks={Boolean(can("approvals:view"))} canViewOperations={Boolean(can("operations:view"))} canManageTasks={Boolean(can("tasks:manage"))} canViewNotifications={Boolean(can("notifications:view"))} canViewDeliveryOperations={Boolean(can("notification_channels:view"))} canScan={Boolean(can("sla:scan"))} canActCorrections={Boolean(can("corrections:act"))} onNavigate={openNotificationTarget} onNotice={setNotice} /></Suspense>}
-            {page === "facilities" && <Suspense fallback={<LoadingState />}><PostCreditCenter key={principal?.subject ?? "anonymous"} focusCaseId={facilityFocus?.caseId} focusFacilityId={facilityFocus?.facilityId} focusConditionId={facilityFocus?.conditionId} canView={Boolean(can("facilities:view"))} canTransact={Boolean(can("facilities:transact"))} canReview={Boolean(can("facilities:review"))} canApproveControlExtensions={Boolean(principal?.roles.some((role) => ["approver", "admin"].includes(role)))} canScan={Boolean(can("facilities:scan"))} canActAlerts={Boolean(can("facility_alerts:act"))} canCreateRiskEvents={Boolean(can("risk_events:create"))} canControl={Boolean(can("facilities:control"))} canCreateRenewal={Boolean(can("approvals:create"))} onOpenApproval={async (caseId) => { await refreshCases(caseId); setPage("approvals"); }} onNotice={setNotice} /></Suspense>}
+            {page === "sandbox" && <DecisionSandbox onReturnToAnalysis={["counterparties:view", "models:view", "ratings:view", "indicator_data:view"].every(can) ? openTrialModelAnalysis : undefined} analysisDraft={modelDecisionHandoff} currentTenantId={principal?.tenant_id ?? ""} currentSubject={principal?.subject ?? ""} onAnalysisDraftConsumed={() => setModelDecisionHandoff(null)} key={`${principal?.tenant_id}:${principal?.subject}`} canView={Boolean(can("decision_api:view"))} canExecute={Boolean(can("decision_api:execute"))} canCreateApproval={Boolean(can("approvals:create"))} onPrepareImport={prepareModelImport} importDraft={decisionImportDraft} onImportDraftConsumed={() => setDecisionImportDraft(null)} onOpenApproval={async (caseId) => { await refreshCases(caseId); setPage("approvals"); }} onNotice={setNotice} />}
+            {page === "documents" && <DocumentCenter onReturnToApproval={can("approvals:view") ? (detail, rows) => {
+              if (workspaceEpoch.current !== navigationEpoch || detail.tenant_id !== principal?.tenant_id) return;
+              setCases(rows); setSelectedCaseId(detail.case_id); setSelectedCase(detail);
+              setDocumentFocus({counterpartyId:detail.counterparty_id,caseId:detail.case_id});
+              setNotice(null); setPage("approvals");
+            } : undefined} rows={documents} counterparties={counterparties} cases={cases} principal={principal} focus={documentFocus} canUpload={Boolean(can("documents:upload"))} canReview={Boolean(can("documents:review"))} onSwitchToReviewer={() => switchIdentity("dev-risk")} onRefresh={async () => setDocuments(await api.documents())} onNotice={setNotice} />}
+            {page === "operations" && <OperationsCenter canViewTasks={Boolean(can("approvals:view"))} canViewOperations={Boolean(can("operations:view"))} canManageTasks={Boolean(can("tasks:manage"))} canViewNotifications={Boolean(can("notifications:view"))} canViewDeliveryOperations={Boolean(can("notification_channels:view"))} canScan={Boolean(can("sla:scan"))} canActCorrections={Boolean(can("corrections:act"))} onNavigate={openNotificationTarget} onNotice={setNotice} />}
+            {page === "facilities" && <PostCreditCenter key={principal ? JSON.stringify([principal.tenant_id, principal.subject, principal.client_id]) : "anonymous"} transactionScope={principal} focusCaseId={facilityFocus?.caseId} focusFacilityId={facilityFocus?.facilityId} focusConditionId={facilityFocus?.conditionId} canView={Boolean(can("facilities:view"))} canViewApproval={Boolean(can("approvals:view"))} canAuditLinks={Boolean(can("audit:view") && !principal?.roles.includes("client"))} canTransact={Boolean(can("facilities:transact"))} canReview={Boolean(can("facilities:review"))} canApproveControlExtensions={Boolean(principal?.roles.some((role) => ["approver", "admin"].includes(role)))} canScan={Boolean(can("facilities:scan"))} canActAlerts={Boolean(can("facility_alerts:act"))} canCreateRiskEvents={Boolean(can("risk_events:create"))} canControl={Boolean(can("facilities:control"))} canCreateRenewal={Boolean(can("approvals:create"))} onOpenApproval={async (caseId) => { const epoch = navigationEpoch; await refreshCases(caseId, true); if (workspaceEpoch.current === epoch) setPage("approvals"); }} onNotice={setNotice} />}
             {page === "tenants" && can("tenant_admin:view") && <TenantProductAdminPanel currentSubject={principal?.subject ?? ""} onNotice={setNotice} />}
+            </Suspense>
+            </RouteErrorBoundary>
           </div>
         )}
       </main>
     </div>
   );
+}
+
+export function RuntimeConnectionStatus({ connected, diagnostic }: {
+  connected: boolean;
+  diagnostic: WorkspaceRuntimeDiagnostic | null;
+}) {
+  const state = !connected ? "disconnected" : diagnostic?.status === "blocked" ? "blocked" : diagnostic?.status === "degraded" ? "degraded" : "connected";
+  const environment = diagnostic?.runtime.environment === "production" ? "生产" : diagnostic?.runtime.environment === "staging" ? "预发布" : diagnostic?.runtime.environment === "test" ? "测试" : "开发";
+  const detail = diagnostic
+    ? `${environment} · ${diagnostic.runtime.auth_mode.toUpperCase()} · ${(diagnostic.database.dialect ?? "DB").toUpperCase()}`
+    : connected ? "正在读取运行时诊断" : "检查前端代理与后端进程";
+  const title = diagnostic
+    ? `租户 ${diagnostic.scope.tenant_id} · 客户端 ${diagnostic.scope.client_id} · 迁移 ${diagnostic.database.at_head ? "已对齐" : diagnostic.database.reason ?? "待核验"}`
+    : detail;
+  return <div className={`sidebar-foot ${state}`} title={title}>
+    <span className="pulse-dot" /> {connected ? diagnostic?.status === "blocked" ? "运行环境阻断" : diagnostic?.status === "degraded" ? "运行环境降级" : "API 已连接" : "API 连接中断"}
+    <small>{detail}</small>
+    {diagnostic && <small>{diagnostic.scope.tenant_id}</small>}
+  </div>;
 }
 
 function PageContextBar({ page, meta, role }: { page: PageKey; meta: typeof pageMeta[PageKey]; role: string }) {
@@ -273,15 +476,54 @@ function PageContextBar({ page, meta, role }: { page: PageKey; meta: typeof page
   </section>;
 }
 
+function identityForPrincipal(principal: Principal | null): { token: string; label: string; description: string } {
+  const roleMap: Record<string, string> = {
+    relationship_manager: "dev-manager", risk_manager: "dev-risk", approver: "dev-approver",
+    client: "dev-client", model_admin: "dev-model-admin", auditor: "dev-auditor",
+    operations: "dev-operations", integration_admin: "dev-integration", admin: "dev-admin",
+  };
+  const token = principal?.roles.map((role) => roleMap[role]).find(Boolean) ?? "dev-manager";
+  const guidance = devIdentities.find((item) => item.token === token) ?? devIdentities[0];
+  return { token, label: principal?.name ?? "机构用户", description: guidance.description };
+}
+
 function LoadingState() {
   return <div className="loading"><span /><p>正在加载可信风险工作台…</p></div>;
+}
+
+type RouteErrorBoundaryState = { hasError: boolean; message: string };
+
+class RouteErrorBoundary extends Component<{ children: ReactNode }, RouteErrorBoundaryState> {
+  state: RouteErrorBoundaryState = { hasError: false, message: "" };
+
+  static getDerivedStateFromError(error: unknown): RouteErrorBoundaryState {
+    return { hasError: true, message: error instanceof Error ? error.message : "页面模块加载失败" };
+  }
+
+  componentDidCatch(error: unknown, errorInfo: ErrorInfo) {
+    // Keep the failure visible to host logging without exposing stack traces in the UI.
+    console.error("route_render_failed", error, errorInfo.componentStack);
+  }
+
+  render() {
+    if (!this.state.hasError) return this.props.children;
+    return <section className="route-error" role="alert">
+      <span className="eyebrow">WORKSPACE RECOVERY</span>
+      <h2>当前工作区暂时无法加载</h2>
+      <p>页面资源可能正在更新，或网络连接中断。业务数据不会因此被修改。</p>
+      <small title={this.state.message}>加载失败：{this.state.message || "未知错误"}</small>
+      <button type="button" onClick={() => window.location.reload()}>重新加载页面</button>
+    </section>;
+  }
 }
 
 function Metric({ label, value, suffix, trend, tone }: { label: string; value: string; suffix: string; trend: string; tone: string }) {
   return <div className={`metric-card ${tone}`}><div className="metric-head"><span>{label}</span><i /></div><div className="metric-value">{value}<small>{suffix}</small></div><p>{trend}</p></div>;
 }
 
-function CounterpartyCenter({ rows, canManageCounterparties, canViewGovernanceEvidence, canRate, canViewDataGovernance, canImportData, canResolveData, canReviewData, onRefresh, onResult, onError }: { rows: Counterparty[]; canManageCounterparties: boolean; canViewGovernanceEvidence: boolean; canRate: boolean; canViewDataGovernance: boolean; canImportData: boolean; canResolveData: boolean; canReviewData: boolean; onRefresh: () => Promise<void>; onResult: (text: string) => void; onError: (text: string) => void }) {
+function CounterpartyCenter({ rows, tenantId, preparationFocus, onReturnToAnalysis, canPrepareModelInputs, onPrepareModelImport, canManageCounterparties, canViewGovernanceEvidence, canRate, canViewDataGovernance, canImportData, canResolveData, canReviewData, onRefresh, onResult, onError, onPrepareDecisionDraft, modelImportDraft, onModelImportDraftConsumed, onOpenAsset }: {
+  preparationFocus?:ModelPreparationFocus|null;onReturnToAnalysis?:(target:ModelPreparationFocus)=>void;
+  onOpenAsset?:(target:SupplyAssetTarget)=>void;rows: Counterparty[];tenantId:string;canPrepareModelInputs:boolean;onPrepareModelImport?:(draft:ModelImportDraft)=>void; canManageCounterparties: boolean; canViewGovernanceEvidence: boolean; canRate: boolean; canViewDataGovernance: boolean; canImportData: boolean; canResolveData: boolean; canReviewData: boolean; onRefresh: () => Promise<void>; onResult: (text: string) => void; onError: (text: string) => void; onPrepareDecisionDraft?: (draft: CounterpartyImportDecisionDraft) => void; modelImportDraft?:ModelImportDraft|null;onModelImportDraftConsumed?:()=>void }) {
   const [query, setQuery] = useState("");
   const [rating, setRating] = useState<Record<string, RatingResult>>({});
   const [runningId, setRunningId] = useState<string | null>(null);
@@ -351,8 +593,9 @@ function CounterpartyCenter({ rows, canManageCounterparties, canViewGovernanceEv
     finally { setProfileLoadingId(null); }
   }
   return <div className="counterparty-center">
+    {canPrepareModelInputs && <CounterpartyModelPreparationPanel tenantId={tenantId} rows={rows} focus={preparationFocus} onReturnToAnalysis={onReturnToAnalysis} onPrepareImport={onPrepareModelImport} onOpenAsset={onOpenAsset}/>}
     {canManageCounterparties && <CounterpartyMasterPanel rows={rows} requestedCounterparty={masterRequest} onChanged={onRefresh} onNotice={(notice) => notice.kind === "success" ? onResult(notice.text) : onError(notice.text)} />}
-    {canManageCounterparties && <CounterpartyImportPanel onCommitted={onRefresh} onNotice={(notice) => notice.kind === "success" ? onResult(notice.text) : onError(notice.text)} />}
+    {canManageCounterparties && <CounterpartyImportPanel initialModelImportDraft={modelImportDraft} onModelImportDraftConsumed={onModelImportDraftConsumed} onCommitted={onRefresh} onPrepareDecisionDraft={onPrepareDecisionDraft} onNotice={(notice) => notice.kind === "success" ? onResult(notice.text) : onError(notice.text)} />}
     {canViewGovernanceEvidence && <CounterpartyGovernanceEvidencePanel rows={rows} onNotice={(notice) => notice.kind === "success" ? onResult(notice.text) : onError(notice.text)} />}
     <section className="panel portfolio-rating-panel">
       <div className="portfolio-rating-head"><div><span>PORTFOLIO RATING</span><h2>组合批量评级与风险驾驶舱</h2><p>按同一模型快照批量重算客商，形成可回放的评级分布、待复核队列与贷策影响。</p></div><div className="portfolio-run-controls"><label><span>模型</span><select value={batchModel} onChange={(event) => setBatchModel(event.target.value)}>{models.map((item) => <option key={item.key} value={item.key}>{item.name}</option>)}</select></label><label><span>组合范围</span><select value={batchScope} onChange={(event) => setBatchScope(event.target.value as typeof batchScope)}><option value="all">全部客商</option><option value="supplier">仅供应商</option><option value="customer">仅客户</option></select></label><label className="batch-key"><span>批次编号</span><input value={batchKey} onChange={(event) => setBatchKey(event.target.value)} /></label><button disabled={!canRate || batchRunning || batchKey.trim().length < 5} onClick={() => void runBatch()}>{!canRate ? "当前身份只读" : batchRunning ? "组合重算中…" : "运行组合评级"}</button></div></div>
@@ -529,7 +772,7 @@ function renderEnterpriseValue(value: unknown): string {
   return String(value);
 }
 
-function ApprovalCenter({ rows, counterparties, selected, principal, canCreate, canAdvance, canViewDocuments, canViewReports, canGenerateReports, canViewFacilities, canViewDecisionGovernance, canViewAuthorityPolicy, canManageAuthorityPolicy, canReviewAuthorityPolicy, canAnchorAuthorityPolicy, canRevokeAuthorityPolicyAnchor, onSelect, onRefresh, onOpenDocuments, onOpenFacilities, onSwitchIdentity, onNotice }: { rows: ApprovalCase[]; counterparties: Counterparty[]; selected: ApprovalCase | null; principal: Principal | null; canCreate: boolean; canAdvance: boolean; canViewDocuments: boolean; canViewReports: boolean; canGenerateReports: boolean; canViewFacilities: boolean; canViewDecisionGovernance: boolean; canViewAuthorityPolicy: boolean; canManageAuthorityPolicy: boolean; canReviewAuthorityPolicy: boolean; canAnchorAuthorityPolicy: boolean; canRevokeAuthorityPolicyAnchor: boolean; onSelect: (id: string) => void; onRefresh: (id?: string) => Promise<void>; onOpenDocuments: (counterpartyId: string, caseId?: string) => void; onOpenFacilities: (caseId: string) => void; onSwitchIdentity: (token: string) => void; onNotice: (notice: { kind: "error" | "success"; text: string }) => void }) {
+function ApprovalCenter({ rows, counterparties, selected, principal, canCreate, canAdvance, canViewDocuments, canViewReports, canGenerateReports, canViewFacilities, canViewDecisionGovernance, canVerifyDecisionOrigin, workspaceEpoch, canViewAuthorityPolicy, canManageAuthorityPolicy, canReviewAuthorityPolicy, canAnchorAuthorityPolicy, canRevokeAuthorityPolicyAnchor, onSelect, onRefresh, onOpenDocuments, onOpenFacilities, onSwitchIdentity, onNotice }: { rows: ApprovalCase[]; counterparties: Counterparty[]; selected: ApprovalCase | null; principal: Principal | null; canCreate: boolean; canAdvance: boolean; canViewDocuments: boolean; canViewReports: boolean; canGenerateReports: boolean; canViewFacilities: boolean; canViewDecisionGovernance: boolean; canVerifyDecisionOrigin: boolean; workspaceEpoch: number; canViewAuthorityPolicy: boolean; canManageAuthorityPolicy: boolean; canReviewAuthorityPolicy: boolean; canAnchorAuthorityPolicy: boolean; canRevokeAuthorityPolicyAnchor: boolean; onSelect: (id: string) => void; onRefresh: (id?: string) => Promise<void>; onOpenDocuments: (counterpartyId: string, caseId?: string) => void; onOpenFacilities: (caseId: string) => void; onSwitchIdentity: (token: string) => void; onNotice: (notice: { kind: "error" | "success"; text: string }) => void }) {
   const [creating, setCreating] = useState(false);
   const [newParty, setNewParty] = useState(counterparties[0]?.id ?? "");
   const [queueQuery, setQueueQuery] = useState("");
@@ -606,13 +849,46 @@ function ApprovalCenter({ rows, counterparties, selected, principal, canCreate, 
     <section className="panel case-detail-panel">
       {selected ? <>
         <PanelHeader eyebrow={selected.case_id} title={selected.counterparty_name} action={<div className="case-header-badges"><span className={`application-type-badge ${selected.application_type}`}>{selected.application_type === "renewal" ? "续授信" : "新授信"}</span><SlaBadge value={selected.sla_status} /><StatusBadge value={selected.status} /></div>} />
-        {isTerminal(selected.status) && <ApprovalCompletionSummary caseItem={selected} canViewReports={canViewReports} canViewFacilities={canViewFacilities} onOpenFacilities={onOpenFacilities} onNotice={onNotice} />}
-        <div className="workflow-strip">{selected.progress?.map((step) => <div key={step.序号} className={`workflow-step ${step.状态 === "已完成" ? "done" : ["处理中", "待补件"].includes(step.状态) ? "active" : ""}`}><span>{step.状态 === "已完成" ? "✓" : step.序号}</span><strong>{step.审批环节}</strong><small>{step.负责角色}</small></div>)}</div>
+        {selected.decision_execution_id && (() => {
+          const origin = (selected.data._workflow as { decision_origin?: { request_id: string; trace_id: string; input_hash: string; assets_hash: string; result_hash: string; model_key: string; model_version: string; pipeline_code: string; pipeline_version: number; evidence_hash: string; final_admission: string } } | undefined)?.decision_origin;
+          return origin ? <div className="case-decision-origin" key={selected.case_id}>
+            <div><strong>来源决策 · {origin.final_admission === "approve" ? "自动准入" : origin.final_admission === "manual_review" ? "转人工复核" : "见决策留档"}</strong>
+              <small>最终授信条款以审批结论为准。</small></div>
+            <details>
+              <summary>查看来源编号、版本与证据摘要</summary>
+              <dl>
+                <dt>请求编号</dt><dd>{origin.request_id}</dd>
+                <dt>追踪编号</dt><dd>{origin.trace_id}</dd>
+                <dt>模型版本</dt><dd>{origin.model_key}@{origin.model_version}</dd>
+                <dt>管线版本</dt><dd>{origin.pipeline_code}@v{origin.pipeline_version}</dd>
+                <dt>证据摘要</dt><dd>{origin.evidence_hash}</dd>
+              </dl>
+            </details>
+            {canVerifyDecisionOrigin && principal && <ApprovalDecisionReference key={JSON.stringify([workspaceEpoch, selected.case_id, origin.request_id, origin.evidence_hash])} caseId={selected.case_id} origin={origin} />}</div> : null;
+        })()}
+        {isTerminal(selected.status) && <ApprovalCompletionSummary key={selected.case_id} caseItem={selected} canViewReports={canViewReports} canViewFacilities={canViewFacilities} onOpenFacilities={onOpenFacilities} onNotice={onNotice} />}
+        {!!selected.progress?.length && <div className="workflow-strip-container">
+          <ol className="workflow-strip" aria-label="授信审批进度" role="list">
+            {selected.progress.map((step) => {
+              const done = step.状态 === "已完成";
+              const current = ["处理中", "待补件"].includes(step.状态);
+              return <li key={step.序号} className={`workflow-step${done ? " done" : current ? " active" : ""}`}
+                aria-current={current ? "step" : undefined}>
+                <span className="workflow-step-marker" aria-hidden="true">{done ? "✓" : step.序号}</span>
+                <strong>{step.审批环节}</strong>
+                <small>{step.负责角色}</small>
+                <span className="workflow-step-status">{step.状态}</span>
+              </li>;
+            })}
+          </ol>
+        </div>}
+        {!isTerminal(selected.status) && <ApprovalTermsSummary data={selected.data} />}
+        {canViewDocuments && <CompletedDocumentGateEvidence caseItem={selected} />}
         <WorkflowOperationGuide caseItem={selected} principal={principal} onSwitchIdentity={onSwitchIdentity} />
         <RenewalDecisionComparison caseItem={selected} principal={principal} onDone={async () => { await onRefresh(selected.case_id); onNotice({ kind: "success", text: "续授信风险复核已保存，评分门禁已更新" }); }} onError={(text) => onNotice({ kind: "error", text })} />
         <div className="case-work-grid">
           <div><h3>当前办理环节</h3><div className="current-stage"><span>{stageMeta[selected.current_stage]?.label}</span><p>负责角色：{caseOwnerLabel(selected)}</p><small>{formatSla(selected)} · 提交校验数据版本 v{selected.row_version}</small></div>{!isTerminal(selected.status) && <StageActionForm caseItem={selected} counterparty={counterparties.find((item) => item.id === selected.counterparty_id)} principal={principal} disabled={!canAdvance || !canHandleCase(principal, selected)} canViewDocuments={canViewDocuments} onOpenDocuments={() => onOpenDocuments(selected.counterparty_id, selected.case_id)} onDone={async (message) => { await onRefresh(selected.case_id); onNotice({ kind: "success", text: message ?? "当前环节已完成，流程已进入下一阶段" }); }} onError={(text) => onNotice({ kind: "error", text })} />}{!isTerminal(selected.status) && canAdvance && <CaseActionPanel caseItem={selected} principal={principal} onDone={async (message) => { await onRefresh(selected.case_id); onNotice({ kind: "success", text: message }); }} onError={(text) => onNotice({ kind: "error", text })} />}</div>
-          <div><h3>处理时间线</h3>{selected.timeline.length ? <div className="timeline">{selected.timeline.map((event, index) => <div key={`${event.处理时间}-${index}`}><i /><strong>{event.环节}</strong><span>{event.处理结果}</span><small>{event.处理人} · {event.处理时间}</small></div>)}</div> : <EmptyState title="尚未开始办理" detail="完成客户注册后，这里会形成不可抵赖的处理轨迹。" />}</div>
+          <div><h3>处理时间线</h3>{selected.timeline.length ? <div className="timeline">{selected.timeline.map((event, index) => <div key={`${event.处理时间}-${index}`}><i /><strong>{event.环节}</strong><span>{event.处理结果}</span><small>{event.处理人} · {formatWorkflowTime(event.处理时间)}</small></div>)}</div> : <EmptyState title="尚未开始办理" detail="完成客户注册后，这里会形成不可抵赖的处理轨迹。" />}</div>
         </div>
         {canViewDecisionGovernance && <DecisionGovernancePanel caseItem={selected} onNotice={onNotice} />}
         {canViewReports && <CreditReportCenter caseItem={selected} canGenerate={canGenerateReports} onNotice={onNotice} />}
@@ -732,7 +1008,9 @@ type FinalStrategySnapshot = {
 
 function ApprovalCompletionSummary({ caseItem, canViewReports, canViewFacilities, onOpenFacilities, onNotice }: { caseItem: ApprovalCase; canViewReports: boolean; canViewFacilities: boolean; onOpenFacilities: (caseId: string) => void; onNotice: (notice: { kind: "error" | "success"; text: string }) => void }) {
   const [reports, setReports] = useState<CreditReport[]>([]);
-  const [facility, setFacility] = useState<CreditFacility | null>(null);
+  const [matchingFacilities, setMatchingFacilities] = useState<CreditFacility[]>([]);
+  const facility = matchingFacilities.length === 1 ? matchingFacilities[0] : null;
+  const hasMultipleFacilities = matchingFacilities.length > 1;
   const [loading, setLoading] = useState(caseItem.status === "已完成");
   const [deliveryErrors, setDeliveryErrors] = useState<{ reports: boolean; facility: boolean }>({ reports: false, facility: false });
   const finalStrategy = (caseItem.data.final_strategy ?? {}) as FinalStrategySnapshot;
@@ -746,14 +1024,14 @@ function ApprovalCompletionSummary({ caseItem, canViewReports, canViewFacilities
     let active = true;
     if (caseItem.status !== "已完成") {
       setReports([]);
-      setFacility(null);
+      setMatchingFacilities([]);
       setLoading(false);
       setDeliveryErrors({ reports: false, facility: false });
       return () => { active = false; };
     }
     setLoading(true);
     setReports([]);
-    setFacility(null);
+    setMatchingFacilities([]);
     setDeliveryErrors({ reports: false, facility: false });
     const reportRequest = canViewReports ? api.creditReports(caseItem.case_id) : Promise.resolve<CreditReport[]>([]);
     const facilityRequest = canViewFacilities ? api.creditFacilities() : Promise.resolve<CreditFacility[]>([]);
@@ -762,7 +1040,7 @@ function ApprovalCompletionSummary({ caseItem, canViewReports, canViewFacilities
       const nextErrors = { reports: reportResult.status === "rejected", facility: facilityResult.status === "rejected" };
       setDeliveryErrors(nextErrors);
       if (reportResult.status === "fulfilled") setReports(reportResult.value);
-      if (facilityResult.status === "fulfilled") setFacility(facilityResult.value.find((item) => item.case_id === caseItem.case_id) ?? null);
+      if (facilityResult.status === "fulfilled") setMatchingFacilities(facilityResult.value.filter((item) => item.case_id === caseItem.case_id));
       const messages = [
         reportResult.status === "rejected" ? `报告归档读取失败：${errorMessage(reportResult.reason)}` : "",
         facilityResult.status === "rejected" ? `授信台账读取失败：${errorMessage(facilityResult.reason)}` : "",
@@ -775,7 +1053,7 @@ function ApprovalCompletionSummary({ caseItem, canViewReports, canViewFacilities
   if (caseItem.status !== "已完成") {
     return <section className="approval-completion-summary closed">
       <header><div><span>WORKFLOW CLOSURE</span><h3>申请已{caseItem.status === "已拒绝" ? "拒绝" : "撤回"}</h3><p>本申请已停止审批，不生成生效授信；完整处理原因保留在时间线中。</p></div><i>无需贷后移交</i></header>
-      <div className="approval-closure-result"><span>最后处理结果</span><strong>{lastEvent?.处理结果 ?? caseItem.status}</strong><small>{lastEvent ? `${lastEvent.处理人} · ${lastEvent.处理时间}` : "未记录结束事件"}</small></div>
+      <div className="approval-closure-result"><span>最后处理结果</span><strong>{lastEvent?.处理结果 ?? caseItem.status}</strong><small>{lastEvent ? `${lastEvent.处理人} · ${formatWorkflowTime(lastEvent.处理时间)}` : "未记录结束事件"}</small></div>
     </section>;
   }
 
@@ -787,7 +1065,17 @@ function ApprovalCompletionSummary({ caseItem, canViewReports, canViewFacilities
   const limitRatio = Number(variance?.deltas?.limit_ratio ?? (proposalLimit ? limitDelta / proposalLimit : 0));
   const varianceDirection = variance?.direction === "stricter" ? "审慎收紧" : variance?.direction === "relaxed" ? "风险放宽" : variance?.direction === "mixed" ? "混合调整" : variance?.direction === "rejected" ? "最终拒绝" : "模型一致";
   const reportState = !canViewReports ? "无查看权限" : deliveryErrors.reports ? "读取失败" : loading ? "核对中" : latestReport ? "已归档" : "待生成";
-  const facilityState = !canViewFacilities ? "无查看权限" : deliveryErrors.facility ? "读取失败" : loading ? "核对中" : facility ? "已生效" : "待生成";
+  const facilityState = !canViewFacilities ? "无查看权限" : deliveryErrors.facility ? "读取失败" : loading ? "核对中" : hasMultipleFacilities ? "关联多笔，待核对" : facility ? ({ active: "生效中", expired: "已到期", frozen: "已冻结", closed: "已关闭" }[facility.status]) : "待生成";
+  const authority = creditAuthority(caseItem);
+  const approvedLimit = finalStrategy.approved_limit;
+  const approvedTerm = finalStrategy.approved_payment_term_days;
+  const hasApprovedTerms = typeof approvedLimit === "number" && Number.isFinite(approvedLimit) && Number.isInteger(approvedTerm);
+  const ledgerCheck = !canViewFacilities || loading || deliveryErrors.facility || !facility
+    ? facilityState
+    : !hasApprovedTerms ? "历史审批缺少最终条款，无法核对"
+    : facility.approved_limit === approvedLimit && facility.payment_term_days === approvedTerm
+      ? "当前台账与最终审批条款一致"
+      : "当前台账条款与最终审批不同，请核查贷后调整记录";
   return <section className="approval-completion-summary">
     <header><div><span>APPROVAL DELIVERY</span><h3>审批完成与交付闭环</h3><p>最终决策、模型偏差、报告归档和贷后责任均在此核对，避免“审批完成但无人接手”。</p></div><i>审批已完成</i></header>
     <div className="completion-decision-grid">
@@ -802,6 +1090,17 @@ function ApprovalCompletionSummary({ caseItem, canViewReports, canViewFacilities
       <div><span>额度调整</span><strong>{limitDelta === 0 ? "无调整" : `${limitDelta > 0 ? "+" : ""}${money.format(limitDelta)}`}</strong><small>{limitDelta === 0 ? "与模型一致" : `${limitRatio > 0 ? "+" : ""}${(limitRatio * 100).toFixed(2)}%`}</small></div>
       <p><b>{variance?.reason_category ?? finalStrategy.adjustment_reason_category ?? "模型一致"}</b>{variance?.reason_detail ?? finalStrategy.adjustment_reason ?? "最终决策与模型建议一致。"}</p>
     </div>
+    <section className="completion-evidence" aria-label="会签与台账核对">
+      <h4>会签与台账核对</h4>
+      {authority?.slots.length ? <details><summary>查看授权会签记录 · {authority.slots.filter((slot) => slot.status === "approved").length}/{authority.slots.length} 已同意</summary>
+        <p>授权策略 {authority.policy.version}</p>
+        <ul>{authority.slots.map((slot) => <li key={slot.key}><b>{slot.label}</b> · {slot.status === "approved" ? "已同意" : slot.status === "rejected" ? "已否决" : "未签署"} · {slot.signed_by_name ?? "未记录签署人"} · {slot.signed_at ? formatWorkflowTime(slot.signed_at) : "未记录时间"}</li>)}</ul>
+      </details> : <p>此申请未提供可查看的会签记录。</p>}
+      <p role="status">{ledgerCheck}</p>
+      {hasMultipleFacilities && !loading && canViewFacilities && <p>查到 {matchingFacilities.length} 笔关联台账，无法按单笔核对。请在贷后管理核对来源申请。</p>}
+      {facility && <p>台账 {facility.id} · {facilityState} · 当前额度 {money.format(facility.approved_limit)} · 当前账期 {facility.payment_term_days} 天</p>}
+      {hasApprovedTerms && <p>最终审批额度 {money.format(approvedLimit)} · 最终审批账期 {approvedTerm} 天</p>}
+    </section>
     <div className="completion-delivery-grid">
       <article className={latestReport ? "done" : deliveryErrors.reports ? "error" : ""}><i>{latestReport ? "✓" : "1"}</i><div><span>归档报告</span><strong>{reportState}</strong><small>{latestReport ? `V${latestReport.report_version} · ${latestReport.report_no}` : canViewReports ? "由具备生成权限的风控或审批角色处理" : "请由具备报告权限的角色核对"}</small></div>{canViewReports && <button type="button" onClick={() => document.querySelector(".credit-report-center")?.scrollIntoView({ behavior: "smooth", block: "start" })}>{latestReport ? "查看报告" : "前往生成"}</button>}</article>
       <article className={facility ? "done" : deliveryErrors.facility ? "error" : ""}><i>{facility ? "✓" : "2"}</i><div><span>授信台账</span><strong>{facilityState}</strong><small>{facility ? `可用 ${money.format(facility.available_limit)} · ${facility.expires_at ? new Date(facility.expires_at).toLocaleDateString("zh-CN") : "—"} 到期` : canViewFacilities ? "通过审批后应自动创建" : "请由贷后管理角色核对"}</small></div>{canViewFacilities && facility && <button type="button" onClick={() => onOpenFacilities(caseItem.case_id)}>前往贷后管理</button>}</article>
@@ -832,7 +1131,7 @@ function WorkflowOperationGuide({ caseItem, principal, onSwitchIdentity }: { cas
       <div><span>完成条件</span><p>{guide.completion}</p></div>
       <div><span>完成后流转</span><p>{guide.next}</p></div>
     </div>
-    {!terminal && !canHandle && targetIdentity && <div className="workflow-blocker"><b>当前无法继续的原因</b><p>你当前是“{principal?.name ?? "未识别身份"}”，本环节须由“{caseOwnerLabel(caseItem)}”办理。请先切换身份，再按上方操作完成本环节。</p><button type="button" onClick={() => onSwitchIdentity(targetIdentity.token)}>切换为{targetIdentity.label}继续</button></div>}
+    {!terminal && !canHandle && <div className="workflow-blocker"><b>当前无法继续的原因</b><p>你当前是“{principal?.name ?? "未识别身份"}”，本环节须由“{caseOwnerLabel(caseItem)}”办理。{authMode === "dev" ? "请先切换身份，再按上方操作完成本环节。" : "请交由具备对应权限的人员办理。"}</p>{authMode === "dev" && targetIdentity && <button type="button" onClick={() => onSwitchIdentity(targetIdentity.token)}>切换为{targetIdentity.label}继续</button>}</div>}
     <details className="all-stage-guide">
       <summary>查看全部八个环节的角色与操作</summary>
       <div>{Object.entries(workflowStageGuides).map(([stage, item], index) => {
@@ -931,29 +1230,52 @@ function CreditReportCenter({ caseItem, canGenerate, onNotice }: { caseItem: App
   </section>;
 }
 
-function StageActionForm({ caseItem, counterparty, principal, disabled, canViewDocuments, onOpenDocuments, onDone, onError }: { caseItem: ApprovalCase; counterparty?: Counterparty; principal: Principal | null; disabled: boolean; canViewDocuments: boolean; onOpenDocuments: () => void; onDone: (message?: string) => Promise<void>; onError: (text: string) => void }) {
+export function StageActionForm({ caseItem, counterparty, principal, disabled, canViewDocuments, onOpenDocuments, onDone, onError }: { caseItem: ApprovalCase; counterparty?: Counterparty; principal: Principal | null; disabled: boolean; canViewDocuments: boolean; onOpenDocuments: () => void; onDone: (message?: string) => Promise<void>; onError: (text: string) => void }) {
   const defaults = useMemo(() => stageDefaults(caseItem.current_stage, counterparty, caseItem.data), [caseItem.current_stage, counterparty, caseItem.data]);
   const [values, setValues] = useState<Record<string, string>>(defaults);
   const [submitting, setSubmitting] = useState(false);
   const [models, setModels] = useState<ModelSummary[]>([]);
-  const [documentGate, setDocumentGate] = useState<DocumentChecklist | null>(null);
+  const [documentGateState, setDocumentGateState] = useState<ApprovalDocumentGateState | null>(null);
+  const [documentGateAttempt, setDocumentGateAttempt] = useState(0);
+  const needsDocumentGate = canViewDocuments && Boolean(counterparty) && ["document_upload", "supplement"].includes(caseItem.current_stage);
+  const documentTemplate = counterparty ? inferDocumentTemplate(counterparty) : "general";
+  const documentGateScope = JSON.stringify([principal?.tenant_id, principal?.subject, principal?.roles, principal?.permissions, caseItem.case_id,
+    caseItem.counterparty_id, caseItem.current_stage, caseItem.row_version, documentTemplate, documentGateAttempt]);
+  const documentGateView = currentDocumentGate(documentGateState, documentGateScope);
+  const documentGate = documentGateView.status === "loaded" ? documentGateView.checklist : null;
   useEffect(() => setValues(defaults), [defaults]);
   useEffect(() => {
     if (caseItem.current_stage !== "model_selection") return;
     void api.models().then(setModels).catch((error: Error) => onError(error.message));
   }, [caseItem.current_stage]);
   useEffect(() => {
-    if (!canViewDocuments || !counterparty || !["document_upload", "supplement"].includes(caseItem.current_stage)) {
-      setDocumentGate(null);
-      return;
-    }
+    if (!needsDocumentGate || !counterparty) return;
     let active = true;
-    void api.documentChecklist(counterparty.id, inferDocumentTemplate(counterparty), caseItem.case_id)
-      .then((result) => { if (active) setDocumentGate(result); })
-      .catch((error: Error) => { if (active) onError(error.message); });
+    const scope = documentGateScope;
+    setDocumentGateState({scope, status:"loading"});
+    void api.approvalDocumentGate(caseItem.case_id, documentTemplate)
+      .then((checklist) => {
+        if (!active) return;
+        if (checklist.approval_gate?.tenant_id !== principal?.tenant_id || !documentGateInScope(caseItem, checklist))
+          throw new Error("资料诊断范围已变化");
+        setDocumentGateState({scope, status:"loaded", checklist});
+      })
+      .catch(() => { if (active) setDocumentGateState({scope, status:"failed"}); });
     return () => { active = false; };
-  }, [canViewDocuments, caseItem.case_id, caseItem.current_stage, caseItem.row_version, counterparty?.id]);
+  }, [needsDocumentGate, documentGateScope]);
   const fields = stageFields[caseItem.current_stage] ?? [];
+  const willIssueFacility = caseItem.current_stage === "final_strategy"
+    && values.decision !== "拒绝" && !["禁入", "不建议准入"].includes(values.access_strategy);
+  const requestedLimit = caseItem.data.approval_submit?.requested_limit;
+  const suggestedLimit = caseItem.data.credit_proposal?.suggested_limit;
+  const issueLimit = willIssueFacility && typeof requestedLimit === "number" && Number.isFinite(requestedLimit) && requestedLimit > 0
+    && typeof suggestedLimit === "number" && Number.isFinite(suggestedLimit) && suggestedLimit >= 0
+    ? Math.min(requestedLimit, suggestedLimit) : null;
+  let issueLimitError: string | null = null;
+  if (willIssueFacility) {
+    if (issueLimit === null) issueLimitError = "缺少有效的申请额度或建议额度，请核对申请和额度建议后再发放。";
+    else if (Number(values.approved_limit) > issueLimit) issueLimitError = `最终批准额度不得超过 ${money.format(issueLimit)}。请下调额度并填写调整原因。`;
+  }
   const decisionAdjusted = caseItem.current_stage === "final_strategy" && isDecisionAdjusted(values, caseItem.data.credit_proposal ?? {});
   const automated = ["document_upload", "supplement", "model_selection", "scoring", "credit_proposal"].includes(caseItem.current_stage);
   const documentGateDiagnosis = documentGate ? diagnoseDocumentGate(caseItem, documentGate) : null;
@@ -961,17 +1283,21 @@ function StageActionForm({ caseItem, counterparty, principal, disabled, canViewD
   const authority = creditAuthority(caseItem);
   const workflow = caseItem.data._workflow as unknown as { renewal_risk_review?: RenewalRiskReview } | undefined;
   const renewalReview = caseItem.application_type === "renewal" ? workflow?.renewal_risk_review : undefined;
-  const declineOverrideRequired = Boolean(renewalReview?.conclusion === "decline_recommended" && values.decision !== "拒绝" && values.access_strategy !== "禁入");
+  const declineOverrideRequired = Boolean(renewalReview?.conclusion === "decline_recommended" && values.decision !== "拒绝" && !["禁入", "不建议准入"].includes(values.access_strategy));
   if (caseItem.current_stage === "final_strategy" && authority?.status === "pending") {
     return <CreditAuthorityPanel caseItem={caseItem} authority={authority} principal={principal} disabled={disabled} onDone={onDone} onError={onError} />;
   }
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (issueLimitError) {
+      onError(issueLimitError);
+      return;
+    }
     setSubmitting(true);
-    const payload: Record<string, unknown> = {};
-    for (const field of fields) payload[field.key] = field.kind === "number" ? Number(values[field.key]) : field.kind === "list" ? values[field.key].split(/[，,\n]/).map((item) => item.trim()).filter(Boolean) : values[field.key];
-    if (declineOverrideRequired) payload.renewal_risk_override_reason = values.renewal_risk_override_reason ?? "";
     try {
+      const payload: Record<string, unknown> = {};
+      for (const field of fields) payload[field.key] = field.kind === "number" ? approvalNumericInput(values[field.key], field.label) : field.kind === "list" ? values[field.key].split(/[，,\n]/).map((item) => item.trim()).filter(Boolean) : values[field.key];
+      if (declineOverrideRequired) payload.renewal_risk_override_reason = values.renewal_risk_override_reason ?? "";
       if (automated) await api.automateApprovalCase(caseItem.case_id, caseItem.row_version, values.template_key);
       else await api.advanceApprovalCase(caseItem.case_id, caseItem.row_version, payload);
       await onDone();
@@ -979,11 +1305,15 @@ function StageActionForm({ caseItem, counterparty, principal, disabled, canViewD
     catch (error) { onError(error instanceof Error ? error.message : "提交失败"); }
     finally { setSubmitting(false); }
   }
-  return <form className="stage-form" onSubmit={(event) => void submit(event)}>{fields.map((field) => <label key={field.key} className={field.key.startsWith("adjustment_") || field.key === "compensating_controls" ? "governance-field" : ""}><span>{field.label}{decisionAdjusted && ["adjustment_reason_category", "adjustment_reason"].includes(field.key) ? " *" : ""}</span>{field.key === "template_key" ? <select value={values.template_key ?? "general"} onChange={(event) => setValues({ ...values, template_key: event.target.value })}>{models.map((model) => <option key={model.key} value={model.key}>{model.name} / {model.version}</option>)}</select> : field.kind === "select" ? <select required={decisionAdjusted && field.key === "adjustment_reason_category"} value={values[field.key] ?? ""} onChange={(event) => setValues({ ...values, [field.key]: event.target.value })}>{field.options?.map((option) => <option key={option || "empty"} value={option}>{option || "请选择"}</option>)}</select> : <input required={decisionAdjusted && field.key === "adjustment_reason"} minLength={field.key === "adjustment_reason" ? 10 : undefined} type={field.kind === "number" ? "number" : "text"} value={values[field.key] ?? ""} onChange={(event) => setValues({ ...values, [field.key]: event.target.value })} placeholder={field.placeholder} />}</label>)}{caseItem.current_stage === "final_strategy" && <DecisionVariancePreview values={values} proposal={caseItem.data.credit_proposal ?? {}} adjusted={decisionAdjusted} />}{caseItem.current_stage === "final_strategy" && renewalReview && <RenewalFinalDispositionPanel review={renewalReview} values={values} onChange={(key, value) => setValues((current) => ({ ...current, [key]: value }))} />}{caseItem.current_stage === "model_selection" && counterparty?.data_quality?.recommended_model === "corporate_credit_v2" && <div className="model-fit-note"><span>模型适配建议</span><strong>材料增强型工商企业信用模型</strong><p>已识别三年财务、行业和外部风险材料；内部订单、应收与逾期数据仍需补充。</p></div>}{canViewDocuments && ["document_upload", "supplement"].includes(caseItem.current_stage) && <DocumentStageGate checklist={documentGate} diagnosis={documentGateDiagnosis} disabled={disabled} ownerLabel={caseOwnerLabel(caseItem)} onOpen={onOpenDocuments} />}{automated && <div className="automation-note"><span>AI</span><p>{automationDescriptions[caseItem.current_stage]}</p></div>}<button className="primary-button full" disabled={disabled || submitting || declineOverrideRequired && ((values.renewal_risk_override_reason ?? "").trim().length < 10 || !(values.compensating_controls ?? "").trim()) || (caseItem.current_stage === "model_selection" && !values.template_key) || (canViewDocuments && ["document_upload", "supplement"].includes(caseItem.current_stage) && documentGateReady !== true)}>{disabled ? `请切换为${caseOwnerLabel(caseItem)}办理` : submitting ? "正在执行可信编排…" : automationButtonLabels[caseItem.current_stage] ?? `完成${stageMeta[caseItem.current_stage]?.label}`}</button></form>;
+  return <form className="stage-form" onSubmit={(event) => void submit(event)}>{fields.map((field) => <label key={field.key} className={field.key.startsWith("adjustment_") || field.key === "compensating_controls" ? "governance-field" : ""}><span>{field.label}{decisionAdjusted && ["adjustment_reason_category", "adjustment_reason"].includes(field.key) ? " *" : ""}</span>{field.key === "template_key" ? <select value={values.template_key ?? "general"} onChange={(event) => setValues({ ...values, template_key: event.target.value })}>{models.map((model) => <option key={model.key} value={model.key}>{model.name} / {model.version}</option>)}</select> : field.kind === "select" ? <select required={decisionAdjusted && field.key === "adjustment_reason_category"} value={values[field.key] ?? ""} onChange={(event) => setValues({ ...values, [field.key]: event.target.value })}>{field.options?.map((option) => <option key={option || "empty"} value={option}>{option || "请选择"}</option>)}</select> : <input required={field.kind === "number" || decisionAdjusted && field.key === "adjustment_reason"} minLength={field.key === "adjustment_reason" ? 10 : undefined} type={field.kind === "number" ? "number" : "text"} step={field.kind === "number" ? ["requested_limit", "approved_limit"].includes(field.key) ? 0.01 : 1 : undefined} max={field.key === "approved_limit" ? issueLimit ?? undefined : undefined} aria-describedby={field.key === "approved_limit" && willIssueFacility ? "approval-issue-limit" : undefined} value={values[field.key] ?? ""} onChange={(event) => setValues({ ...values, [field.key]: event.target.value })} placeholder={field.placeholder} />}</label>)}
+    {willIssueFacility && <div id="approval-issue-limit" className={`approval-issue-limit full${issueLimitError ? " warning" : ""}`} role="status">
+      {issueLimitError || (issueLimit !== null && `本次可发放上限 ${money.format(issueLimit)}，取本次申请额度和审批建议额度中的较低值。`)}
+    </div>}
+    {caseItem.current_stage === "final_strategy" && <DecisionVariancePreview values={values} proposal={caseItem.data.credit_proposal ?? {}} adjusted={decisionAdjusted} />}{caseItem.current_stage === "final_strategy" && renewalReview && <RenewalFinalDispositionPanel review={renewalReview} values={values} onChange={(key, value) => setValues((current) => ({ ...current, [key]: value }))} />}{caseItem.current_stage === "model_selection" && counterparty?.data_quality?.recommended_model === "corporate_credit_v2" && <div className="model-fit-note"><span>模型适配建议</span><strong>材料增强型工商企业信用模型</strong><p>已识别三年财务、行业和外部风险材料；内部订单、应收与逾期数据仍需补充。</p></div>}{canViewDocuments && ["document_upload", "supplement"].includes(caseItem.current_stage) && <DocumentStageGate state={documentGateView} onRetry={() => setDocumentGateAttempt(value => value + 1)} checklist={documentGate} diagnosis={documentGateDiagnosis} disabled={disabled} ownerLabel={caseOwnerLabel(caseItem)} onOpen={onOpenDocuments} />}{automated && <div className="automation-note"><span>AI</span><p>{automationDescriptions[caseItem.current_stage]}</p></div>}<button className="primary-button full" disabled={disabled || submitting || Boolean(issueLimitError) || declineOverrideRequired && ((values.renewal_risk_override_reason ?? "").trim().length < 10 || !(values.compensating_controls ?? "").trim()) || (caseItem.current_stage === "model_selection" && !values.template_key) || (canViewDocuments && ["document_upload", "supplement"].includes(caseItem.current_stage) && documentGateReady !== true)}>{disabled ? `请切换为${caseOwnerLabel(caseItem)}办理` : submitting ? "正在执行可信编排…" : automationButtonLabels[caseItem.current_stage] ?? `完成${stageMeta[caseItem.current_stage]?.label}`}</button></form>;
 }
 
 function RenewalFinalDispositionPanel({ review, values, onChange }: { review: RenewalRiskReview; values: Record<string, string>; onChange: (key: string, value: string) => void }) {
-  const rejected = values.decision === "拒绝" || values.access_strategy === "禁入";
+  const rejected = values.decision === "拒绝" || ["禁入", "不建议准入"].includes(values.access_strategy);
   const override = review.conclusion === "decline_recommended" && !rejected;
   const tone = review.conclusion === "cleared" ? "clear" : review.conclusion === "controls_required" ? "controlled" : rejected ? "declined" : "override";
   return <section className={`renewal-final-disposition ${tone}`}><header><div><span>RISK DECISION HANDOFF</span><strong>续授信风险结论承接</strong><p>风控结论会写入最终策略，并在授信生效后形成可追踪的贷后控制任务。</p></div><i>{renewalRiskConclusionLabels[review.conclusion]}</i></header>{review.control_measures.length > 0 && <ul>{review.control_measures.map((item) => <li key={item}>{item}<small>{rejected ? "申请拒绝后不生成贷后任务" : "批准后自动生成贷后任务"}</small></li>)}</ul>}{review.conclusion === "cleared" && <p>风险已排除，本次决策无需承接额外控制条件。</p>}{review.conclusion === "decline_recommended" && rejected && <p>最终决策采纳风控拒绝建议，不会生成新授信台账。</p>}{override && <label><span>偏离风控拒绝建议的特别审批理由 *</span><textarea minLength={10} required value={values.renewal_risk_override_reason ?? ""} onChange={(event) => onChange("renewal_risk_override_reason", event.target.value)} placeholder="说明继续授信的特别依据、风险承担边界及授权判断（不少于10字）" /><small>同时必须在上方“补偿性控制措施”填写至少一项措施；本申请已强制升级委员会授权。</small></label>}</section>;
@@ -1015,37 +1345,14 @@ function CreditAuthorityPanel({ caseItem, authority, principal, disabled, onDone
   </section>;
 }
 
-type DocumentGateDiagnosis = { ready: boolean; missing: string[]; pending: string[]; exceptions: string[] };
 
-function DocumentStageGate({ checklist, diagnosis, disabled, ownerLabel, onOpen }: { checklist: DocumentChecklist | null; diagnosis: DocumentGateDiagnosis | null; disabled: boolean; ownerLabel: string; onOpen: () => void }) {
-  const ready = diagnosis?.ready === true;
-  return <div className={`document-stage-gate ${ready ? "ready" : "blocked"}`}><header><div><span>DOCUMENT GATE</span><strong>{ready ? "资料核验门禁已通过" : checklist ? "资料门禁尚未通过" : "正在读取资料门禁"}</strong></div><button type="button" onClick={onOpen}>前往资料中心</button></header>{checklist && <div><p><b>{checklist.summary.uploaded_count}</b><span>已上传</span></p><p><b>{checklist.summary.verified_count}</b><span>已核验</span></p><p><b>{checklist.summary.pending_count}</b><span>待风控核验</span></p><p><b>{checklist.summary.missing_required_count}</b><span>清单必需项缺口</span></p></div>}{diagnosis && !ready && <div className="document-gate-blockers"><strong>当前阻断原因</strong>{diagnosis.missing.length > 0 && <p className="missing">缺少资料：{diagnosis.missing.join("、")}</p>}{diagnosis.pending.length > 0 && <p className="pending">等待独立核验：{diagnosis.pending.join("、")}</p>}{diagnosis.exceptions.length > 0 && <p className="exception">检查有问题：{diagnosis.exceptions.join("、")}</p>}</div>}<small>{ready ? disabled ? `资料条件已满足；请切换为${ownerLabel}执行本环节。` : "资料条件已满足，可以执行门禁检查并进入下一环节。" : "请按上方具体原因处理；上传人与核验人必须分离。"}</small></div>;
-}
-
-function diagnoseDocumentGate(caseItem: ApprovalCase, checklist: DocumentChecklist): DocumentGateDiagnosis {
-  const required = caseItem.current_stage === "document_upload"
-    ? ["营业执照", "财务/业务/授权资料（至少一项）"]
-    : ["营业执照", "财务报表", "征信授权书", ...(((caseItem.data._workflow as Record<string, unknown> | undefined)?.required_supplement_types as string[] | undefined) ?? [])];
-  const missing: string[] = [];
-  const pending: string[] = [];
-  const exceptions: string[] = [];
-  const statusFor = (documentType: string) => {
-    const alternatives = documentType === "财务/业务/授权资料（至少一项）"
-      ? ["财务报表", "业务合同", "征信授权书", "近三年审计报告", "最近一期财务报表", "主要业务合同"]
-      : checklist.type_equivalents[documentType] ?? [documentType];
-    return checklist.items.filter((item) => alternatives.includes(item.document_type)).map((item) => item.status);
-  };
-  for (const documentType of [...new Set(required)]) {
-    const statuses = statusFor(documentType);
-    if (statuses.includes("verified")) continue;
-    if (statuses.includes("pending_review")) pending.push(documentType);
-    else if (statuses.some((status) => status === "needs_supplement" || status === "rejected")) exceptions.push(documentType);
-    else missing.push(documentType);
+export function DecisionVariancePreview({ values, proposal, adjusted }: { values: Record<string, string>; proposal: Record<string, unknown>; adjusted: boolean }) {
+  try {
+    approvalNumericInput(values.approved_limit, "最终批准额度");
+    approvalNumericInput(values.approved_payment_term_days, "最终批准账期");
+  } catch {
+    return <div className="decision-preview"><p role="status">请完整填写有效的批准额度和账期后查看偏差预览；空白不代表零额度或零天账期。</p></div>;
   }
-  return { ready: missing.length === 0 && pending.length === 0 && exceptions.length === 0, missing, pending, exceptions };
-}
-
-function DecisionVariancePreview({ values, proposal, adjusted }: { values: Record<string, string>; proposal: Record<string, unknown>; adjusted: boolean }) {
   const suggestedLimit = Number(proposal.suggested_limit ?? 0);
   const approvedLimit = values.decision === "拒绝" ? 0 : Number(values.approved_limit || 0);
   const suggestedTerm = Number(proposal.suggested_payment_term_days ?? 0);
@@ -1053,9 +1360,18 @@ function DecisionVariancePreview({ values, proposal, adjusted }: { values: Recor
   return <div className={`decision-preview ${adjusted ? "adjusted" : "aligned"}`}><header><span>{adjusted ? "检测到人工调整" : "与模型建议一致"}</span><strong>{adjusted ? "提交时将登记偏差原因与责任轨迹" : "无需填写偏差原因"}</strong></header><div><p><span>额度</span><b>{money.format(suggestedLimit)}</b><i>→</i><strong>{money.format(approvedLimit)}</strong></p><p><span>账期</span><b>{suggestedTerm} 天</b><i>→</i><strong>{approvedTerm} 天</strong></p><p><span>策略</span><b>{String(proposal.access_strategy ?? "人工复核")}</b><i>→</i><strong>{values.access_strategy}</strong></p></div></div>;
 }
 
+export function approvalDecisionForStrategy(strategy: string): string {
+  if (["禁入", "不建议准入"].includes(strategy)) return "拒绝";
+  return ["自动准入", "准入", "正常准入", "优先准入", "标准准入"].includes(strategy) ? "通过" : "有条件通过";
+}
+
 function isDecisionAdjusted(values: Record<string, string>, proposal: Record<string, unknown>): boolean {
+  try {
+    approvalNumericInput(values.approved_limit, "最终批准额度");
+    approvalNumericInput(values.approved_payment_term_days, "最终批准账期");
+  } catch { return false; }
   const strategy = String(proposal.access_strategy ?? "人工复核");
-  const suggestedDecision = strategy === "禁入" ? "拒绝" : ["自动准入", "准入"].includes(strategy) ? "通过" : "有条件通过";
+  const suggestedDecision = approvalDecisionForStrategy(strategy);
   return values.decision !== suggestedDecision || values.access_strategy !== strategy || Number(values.approved_limit || 0) !== Number(proposal.suggested_limit ?? 0) || Number(values.approved_payment_term_days || 0) !== Number(proposal.suggested_payment_term_days ?? 0) || values.monitoring_frequency !== String(proposal.monitoring_frequency ?? "月度");
 }
 
@@ -1068,16 +1384,15 @@ const stageFields: Record<string, StageField[]> = {
   model_selection: [{ key: "template_key", label: "已发布模型版本", kind: "select" }],
   scoring: [],
   credit_proposal: [],
-  final_strategy: [{ key: "decision", label: "审批结论", kind: "select", options: ["通过", "有条件通过", "拒绝"] }, { key: "access_strategy", label: "准入策略", kind: "select", options: ["自动准入", "准入", "限制准入", "人工复核", "审慎准入", "禁入"] }, { key: "approved_limit", label: "最终批准额度（元）", kind: "number" }, { key: "approved_payment_term_days", label: "最终批准账期（天）", kind: "number" }, { key: "monitoring_frequency", label: "监控频率", kind: "select", options: ["实时监控", "月度", "季度", "半年", "年度"] }, { key: "facility_validity_days", label: "授信有效期（天）", kind: "number" }, { key: "adjustment_reason_category", label: "偏差原因类别", kind: "select", options: ["", "审慎下调", "客户需求", "数据不确定性", "新增风险信号", "行业政策", "业务例外", "其他"] }, { key: "adjustment_reason", label: "具体调整原因", placeholder: "偏离模型建议时必填，不少于 10 个字" }, { key: "compensating_controls", label: "补偿性控制措施", kind: "list", placeholder: "风险放宽时必填，多项用逗号分隔" }],
+  final_strategy: [{ key: "decision", label: "审批结论", kind: "select", options: ["通过", "有条件通过", "拒绝"] }, { key: "access_strategy", label: "准入策略", kind: "select", options: ["自动准入", "准入", "优先准入", "正常准入", "标准准入", "限制准入", "人工复核", "审慎准入", "禁入", "不建议准入"] }, { key: "approved_limit", label: "最终批准额度（元）", kind: "number" }, { key: "approved_payment_term_days", label: "最终批准账期（天）", kind: "number" }, { key: "monitoring_frequency", label: "监控频率", kind: "select", options: ["实时监控", "周度", "月度", "季度", "半年", "半年度", "年度"] }, { key: "facility_validity_days", label: "授信有效期（天）", kind: "number" }, { key: "adjustment_reason_category", label: "偏差原因类别", kind: "select", options: ["", "审慎下调", "客户需求", "数据不确定性", "新增风险信号", "行业政策", "业务例外", "其他"] }, { key: "adjustment_reason", label: "具体调整原因", placeholder: "偏离模型建议时必填，不少于 10 个字" }, { key: "compensating_controls", label: "补偿性控制措施", kind: "list", placeholder: "风险放宽时必填，多项用逗号分隔" }],
 };
 
 function stageDefaults(stage: string, counterparty?: Counterparty, caseData?: Record<string, Record<string, unknown>>): Record<string, string> {
   const result: Record<string, string> = {};
   for (const field of stageFields[stage] ?? []) result[field.key] = field.options?.[0] ?? "";
   if (stage === "model_selection") result.template_key = counterparty?.data_quality?.recommended_model ?? "general";
-  if (!counterparty) return result;
-  if (stage === "registration") Object.assign(result, { registered_name: counterparty.name, unified_social_credit_code: counterparty.credit_code });
-  if (stage === "approval_submit") {
+  if (stage === "registration" && counterparty) Object.assign(result, { registered_name: counterparty.name, unified_social_credit_code: counterparty.credit_code });
+  if (stage === "approval_submit" && counterparty) {
     const workflow = caseData?._workflow;
     const renewal = workflow?.renewal_request as Record<string, unknown> | undefined;
     Object.assign(result, renewal ? {
@@ -1094,7 +1409,7 @@ function stageDefaults(stage: string, counterparty?: Counterparty, caseData?: Re
     const proposal = caseData?.credit_proposal ?? {};
     const strategy = String(proposal.access_strategy ?? "人工复核");
     Object.assign(result, {
-      decision: strategy === "禁入" ? "拒绝" : ["自动准入", "准入"].includes(strategy) ? "通过" : "有条件通过",
+      decision: approvalDecisionForStrategy(strategy),
       access_strategy: strategy,
       approved_limit: String(proposal.suggested_limit ?? ""),
       approved_payment_term_days: String(proposal.suggested_payment_term_days ?? ""),
@@ -1175,27 +1490,52 @@ function formatSla(caseItem: ApprovalCase): string {
 
 function SlaBadge({ value, compact = false }: { value: ApprovalCase["sla_status"]; compact?: boolean }) { const tone = value === "已超时" ? "danger" : value === "即将超时" ? "warning" : value === "正常" ? "success" : value === "已暂停" ? "paused" : "neutral"; return <span className={`sla-badge ${tone} ${compact ? "compact" : ""}`}>{compact ? value : `SLA ${value}`}</span>; }
 
-function DocumentCenter({ rows, counterparties, cases, principal, focus, canUpload, canReview, onSwitchToReviewer, onRefresh, onNotice }: { rows: DocumentRecord[]; counterparties: Counterparty[]; cases: ApprovalCase[]; principal: Principal | null; focus: { counterpartyId: string; caseId?: string; correctionId?: string } | null; canUpload: boolean; canReview: boolean; onSwitchToReviewer: () => void; onRefresh: () => Promise<void>; onNotice: (notice: { kind: "error" | "success"; text: string }) => void }) {
+type DocumentCenterProps = { rows: DocumentRecord[]; counterparties: Counterparty[]; cases: ApprovalCase[]; principal: Principal | null; focus: { counterpartyId: string; caseId?: string; correctionId?: string } | null; onReturnToApproval?:(detail:ApprovalCase,rows:ApprovalCase[])=>void; canUpload: boolean; canReview: boolean; onSwitchToReviewer: () => void; onRefresh: () => Promise<void>; onNotice: (notice: { kind: "error" | "success"; text: string }) => void };
+type DocumentSelection = { partyId: string; caseId: string; templateKey: string };
+function DocumentCenter(props: DocumentCenterProps) {
+  const identity = JSON.stringify([props.principal?.tenant_id, props.principal?.subject, props.principal?.roles, props.principal?.permissions, props.principal?.counterparty_id, props.focus]);
+  return <DocumentCenterSelection key={identity} {...props} />;
+}
+function DocumentCenterSelection(props: DocumentCenterProps) {
+  const initialParty = props.focus?.counterpartyId ?? props.principal?.counterparty_id ?? props.counterparties[0]?.id ?? "";
+  const [selection, setSelection] = useState<DocumentSelection>({ partyId: initialParty, caseId: props.focus?.caseId ?? "", templateKey: inferDocumentTemplate(props.counterparties.find(item => item.id === initialParty)) });
+  const [attempt, setAttempt] = useState(0);
+  return <DocumentCenterWorkspace key={JSON.stringify([selection, attempt, props.cases.find(item => item.case_id === selection.caseId)?.row_version])} {...props} selection={selection} onSelection={setSelection} onRetry={() => setAttempt(value => value + 1)} />;
+}
+function DocumentCenterWorkspace({ rows, counterparties, cases, principal, focus, onReturnToApproval, canUpload, canReview, onSwitchToReviewer, onRefresh, onNotice, selection, onSelection, onRetry }: DocumentCenterProps & { selection: DocumentSelection; onSelection: (update: (current: DocumentSelection) => DocumentSelection) => void; onRetry: () => void }) {
   const availableParties = useMemo(() => principal?.roles.includes("client") && principal.counterparty_id
     ? [{ id: principal.counterparty_id, name: "本企业" }]
     : counterparties.map((item) => ({ id: item.id, name: item.name })), [counterparties, principal]);
-  const [partyId, setPartyId] = useState(focus?.counterpartyId ?? availableParties[0]?.id ?? "");
-  const [templateKey, setTemplateKey] = useState(() => inferDocumentTemplate(counterparties.find((item) => item.id === (focus?.counterpartyId ?? availableParties[0]?.id))));
-  const [caseId, setCaseId] = useState(focus?.caseId ?? "");
+  const { partyId, templateKey, caseId } = selection;
+  const setPartyId = (value: string) => onSelection(current => ({ ...current, partyId: value }));
+  const setTemplateKey = (value: string) => onSelection(current => ({ ...current, templateKey: value }));
+  const setCaseId = (value: string) => onSelection(current => ({ ...current, caseId: value }));
+  const live = useRef(false);
+  const requests = useRef<Record<string, number>>({});
+  const [readErrors, setReadErrors] = useState<Record<string, string>>({});
+  useEffect(() => { live.current = true; return () => { live.current = false; for (const key of Object.keys(requests.current)) requests.current[key]++; }; }, []);
+  function beginRead(key: string) {
+    const generation = (requests.current[key] ?? 0) + 1;
+    requests.current[key] = generation;
+    setReadErrors(current => { const next = { ...current }; delete next[key]; return next; });
+    return () => live.current && requests.current[key] === generation;
+  }
+  function readFailed(key: string, text: string) { setReadErrors(current => ({ ...current, [key]: text })); }
   const [documentType, setDocumentType] = useState("营业执照");
   const [file, setFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
   const [checklist, setChecklist] = useState<DocumentChecklist | null>(null);
   const [reviewingId, setReviewingId] = useState("");
-  const [reviewChecks, setReviewChecks] = useState<Record<string, DocumentCheckResult["status"]>>({});
-  const [reviewComment, setReviewComment] = useState("已逐项核对原件、主体信息、有效期、完整性和可读性");
+  const [reviewChecks, setReviewChecks] = useState<DocumentReviewChoices>({});
+  const [reviewComment, setReviewComment] = useState("");
   const [reviewing, setReviewing] = useState(false);
   const [linkingId, setLinkingId] = useState("");
   const [prechecks, setPrechecks] = useState<Record<string, DocumentPrecheck>>({});
   const [corrections, setCorrections] = useState<DocumentCorrection[]>([]);
+  const [correctionsPending, setCorrectionsPending] = useState(true);
   const [correctionComparisons, setCorrectionComparisons] = useState<Record<string, DocumentVersionComparison>>({});
   const [comparisonUnavailableIds, setComparisonUnavailableIds] = useState<string[]>([]);
-  const [correctionId, setCorrectionId] = useState("");
+  const [correctionId, setCorrectionId] = useState(focus?.counterpartyId === partyId && (focus.caseId ?? "") === caseId ? focus.correctionId ?? "" : "");
   const [renewalCarryover, setRenewalCarryover] = useState<RenewalDocumentCarryover | null>(null);
   const [carryingRenewalDocuments, setCarryingRenewalDocuments] = useState(false);
   const matchingCases = cases.filter((item) => item.counterparty_id === partyId);
@@ -1214,40 +1554,43 @@ function DocumentCenter({ rows, counterparties, cases, principal, focus, canUplo
   ).length;
   const selectedCorrection = corrections.find((item) => item.id === correctionId);
   const loadChecklist = useCallback(async () => {
-    if (!partyId) return setChecklist(null);
-    try { setChecklist(await api.documentChecklist(partyId, templateKey, caseId || undefined)); }
-    catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "资料清单加载失败" }); }
-  }, [partyId, templateKey, caseId, onNotice]);
+    if (!live.current) return;
+    const current = beginRead("checklist"); setChecklist(null);
+    if (!partyId) return;
+    try { const result = await api.documentChecklist(partyId, templateKey, caseId || undefined); if (current()) setChecklist(result); }
+    catch { if (current()) readFailed("checklist", "资料清单读取失败，不能据此判断资料是否齐备。"); }
+  }, [partyId, templateKey, caseId]);
   const loadPrechecks = useCallback(async () => {
-    if (!partyId) return setPrechecks({});
-    try {
-      const results = await api.documentPrechecks(partyId, caseId || undefined);
-      setPrechecks(Object.fromEntries(results.map((item) => [item.document_id, item])));
-    } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "资料自动预检加载失败" }); }
-  }, [partyId, caseId, onNotice]);
+    if (!live.current) return;
+    const current = beginRead("prechecks"); setPrechecks({});
+    if (!partyId) return;
+    try { const result = await api.documentPrechecks(partyId, caseId || undefined); if (current()) setPrechecks(Object.fromEntries(result.map(item => [item.document_id, item]))); }
+    catch { if (current()) readFailed("prechecks", "资料自动预检读取失败，请重试或人工核对原件。"); }
+  }, [partyId, caseId]);
   const loadCorrections = useCallback(async () => {
-    if (!partyId) {
-      setCorrections([]);
-      setCorrectionComparisons({});
-      return setComparisonUnavailableIds([]);
-    }
+    if (!live.current) return;
+    const current = beginRead("corrections"); setCorrectionsPending(true); setCorrections([]); setCorrectionComparisons({}); setComparisonUnavailableIds([]);
+    if (!partyId) { setCorrectionsPending(false); return; }
     try {
-      const nextCorrections = await api.documentCorrections(partyId, caseId || undefined);
-      setCorrections(nextCorrections);
-      const comparisonResults = await Promise.all(nextCorrections.filter((item) => item.version_document_ids.length >= 2).map(async (item) => {
-        try { return { correctionId: item.id, comparison: await api.documentCorrectionComparison(item.id) }; }
-        catch { return { correctionId: item.id, comparison: null }; }
+      const result = await api.documentCorrections(partyId, caseId || undefined);
+      if (!current()) return;
+      setCorrections(result); setCorrectionsPending(false);
+      const comparisons = await Promise.all(result.filter(item => item.version_document_ids.length >= 2).map(async item => {
+        try { return { id: item.id, comparison: await api.documentCorrectionComparison(item.id) }; }
+        catch { return { id: item.id, comparison: null }; }
       }));
-      setCorrectionComparisons(Object.fromEntries(comparisonResults.filter((item): item is { correctionId: string; comparison: DocumentVersionComparison } => Boolean(item.comparison)).map((item) => [item.correctionId, item.comparison])));
-      setComparisonUnavailableIds(comparisonResults.filter((item) => !item.comparison).map((item) => item.correctionId));
-    }
-    catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "补件任务加载失败" }); }
-  }, [partyId, caseId, onNotice]);
+      if (!current()) return;
+      setCorrectionComparisons(Object.fromEntries(comparisons.filter(item => item.comparison).map(item => [item.id, item.comparison!])));
+      setComparisonUnavailableIds(comparisons.filter(item => !item.comparison).map(item => item.id));
+    } catch { if (current()) { setCorrectionsPending(false); readFailed("corrections", "补件任务读取失败，当前空列表不代表没有补件任务。"); } }
+  }, [partyId, caseId]);
   const loadRenewalCarryover = useCallback(async () => {
-    if (!caseId || selectedApprovalCase?.application_type !== "renewal") return setRenewalCarryover(null);
-    try { setRenewalCarryover(await api.renewalDocumentCarryover(caseId, templateKey)); }
-    catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "续授信资料差异清单加载失败" }); }
-  }, [caseId, templateKey, selectedApprovalCase?.application_type, onNotice]);
+    if (!live.current) return;
+    const current = beginRead("carryover"); setRenewalCarryover(null);
+    if (!caseId || selectedApprovalCase?.application_type !== "renewal") return;
+    try { const result = await api.renewalDocumentCarryover(caseId, templateKey); if (current()) setRenewalCarryover(result); }
+    catch { if (current()) readFailed("carryover", "续授信资料差异读取失败，暂不能判断历史资料能否承接。"); }
+  }, [caseId, templateKey, selectedApprovalCase?.application_type]);
   useEffect(() => {
     if (!availableParties.some((item) => item.id === partyId)) {
       const nextPartyId = availableParties[0]?.id ?? "";
@@ -1257,13 +1600,6 @@ function DocumentCenter({ rows, counterparties, cases, principal, focus, canUplo
       setCorrectionId("");
     }
   }, [availableParties, counterparties, partyId]);
-  useEffect(() => {
-    if (!focus || !availableParties.some((item) => item.id === focus.counterpartyId)) return;
-    setPartyId(focus.counterpartyId);
-    setTemplateKey(inferDocumentTemplate(counterparties.find((item) => item.id === focus.counterpartyId)));
-    setCaseId(focus.caseId ?? "");
-    setCorrectionId(focus.correctionId ?? "");
-  }, [focus?.counterpartyId, focus?.caseId, focus?.correctionId, availableParties, counterparties]);
   useEffect(() => {
     if (!selectedCorrection) return;
     setDocumentType(selectedCorrection.document_type);
@@ -1277,22 +1613,25 @@ function DocumentCenter({ rows, counterparties, cases, principal, focus, canUplo
     event.preventDefault();
     if (!file) return;
     setUploading(true);
-    try { await api.uploadDocument(partyId, documentType, file, caseId || undefined, correctionId || undefined); await onRefresh(); await loadChecklist(); await loadCorrections(); setFile(null); setCorrectionId(""); onNotice({ kind: "success", text: correctionId ? `${file.name} 已作为补件新版本提交，等待风控经理复核` : `${file.name} 已归档，等待风控经理独立核验；核验通过后方可推进审批` }); }
-    catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "上传失败" }); }
+    try { await api.uploadDocument(partyId, documentType, file, caseId || undefined, correctionId || undefined); if (!live.current) return; await onRefresh(); if (!live.current) return; await loadChecklist(); await loadCorrections(); if (!live.current) return; setFile(null); setCorrectionId(""); onNotice({ kind: "success", text: correctionId ? `${file.name} 已作为补件新版本提交，等待风控经理复核` : `${file.name} 已归档，等待风控经理独立核验；核验通过后方可推进审批` }); }
+    catch (error) { if (!live.current) return; onNotice({ kind: "error", text: error instanceof Error ? error.message : "上传失败" }); }
     finally { setUploading(false); }
   }
+  const reviewReadiness = documentReviewReadiness(checklist?.review_checks ?? [], reviewChecks, reviewComment);
   function startReview(document: DocumentRecord) {
     setReviewingId(document.id);
-    setReviewChecks(Object.fromEntries((checklist?.review_checks ?? []).map((item) => [item.key, document.checklist.find((saved) => saved.key === item.key)?.status ?? "pass"])));
-    setReviewComment(document.review_comment ?? "已逐项核对原件、主体信息、有效期、完整性和可读性");
+    setReviewChecks({});
+    setReviewComment("");
     requestAnimationFrame(() => window.document.getElementById(`document-${document.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }));
   }
   async function submitReview(document: DocumentRecord, decision: "verify" | "needs_supplement" | "reject") {
-    if (!checklist || reviewComment.trim().length < 5) return onNotice({ kind: "error", text: "请填写不少于 5 个字的检查意见" });
-    const checks = checklist.review_checks.map((item) => ({ key: item.key, label: item.label, status: reviewChecks[item.key] ?? "pass", note: "" }));
+    if (!checklist) return;
+    let payload: ReturnType<typeof buildDocumentReviewDraft>;
+    try { payload = buildDocumentReviewDraft(checklist.review_checks, reviewChecks, reviewComment, decision, document.row_version); }
+    catch (error) { return onNotice({ kind: "error", text: errorMessage(error) }); }
     setReviewing(true);
-    try { await api.reviewDocument(document.id, { expected_row_version: document.row_version, decision, comment: reviewComment, checks }); await onRefresh(); await loadChecklist(); await loadCorrections(); setReviewingId(""); onNotice({ kind: "success", text: decision === "verify" ? `${document.document_type} 已逐项核验通过` : `${document.document_type} 已形成补充或驳回意见` }); }
-    catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "资料检查失败" }); }
+    try { await api.reviewDocument(document.id, payload); if (!live.current) return; await onRefresh(); if (!live.current) return; await loadChecklist(); await loadCorrections(); if (!live.current) return; setReviewingId(""); onNotice({ kind: "success", text: decision === "verify" ? `${document.document_type} 已逐项核验通过` : `${document.document_type} 已形成补充或驳回意见` }); }
+    catch (error) { if (!live.current) return; onNotice({ kind: "error", text: error instanceof Error ? error.message : "资料检查失败" }); }
     finally { setReviewing(false); }
   }
   async function linkExistingDocument(document: DocumentRecord) {
@@ -1300,11 +1639,11 @@ function DocumentCenter({ rows, counterparties, cases, principal, focus, canUplo
     setLinkingId(document.id);
     try {
       await api.linkDocumentToCase(document.id, caseId, document.row_version);
-      await onRefresh();
+      if (!live.current) return; await onRefresh(); if (!live.current) return;
       await loadChecklist();
-      onNotice({ kind: "success", text: `${document.document_type} 已关联当前申请，核验通过后将计入资料门禁` });
+      if (!live.current) return; onNotice({ kind: "success", text: `${document.document_type} 已关联当前申请，核验通过后将计入资料门禁` });
     } catch (error) {
-      onNotice({ kind: "error", text: error instanceof Error ? error.message : "关联资料失败" });
+      if (!live.current) return; onNotice({ kind: "error", text: error instanceof Error ? error.message : "关联资料失败" });
     } finally { setLinkingId(""); }
   }
   async function carryOverRenewalDocuments() {
@@ -1312,10 +1651,10 @@ function DocumentCenter({ rows, counterparties, cases, principal, focus, canUplo
     setCarryingRenewalDocuments(true);
     try {
       const result = await api.carryOverRenewalDocuments(caseId, templateKey, selectedApprovalCase.row_version);
-      await onRefresh();
+      if (!live.current) return; await onRefresh(); if (!live.current) return;
       await Promise.all([loadChecklist(), loadPrechecks(), loadRenewalCarryover()]);
-      onNotice({ kind: "success", text: result.idempotent ? "可复用资料已承接，无需重复处理" : `已承接 ${result.created_count ?? 0} 份历史可信资料；动态资料仍须更新` });
-    } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "续授信资料承接失败" }); }
+      if (!live.current) return; onNotice({ kind: "success", text: result.idempotent ? "可复用资料已承接，无需重复处理" : `已承接 ${result.created_count ?? 0} 份历史可信资料；动态资料仍须更新` });
+    } catch (error) { if (!live.current) return; onNotice({ kind: "error", text: error instanceof Error ? error.message : "续授信资料承接失败" }); }
     finally { setCarryingRenewalDocuments(false); }
   }
   function prepareCorrectionUpload(correction: DocumentCorrection) {
@@ -1324,17 +1663,23 @@ function DocumentCenter({ rows, counterparties, cases, principal, focus, canUplo
     requestAnimationFrame(() => window.document.querySelector(".upload-panel")?.scrollIntoView({ behavior: "smooth", block: "center" }));
   }
   return <div className="document-layout">
-    <section className={`panel document-review-handoff ${canReview ? "reviewer" : "uploader"}`}><div><span>{canReview ? "REVIEW QUEUE" : "FOUR-EYE HANDOFF"}</span><h2>{canReview ? "独立核验工作队列" : pendingRows.length ? "资料已上传，等待独立核验" : "上传后由风控独立核验"}</h2><p>{canReview ? `当前企业有 ${reviewablePendingRows.length} 份资料可核验${selfUploadedPendingRows.length ? `，另有 ${selfUploadedPendingRows.length} 份由本人上传，须交由其他复核人` : ""}。` : "上传人与核验人必须分离；仅完成上传不能推进审批，需由风控经理逐份完成五项检查。"}</p></div><div className="review-handoff-metrics"><span><b>{selectedRows.length}</b>已上传</span><span><b>{pendingRows.length}</b>待核验</span><span><b>{selectedRows.filter((item) => item.review_status === "verified").length}</b>已通过</span><span className={precheckAttentionCount ? "attention" : ""}><b>{precheckAttentionCount}</b>预检提醒</span></div>{canReview ? <button disabled={!reviewablePendingRows.length} onClick={() => reviewablePendingRows[0] && startReview(reviewablePendingRows[0])}>{reviewablePendingRows.length ? "开始核验下一份" : "当前队列已处理"}</button> : pendingRows.length > 0 ? <button onClick={onSwitchToReviewer}>切换风控经理核验</button> : <small>上传资料后，这里会自动形成待核验任务。</small>}</section>
+    {Object.keys(readErrors).length > 0 && <section className="panel span-full" role="alert" aria-label="资料读取失败"><strong>部分资料证据未能读取</strong>{Object.entries(readErrors).map(([key, text]) => <p key={key}>{text}</p>)}<button type="button" onClick={onRetry}>重新读取当前资料</button><small>重新读取会清空尚未提交的文件选择和核验编辑；不会上传、核验或推进审批。</small></section>}
+    <DocumentApprovalReturn key={JSON.stringify([principal?.tenant_id,principal?.subject,partyId,caseId])}
+      target={{tenantId:principal?.tenant_id ?? "",subject:principal?.subject ?? "",counterpartyId:partyId,caseId}}
+      caseItem={selectedApprovalCase} onReturn={onReturnToApproval}/>
+
+    <section className={`panel document-review-handoff ${canReview ? "reviewer" : "uploader"}`}><div><span>{canReview ? "REVIEW QUEUE" : "FOUR-EYE HANDOFF"}</span><h2>{canReview ? "独立核验工作队列" : pendingRows.length ? "资料已上传，等待独立核验" : "上传后由风控独立核验"}</h2><p>{canReview ? `当前企业有 ${reviewablePendingRows.length} 份资料可核验${selfUploadedPendingRows.length ? `，另有 ${selfUploadedPendingRows.length} 份由本人上传，须交由其他复核人` : ""}。` : "上传人与核验人必须分离；仅完成上传不能推进审批，需由风控经理逐份完成五项检查。"}</p></div><div className="review-handoff-metrics"><span><b>{selectedRows.length}</b>已上传</span><span><b>{pendingRows.length}</b>待核验</span><span><b>{selectedRows.filter((item) => item.review_status === "verified").length}</b>已通过</span><span className={precheckAttentionCount ? "attention" : ""}><b>{precheckAttentionCount}</b>预检提醒</span></div>{canReview ? <button disabled={!reviewablePendingRows.length} onClick={() => reviewablePendingRows[0] && startReview(reviewablePendingRows[0])}>{reviewablePendingRows.length ? "开始核验下一份" : "当前队列已处理"}</button> : pendingRows.length > 0 ? authMode === "dev" ? <button onClick={onSwitchToReviewer}>切换风控经理核验</button> : <small>待具备核验权限的风控人员登录处理。</small> : <small>上传资料后，这里会自动形成待核验任务。</small>}</section>
     {renewalCarryover && <section className="panel renewal-document-diff">
       <header><div><span>RENEWAL DOCUMENT DIFF</span><h2>续授信资料承接与更新清单</h2><p>来源审批 {renewalCarryover.source_case_id}。静态资料仅在原核验有效期内承接；财务、授权和业务资料必须提交最新版本。</p></div><button disabled={!canUpload || !renewalCarryover.summary.reusable_count || carryingRenewalDocuments} onClick={() => void carryOverRenewalDocuments()}>{carryingRenewalDocuments ? "正在校验并承接…" : renewalCarryover.summary.reusable_count ? `承接 ${renewalCarryover.summary.reusable_count} 份可信资料` : "暂无可承接资料"}</button></header>
       <div className="renewal-document-metrics"><span className="reusable"><b>{renewalCarryover.summary.reusable_count}</b>可直接承接</span><span className="carried"><b>{renewalCarryover.summary.carried_count}</b>已承接</span><span className="current"><b>{renewalCarryover.summary.current_count}</b>本次已提交</span><span className="refresh"><b>{renewalCarryover.summary.refresh_required_count}</b>必需项待更新</span></div>
       <div className="renewal-document-diff-list">{renewalCarryover.items.map((item) => <article className={item.action} key={item.key}><i>{renewalDocumentActionIcon(item.action)}</i><div><strong>{item.document_type}{item.required && <b>必</b>}</strong><p>{item.reason}</p><small>{item.source_document ? `来源：${item.source_document.original_name}${item.age_days !== null ? ` · 核验距今 ${item.age_days} 天` : ""}` : item.description}</small></div><em>{renewalDocumentActionLabel(item.action)}</em></article>)}</div>
     </section>}
     {caseId && unlinkedRows.length > 0 && <section className="panel case-document-linker"><div><span>EXISTING DOCUMENTS</span><h2>已有资料尚未计入当前申请</h2><p>以下资料属于同一企业，但上传时未关联审批单。关联后仍需独立核验，核验通过才会计入门禁。</p></div><div className="case-document-link-list">{unlinkedRows.map((item) => <div key={item.id}><span><strong>{item.document_type}</strong><small>{item.original_name}</small></span>{canUpload ? <button disabled={Boolean(linkingId)} onClick={() => void linkExistingDocument(item)}>{linkingId === item.id ? "正在关联…" : "关联本申请"}</button> : <em>请由客户经理关联</em>}</div>)}</div></section>}
-    {caseId && <DocumentCorrectionPanel corrections={corrections} comparisons={correctionComparisons} comparisonUnavailableIds={comparisonUnavailableIds} rows={rows} canUpload={canUpload} canReview={canReview} onPrepareUpload={prepareCorrectionUpload} onReview={startReview} />}
+    {caseId && correctionsPending && <div className="panel" role="status">正在读取当前申请的补件任务…</div>}
+    {caseId && !correctionsPending && !readErrors.corrections && <DocumentCorrectionPanel corrections={corrections} comparisons={correctionComparisons} comparisonUnavailableIds={comparisonUnavailableIds} rows={rows} canUpload={canUpload} canReview={canReview} onPrepareUpload={prepareCorrectionUpload} onReview={startReview} />}
     <section className="panel document-checklist-panel">
       <PanelHeader eyebrow="DOCUMENT CHECKLIST" title="客户资料逐项接收与核验" action={checklist && <span className="count-chip">{checklist.summary.verified_count}/{checklist.summary.required_count} 项核验</span>} />
-      <label className="document-template-selector"><span>资料清单模板</span><select value={templateKey} onChange={(event) => setTemplateKey(event.target.value)}><option value="general">通用企业资料清单</option><option value="tech_enterprise_basic">科创企业专项资料清单</option></select><small>已按企业类型推荐，可根据本次拟选模型调整</small></label>
+      <label className="document-template-selector"><span>资料清单模板</span><select value={templateKey} onChange={(event) => setTemplateKey(event.target.value)}><option value="general">通用企业资料清单</option><option value="tech_enterprise_basic">科创企业专项资料清单</option></select><small>已按企业类型推荐，可根据本次拟选模型调整。切换客商、申请或模板会清空未提交的文件与核验编辑，并重新读取资料。</small></label>
       {checklist ? <>
         <div className="document-checklist-summary"><div><span>资料清单</span><strong>{checklist.summary.total_count}</strong><small>{templateKey === "tech_enterprise_basic" ? "含科创专项资料" : "通用企业资料"}</small></div><div><span>已上传</span><strong>{checklist.summary.uploaded_count}</strong><small>{checklist.summary.pending_count} 项待检查</small></div><div className={checklist.summary.missing_required_count ? "warning" : "pass"}><span>必需资料缺口</span><strong>{checklist.summary.missing_required_count}</strong><small>{checklist.summary.exception_count} 项检查异常</small></div></div>
         <div className="document-checklist-workspace">
@@ -1346,9 +1691,9 @@ function DocumentCenter({ rows, counterparties, cases, principal, focus, canUplo
               return <a href={`#document-checklist-${item.key}`} className={tone} key={item.key}><i>{tone === "pass" ? "✓" : tone === "missing" ? "×" : "!"}</i><span><strong>{item.document_type}</strong><small>{documentNavigationStatus(item, item.document ? prechecks[item.document.id] : undefined)}</small></span>{item.required && <b>必</b>}</a>;
             })}</div>
           </nav>
-          <div className="document-checklist-list">{checklist.items.map((item) => <article id={`document-checklist-${item.key}`} className={item.status} key={item.key}><header><div><i>{item.required ? "必" : "选"}</i><span><strong>{item.document_type}</strong><small>{item.description}</small></span></div><b>{documentChecklistStatus(item.status)}</b></header>{item.document ? <>{item.document.source_document_id && <div className="document-carryover-lineage"><span>历史可信资料承接</span><small>来源资料 {item.document.source_document_id.slice(0, 8)}… · {item.document.carried_over_by}</small></div>}<div className="document-linked-file"><span>{item.document.original_name}</span><code>{item.document.sha256.slice(0, 16)}…</code><button onClick={() => void api.downloadDocument(item.document!).catch((error: Error) => onNotice({ kind: "error", text: error.message }))}>下载</button>{canReview && item.document.review_status === "pending_review" && item.document.uploaded_by !== principal?.subject ? <button className="secondary" onClick={() => startReview(item.document!)}>逐项检查</button> : item.document.review_status === "pending_review" ? <em className="document-handoff-note">{item.document.uploaded_by === principal?.subject ? "本人上传，需他人核验" : "待风控经理核验"}</em> : null}</div>{!item.document.source_document_id && <DocumentPrecheckCard precheck={prechecks[item.document.id]} />}{reviewingId === item.document.id && <div className="document-review-form"><div>{checklist.review_checks.map((check) => <label key={check.key}><span>{check.label}</span><select value={reviewChecks[check.key] ?? "pass"} onChange={(event) => setReviewChecks({ ...reviewChecks, [check.key]: event.target.value as DocumentCheckResult["status"] })}><option value="pass">通过</option><option value="fail">不通过</option><option value="not_applicable">不适用</option></select></label>)}</div><label><span>检查意见</span><textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} /></label><footer><button className="reject" disabled={reviewing} onClick={() => void submitReview(item.document!, "reject")}>驳回</button><button className="secondary" disabled={reviewing} onClick={() => void submitReview(item.document!, "needs_supplement")}>要求补充</button><button disabled={reviewing} onClick={() => void submitReview(item.document!, "verify")}>核验通过</button></footer></div>}{item.document.review_comment && <p className="document-review-comment">检查意见：{item.document.review_comment}{item.document.reviewed_by_name ? ` · ${item.document.reviewed_by_name}` : ""}</p>}</> : canUpload ? <button className="document-upload-shortcut" onClick={() => setDocumentType(item.document_type)}>选择此项上传</button> : <p>尚未上传</p>}</article>)}</div>
+          <div className="document-checklist-list">{checklist.items.map((item) => <article id={`document-checklist-${item.key}`} className={item.status} key={item.key}><header><div><i>{item.required ? "必" : "选"}</i><span><strong>{item.document_type}</strong><small>{item.description}</small></span></div><b>{documentChecklistStatus(item.status)}</b></header>{item.document ? <>{item.document.source_document_id && <div className="document-carryover-lineage"><span>历史可信资料承接</span><small>来源资料 {item.document.source_document_id.slice(0, 8)}… · {item.document.carried_over_by}</small></div>}<div className="document-linked-file" id={`document-${item.document.id}`}><span>{item.document.original_name}</span><code>{item.document.sha256.slice(0, 16)}…</code><button onClick={() => void api.downloadDocument(item.document!).catch((error: Error) => onNotice({ kind: "error", text: error.message }))}>下载</button>{canReview && item.document.review_status === "pending_review" && item.document.uploaded_by !== principal?.subject ? <button className="secondary" onClick={() => startReview(item.document!)}>逐项检查</button> : item.document.review_status === "pending_review" ? <em className="document-handoff-note">{item.document.uploaded_by === principal?.subject ? "本人上传，需他人核验" : "待风控经理核验"}</em> : null}</div>{!item.document.source_document_id && <DocumentPrecheckCard precheck={prechecks[item.document.id]} />}{reviewingId === item.document.id && <div className="document-review-form"><div>{checklist.review_checks.map((check) => <label key={check.key}><span>{check.label}</span><select value={reviewChecks[check.key] ?? ""} onChange={(event) => setReviewChecks({ ...reviewChecks, [check.key]: event.target.value as DocumentReviewChoices[string] })}><option value="">请选择检查结论</option><option value="pass">通过</option><option value="fail">不通过</option><option value="not_applicable">不适用</option></select></label>)}</div><label><span>本次独立检查意见</span><textarea maxLength={1000} placeholder="填写本次查看原件的依据、发现及结论，不沿用历史意见" value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} /></label><p role="status">{reviewReadiness.reason}</p><footer><button className="reject" disabled={reviewing || !reviewReadiness.ready} onClick={() => void submitReview(item.document!, "reject")}>驳回</button><button className="secondary" disabled={reviewing || !reviewReadiness.ready} onClick={() => void submitReview(item.document!, "needs_supplement")}>要求补充</button><button disabled={reviewing || !reviewReadiness.canVerify} onClick={() => void submitReview(item.document!, "verify")}>核验通过</button></footer></div>}{item.document.review_comment && <p className="document-review-comment">检查意见：{item.document.review_comment}{item.document.reviewed_by_name ? ` · ${item.document.reviewed_by_name}` : ""}</p>}</> : canUpload ? <button className="document-upload-shortcut" onClick={() => setDocumentType(item.document_type)}>选择此项上传</button> : <p>尚未上传</p>}</article>)}</div>
         </div>
-      </> : <div className="model-loading">正在生成资料逐项清单…</div>}
+      </> : <div className="model-loading">{readErrors.checklist ? "资料清单读取失败，请使用上方重试入口。" : "正在生成资料逐项清单…"}</div>}
     </section>
     {canUpload && <section className="panel upload-panel">
       <PanelHeader eyebrow={selectedCorrection ? "CORRECTION UPLOAD" : "SECURE UPLOAD"} title={selectedCorrection ? "补交替换资料" : "单项资料上传"} />
@@ -1441,7 +1786,7 @@ function DocumentCorrectionPanel({ corrections, comparisons, comparisonUnavailab
         </header>
         <div className={`correction-sla-strip ${correction.sla_status}`}>
           <span><small>当前责任</small><strong>{roleLabels[correction.assigned_role]}</strong></span>
-          <span><small>SLA 截止</small><strong>{correction.sla_due_at ? dateTime.format(new Date(correction.sla_due_at)) : "—"}</strong></span>
+          <span><small>SLA 截止（北京时间）</small><strong>{correction.sla_due_at ? dateTime.format(new Date(correction.sla_due_at)) : "—"}</strong></span>
           <span><small>剩余时限</small><strong>{formatCorrectionRemaining(correction)}</strong></span>
         </div>
         <p>{correction.reason}</p>

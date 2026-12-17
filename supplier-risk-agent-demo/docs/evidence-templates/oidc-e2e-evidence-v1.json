@@ -1,0 +1,16 @@
+{
+  "schema_version": "oidc-e2e-evidence-v1",
+  "passed": false,
+  "environment": "customer-sandbox-name",
+  "test_run_id": "oidc-e2e-run-2026-10-04-001",
+  "tenant_id": "customer-tenant-reference",
+  "checks": {
+    "login": "not_run",
+    "pkce_callback": "not_run",
+    "token_refresh": "not_run",
+    "logout": "not_run",
+    "role_matrix": "not_run",
+    "tenant_isolation": "not_run"
+  },
+  "notes": "仅填写脱敏结果；不要写入 access token、refresh token、cookie 或 client secret。"
+}

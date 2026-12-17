@@ -10,20 +10,25 @@ from unittest.mock import patch
 import zipfile
 from uuid import uuid4
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from botocore.response import StreamingBody
+from botocore.stub import ANY, Stubber
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 import backend.database as database
 from backend.authority_policy_repository import AuthorityPolicyRepository, BUILTIN_POLICY_VERSION, DEFAULT_AUTHORITY_POLICY_CONFIG, policy_config_hash, verify_authority_policy_anchor_receipt, verify_authority_policy_evidence_package
 from backend.credit_authority import build_credit_authority
-from backend.db_models import ApprovalCaseRecord, AuditEventRecord, AuthorityPolicyActivationRunRecord, AuthorityPolicyEvidenceAnchorRecord, CreditAuthorityPolicyRecord, CreditFacilityRecord, CreditReportRecord, DocumentCorrectionRecord, DocumentRecord, FacilityControlConditionRecord, FacilityControlExtensionRecord, ModelReleaseRecord, NotificationRecord, RatingRunRecord, RuleCenterReplayDataset, RuleCenterReplayDatasetSnapshot, SlaScanLeaseRecord
+from backend.db_models import ApprovalCaseRecord, AuditEventRecord, AuthorityPolicyActivationRunRecord, AuthorityPolicyEvidenceAnchorRecord, CreditAuthorityPolicyRecord, CreditFacilityRecord, CreditReportRecord, DocumentCorrectionRecord, DocumentRecord, FacilityControlConditionRecord, FacilityControlExtensionRecord, ModelReleaseRecord, NotificationRecord, RatingRunRecord, RiskEventRecord, RuleCenterReplayDataset, RuleCenterReplayDatasetSnapshot, SlaScanLeaseRecord
 from backend.dependencies import demo_repository, get_object_storage
 from backend.jobs.sla_scan import SlaScanExecutionConflict, SlaScanLeaseLost, _finish_scan_execution, _renew_scan_lease, _start_scan_execution, force_release_scan_lease, run_scheduled_sla_scan
 from backend.main import app
-from backend.repository import AuditRepository, ModelMonitoringRepository, RatingRunRepository, RuleCenterReplayDatasetRepository, clear_persistent_data, content_hash
+from backend.repository import AuditRepository, CreditFacilityRepository, ModelMonitoringRepository, RatingRunRepository, RuleCenterReplayDatasetRepository, audit_event_hash, clear_persistent_data, content_hash
+from backend.routers.credit_facilities import shared_risk_event_alerts
+from backend.security import Principal
 from backend.sla_monitor import _ensure_scan_write_transaction, sla_scan_scheduler_run_key
-from backend.storage import LocalObjectStorage
+from backend.storage import LocalObjectStorage, S3ObjectStorage
 from rating.scorecard import rate_counterparty
 from tests.database_support import IsolatedTestDatabase
 
@@ -273,6 +278,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(before.status_code, 200, before.text)
         before_detail = next(item for item in before.json()["enterprise_risk_screening"]["details"] if item["indicator_id"] == indicator["id"])
         self.assertEqual(before_detail["data_status"], "待补充")
+        self.assertIsNone(before.json()["simulation_inputs"][indicator["field_path"]])
         self.assertIn("RSP-DATA-GAP", [item["id"] for item in before.json()["result"]["risk_screening_policy"]["hits"]])
 
         reviewed = self.client.post(
@@ -291,6 +297,13 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(after.status_code, 200, after.text)
         after_detail = next(item for item in after.json()["enterprise_risk_screening"]["details"] if item["indicator_id"] == indicator["id"])
         self.assertEqual(after_detail["actual_value"], 3)
+        self.assertEqual(after.json()["simulation_inputs"][indicator["field_path"]], 3)
+        impact = self.client.post("/api/v1/models/impact", headers=risk, json={
+            "counterparty_id": self.counterparty["id"], "template_key": "general",
+            "field_path": indicator["field_path"], "new_value": 0,
+        })
+        self.assertEqual(impact.status_code, 200, impact.text)
+        self.assertEqual(impact.json()["old_value"], 3)
         self.assertEqual(after_detail["score"], 1)
         self.assertEqual(after_detail["data_status"], "已取得")
         self.assertEqual(after_detail["evidence_reference"], payload["evidence_reference"])
@@ -619,10 +632,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(downloaded.headers["x-report-pdf-sha256"], report["pdf_sha256"])
         self.assertTrue(downloaded.content.startswith(b"%PDF-"))
 
-        object_key = (
-            f"reports/tenant-demo-hengxin/{self.counterparty['id']}/"
-            f"{seeded['case_id']}/{report['snapshot_hash']}.pdf"
-        )
+        with database.SessionLocal() as session:
+            object_key = session.get(CreditReportRecord, report["id"]).object_key
         LocalObjectStorage(self.temp_storage.name).put(object_key, b"tampered-report", "application/pdf")
         failed_integrity = self.client.get(f"/api/v1/credit-reports/{report['id']}/integrity", headers=auditor)
         blocked_download = self.client.get(f"/api/v1/credit-reports/{report['id']}/download", headers=auditor)
@@ -653,6 +664,74 @@ class ApiTest(unittest.TestCase):
         response = self.client.post("/api/v1/credit-reports", json={"case_id": pending["case_id"]}, headers={"Authorization": "Bearer dev-risk"})
         self.assertEqual(response.status_code, 409)
         self.assertIn("完成最终审批", response.json()["detail"])
+
+    def test_credit_report_s3_download_integrity_and_seal_audit_bind_upload_version(self) -> None:
+        seeded = self._seed_completed_report_case()
+        storage = self._synthetic_s3_storage()
+        app.dependency_overrides[get_object_storage] = lambda: storage
+        content = b"%PDF-1.7\nsynthetic-version-bound-credit-report"
+        try:
+            with Stubber(storage.client) as stub, patch("backend.routers.credit_reports.render_credit_report_pdf", return_value=content):
+                stub.add_response("put_object", {"VersionId": "sealed-version"},
+                    {"Bucket": storage.bucket, "Key": ANY, "Body": content, "ContentType": "application/pdf"})
+                created = self.client.post("/api/v1/credit-reports", json={"case_id": seeded["case_id"]}, headers={"Authorization": "Bearer dev-approver"})
+                self.assertEqual(created.status_code, 201, created.text)
+                report = created.json()
+                self.assertEqual(report["object_version_id"], "sealed-version")
+                with database.SessionLocal() as session:
+                    key = session.get(CreditReportRecord, report["id"]).object_key
+                parameters = {"Bucket": storage.bucket, "Key": key, "VersionId": "sealed-version"}
+                for _ in range(2):
+                    stub.add_response("get_object", {"VersionId": "sealed-version", "Body": StreamingBody(io.BytesIO(content), len(content))}, parameters)
+                path = f"/api/v1/credit-reports/{report['id']}"
+                headers = {"Authorization": "Bearer dev-auditor"}
+                self.assertTrue(self.client.get(path + "/integrity", headers=headers).json()["valid"])
+                downloaded = self.client.get(path + "/download", headers=headers)
+                self.assertEqual(downloaded.status_code, 200)
+                self.assertEqual(downloaded.content, content)
+                self.assertEqual(downloaded.headers["x-object-version-id"], "sealed-version")
+                events = self.client.get(f"/api/v1/audit-events?aggregate_id={report['id']}", headers=headers).json()
+                self.assertEqual(events[0]["payload"]["object_version_id"], "sealed-version")
+                stub.add_client_error("get_object", service_error_code="NoSuchVersion", http_status_code=404, expected_params=parameters)
+                self.assertEqual(self.client.get(path + "/download", headers=headers).status_code, 409)
+                stub.assert_no_pending_responses()
+        finally:
+            storage.client.close()
+
+    def _assert_credit_report_race_cleanup_preserves_winner(self, conflict: bool) -> None:
+        seeded = self._seed_completed_report_case()
+        headers = {"Authorization": "Bearer dev-approver"}
+        payload = {"case_id": seeded["case_id"]}
+        created = self.client.post("/api/v1/credit-reports", json=payload, headers=headers).json()
+        path = f"/api/v1/credit-reports/{created['id']}/download"
+        original = self.client.get(path, headers=headers).content
+        with database.SessionLocal() as session:
+            from backend.repository import CreditReportRepository, ConcurrentUpdateError
+            winner = CreditReportRepository(session).get("tenant-demo-hengxin", created["id"])
+        with patch("backend.repository.CreditReportRepository.get_by_case_snapshot", return_value=None), \
+                patch("backend.repository.CreditReportRepository.create", **({"side_effect": ConcurrentUpdateError("synthetic version race")} if conflict else {"return_value": (winner, True)})):
+            result = self.client.post("/api/v1/credit-reports", json=payload, headers=headers)
+        self.assertEqual(result.status_code, 409 if conflict else 201, result.text)
+        after = self.client.get(path, headers=headers)
+        self.assertEqual(after.status_code, 200)
+        self.assertEqual(after.content, original)
+        from pathlib import Path
+        self.assertEqual(len(list(Path(self.temp_storage.name).rglob("*.pdf"))), 1)
+
+    def test_credit_report_idempotent_race_deletes_only_unused_attempt_object(self) -> None:
+        self._assert_credit_report_race_cleanup_preserves_winner(False)
+
+    def test_credit_report_failed_race_never_deletes_preexisting_sealed_pdf(self) -> None:
+        self._assert_credit_report_race_cleanup_preserves_winner(True)
+
+    def test_credit_report_success_never_refreshes_after_metadata_commit(self) -> None:
+        seeded = self._seed_completed_report_case()
+        headers = {"Authorization": "Bearer dev-approver"}
+        with patch("sqlalchemy.orm.Session.refresh", side_effect=RuntimeError("synthetic postcommit read failure")):
+            response = self.client.post("/api/v1/credit-reports", json={"case_id": seeded["case_id"]}, headers=headers)
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertIsNotNone(response.json()["created_at"])
+        self.assertEqual(self.client.get(f"/api/v1/credit-reports/{response.json()['id']}/download", headers=headers).status_code, 200)
 
     def test_credit_report_rejects_tampered_rating_input(self) -> None:
         seeded = self._seed_completed_report_case("CASE-TAMPERED-RATING-INPUT")
@@ -1426,6 +1505,58 @@ class ApiTest(unittest.TestCase):
         )
         self.assertEqual(stale.status_code, 409)
 
+    def test_approval_document_preview_is_scoped_read_only_and_not_authorization(self) -> None:
+        from backend.security import get_current_principal
+        created = self.client.post("/api/v1/approval-cases", json={"counterparty_id": self.counterparty["id"]}, headers=self.headers).json()
+        case_id = created["case_id"]
+        path = f"/api/v1/approval-cases/{case_id}/document-gate"
+        self.assertEqual(self.client.get(path, headers=self.headers).status_code, 409)
+        self.client.post(f"/api/v1/approval-cases/{case_id}/advance", json={"expected_row_version": created["row_version"], "payload": {"registered_name": self.counterparty["name"], "unified_social_credit_code": self.counterparty["credit_code"], "contact_name": "合成验收联系人"}}, headers=self.headers)
+        before = self.client.get(f"/api/v1/approval-cases/{case_id}", headers=self.headers).json()
+        audit_before = self.client.get(f"/api/v1/audit-events?aggregate_id={case_id}", headers=self.headers).json()
+        response = self.client.get(path, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        gate = response.json()["approval_gate"]
+        self.assertEqual(gate["case_id"], case_id)
+        self.assertEqual(gate["row_version"], before["row_version"])
+        self.assertFalse(gate["ready"])
+        self.assertFalse(gate["object_integrity_checked"])
+        self.assertFalse(gate["authorization_granted"])
+        self.assertIn("营业执照", gate["missing"])
+        self.assertEqual(self.client.get(f"/api/v1/approval-cases/{case_id}", headers=self.headers).json(), before)
+        self.assertEqual(self.client.get(f"/api/v1/audit-events?aggregate_id={case_id}", headers=self.headers).json(), audit_before)
+        self.assertEqual(self.client.get(path).status_code, 401)
+        for roles, permissions, tenant, party, expected in [
+            (("auditor",), {"approvals:view"}, before["tenant_id"], None, 403),
+            (("auditor",), {"approvals:view", "documents:view"}, "other-tenant", None, 404),
+            (("client",), {"approvals:view", "documents:view"}, before["tenant_id"], "other-party", 403),
+        ]:
+            principal = Principal(subject="scoped-test", name="scoped-test", roles=roles, permissions=frozenset(permissions), tenant_id=tenant, client_id="scoped-test", counterparty_id=party)
+            app.dependency_overrides[get_current_principal] = lambda p=principal: p
+            self.assertEqual(self.client.get(path).status_code, expected)
+        app.dependency_overrides.pop(get_current_principal, None)
+
+    def test_open_correction_blocks_old_verified_documents_in_preview_and_submit(self) -> None:
+        manager={"Authorization":"Bearer dev-manager"}
+        created=self.client.post("/api/v1/approval-cases",json={"counterparty_id":self.counterparty["id"]},headers=manager).json()
+        case_id=created["case_id"]
+        self.client.post(f"/api/v1/approval-cases/{case_id}/advance",json={"expected_row_version":created["row_version"],"payload":{"registered_name":self.counterparty["name"],"unified_social_credit_code":self.counterparty["credit_code"],"contact_name":"合成验收联系人"}},headers=manager)
+        for kind in ["营业执照","财务报表"]:
+            uploaded=self.client.post("/api/v1/documents",data={"counterparty_id":self.counterparty["id"],"case_id":case_id,"document_type":kind},files={"file":("synthetic.txt",b"Synthetic local test only", "text/plain")},headers=manager).json()
+            self._review_document(uploaded)
+        new_version=self.client.post("/api/v1/documents",data={"counterparty_id":self.counterparty["id"],"case_id":case_id,"document_type":"财务报表"},files={"file":("synthetic-new.txt",b"Synthetic incomplete replacement", "text/plain")},headers=manager).json()
+        self._review_document(new_version,"needs_supplement")
+        before=self.client.get(f"/api/v1/approval-cases/{case_id}",headers=manager).json()
+        self.assertTrue(before["data"]["_workflow"]["active_document_correction_ids"])
+        preview=self.client.get(f"/api/v1/approval-cases/{case_id}/document-gate",headers=manager).json()["approval_gate"]
+        self.assertFalse(preview["ready"])
+        self.assertIn("未完成的补件任务",preview["exceptions"])
+        submit=self.client.post(f"/api/v1/approval-cases/{case_id}/automate",json={"expected_row_version":before["row_version"]},headers=manager)
+        self.assertEqual(submit.status_code,422)
+        self.assertIn("未完成的补件任务",submit.json()["detail"])
+        after=self.client.get(f"/api/v1/approval-cases/{case_id}",headers=manager).json()
+        self.assertEqual(after,before)
+
     def test_credit_facility_lifecycle_transactions_reviews_and_alerts(self) -> None:
         manager = {"Authorization": "Bearer dev-manager"}
         approver = {"Authorization": "Bearer dev-approver"}
@@ -1438,6 +1569,7 @@ class ApiTest(unittest.TestCase):
             record.status = "处理中"
             record.completed_stages = ["registration", "document_upload", "supplement", "approval_submit", "model_selection", "scoring", "credit_proposal"]
             record.case_data = {
+                "approval_submit": {"requested_limit": 100000, "requested_term_days": 30},
                 "scoring": {"rating": "A"},
                 "credit_proposal": {"suggested_limit": 100000, "suggested_payment_term_days": 30, "access_strategy": "准入", "monitoring_frequency": "月度"},
             }
@@ -1606,6 +1738,7 @@ class ApiTest(unittest.TestCase):
             record.status = "处理中"
             record.completed_stages = ["registration", "document_upload", "supplement", "approval_submit", "model_selection", "scoring", "credit_proposal"]
             record.case_data = {
+                "approval_submit": {"requested_limit": 100000, "requested_term_days": 30},
                 "scoring": {"rating": "A"},
                 "credit_proposal": {"suggested_limit": 100000, "suggested_payment_term_days": 30, "access_strategy": "准入", "monitoring_frequency": "月度"},
             }
@@ -1775,6 +1908,7 @@ class ApiTest(unittest.TestCase):
             record.status = "处理中"
             record.completed_stages = ["registration", "document_upload", "supplement", "approval_submit", "model_selection", "scoring", "credit_proposal"]
             record.case_data = {
+                "approval_submit": {"requested_limit": 120000, "requested_term_days": 45},
                 "_workflow": renewal_workflow,
                 "scoring": {"rating": "A"},
                 "credit_proposal": {"suggested_limit": 100000, "suggested_payment_term_days": 45, "access_strategy": "准入", "monitoring_frequency": "月度"},
@@ -1859,9 +1993,18 @@ class ApiTest(unittest.TestCase):
             headers=risk,
         )
         self.assertEqual(cancelled_extension_request.status_code, 201, cancelled_extension_request.text)
+        stale_completion = self.client.post(
+            f"/api/v1/credit-facilities/{successor['id']}/control-conditions/{first_condition['id']}/complete",
+            json={"expected_row_version": first_condition["row_version"], "conclusion": "使用申请延期前的旧版本不应覆盖新申请"},
+            headers=risk,
+        )
+        self.assertEqual(stale_completion.status_code, 409, stale_completion.text)
+        current_condition = next(item for item in self.client.get(
+            f"/api/v1/credit-facilities/{successor['id']}", headers=risk).json()["control_conditions"] if item["id"] == first_condition["id"])
+        self.assertEqual(current_condition["row_version"], first_condition["row_version"] + 1)
         completed_condition = self.client.post(
             f"/api/v1/credit-facilities/{successor['id']}/control-conditions/{first_condition['id']}/complete",
-            json={"expected_row_version": first_condition["row_version"], "conclusion": "已核验最新风险台账并落实月度监控安排"},
+            json={"expected_row_version": current_condition["row_version"], "conclusion": "已核验最新风险台账并落实月度监控安排"},
             headers=risk,
         )
         self.assertEqual(completed_condition.status_code, 200, completed_condition.text)
@@ -1914,6 +2057,8 @@ class ApiTest(unittest.TestCase):
         )
         self.assertEqual(extension_request.status_code, 201, extension_request.text)
         extension = extension_request.json()
+        overdue_condition = next(item for item in self.client.get(
+            f"/api/v1/credit-facilities/{successor['id']}", headers=risk).json()["control_conditions"] if item["id"] == pending_condition["id"])
         duplicate_extension = self.client.post(
             f"/api/v1/credit-facilities/{successor['id']}/control-conditions/{pending_condition['id']}/extensions",
             json={"expected_condition_version": overdue_condition["row_version"], "extension_days": 30, "reason": "重复提交同一控制条件延期申请用于测试幂等门禁"},
@@ -1933,6 +2078,8 @@ class ApiTest(unittest.TestCase):
         )
         self.assertEqual(rejected_extension.status_code, 200, rejected_extension.text)
         self.assertEqual(rejected_extension.json()["extension"]["status"], "rejected")
+        self.assertEqual(rejected_extension.json()["condition"]["row_version"], overdue_condition["row_version"] + 1)
+        overdue_condition = rejected_extension.json()["condition"]
         replacement_request = self.client.post(
             f"/api/v1/credit-facilities/{successor['id']}/control-conditions/{pending_condition['id']}/extensions",
             json={"expected_condition_version": overdue_condition["row_version"], "extension_days": 30, "reason": "已补充第三方正式排期及当前阶段核验记录，再次申请延期"},
@@ -1940,6 +2087,8 @@ class ApiTest(unittest.TestCase):
         )
         self.assertEqual(replacement_request.status_code, 201, replacement_request.text)
         extension = replacement_request.json()
+        overdue_condition = next(item for item in self.client.get(
+            f"/api/v1/credit-facilities/{successor['id']}", headers=risk).json()["control_conditions"] if item["id"] == pending_condition["id"])
         extension_review = self.client.post(
             f"/api/v1/credit-facilities/{successor['id']}/control-conditions/{pending_condition['id']}/extensions/{extension['id']}/review",
             json={"expected_extension_version": extension["row_version"], "expected_condition_version": overdue_condition["row_version"], "decision": "approve", "comment": "已核验第三方排期和阶段证据，同意一次性延期"},
@@ -1997,9 +2146,8 @@ class ApiTest(unittest.TestCase):
         self.assertIn("facility_renewal_initiated", [item["event_type"] for item in source_audit])
         self.assertIn("credit_facility_superseded", [item["event_type"] for item in source_audit])
 
-    def test_renewal_document_carryover_separates_reusable_and_refresh_required_materials(self) -> None:
+    def _prepare_renewal_document_carryover(self) -> tuple[dict, str, str]:
         manager = {"Authorization": "Bearer dev-manager"}
-        risk = {"Authorization": "Bearer dev-risk"}
         source_case_id = "CASE-RENEWAL-DOCUMENT-SOURCE"
         renewal_case_id = "CASE-RENEWAL-DOCUMENT-TARGET"
         with database.SessionLocal() as session:
@@ -2048,6 +2196,13 @@ class ApiTest(unittest.TestCase):
             stale_articles = session.get(DocumentRecord, source_documents["公司章程"]["id"])
             stale_articles.reviewed_at = datetime.now(timezone.utc) - timedelta(days=400)
             session.commit()
+
+        return source_documents, source_case_id, renewal_case_id
+
+    def test_renewal_document_carryover_separates_reusable_and_refresh_required_materials(self) -> None:
+        manager = {"Authorization": "Bearer dev-manager"}
+        risk = {"Authorization": "Bearer dev-risk"}
+        source_documents, source_case_id, renewal_case_id = self._prepare_renewal_document_carryover()
 
         assessment = self.client.get(
             f"/api/v1/documents/renewal-carryover?case_id={renewal_case_id}&template_key=general",
@@ -2139,6 +2294,88 @@ class ApiTest(unittest.TestCase):
         self.assertEqual([item["event_type"] for item in carried_audit], ["renewal_document_carried_over"])
         self.assertIn("document_reused_for_renewal", [item["event_type"] for item in source_audit])
 
+    def _assert_versioned_document_carryover(self, fail_after_commit: bool) -> None:
+        from backend.routers import documents as routes
+        source_documents, _, case_id = self._prepare_renewal_document_carryover()
+        source = source_documents["营业执照"]
+        content = LocalObjectStorage(self.temp_storage.name).get(source["object_key"])
+        with database.SessionLocal() as session:
+            session.get(DocumentRecord, source["id"]).object_version_id = "source-version"
+            session.commit()
+        storage = self._synthetic_s3_storage()
+        app.dependency_overrides[get_object_storage] = lambda: storage
+        original_assess = routes.assess_renewal_document_carryover
+        calls = 0
+
+        def assess(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if fail_after_commit and calls == 2:
+                raise RuntimeError("synthetic postcommit refresh failed")
+            return original_assess(*args, **kwargs)
+
+        try:
+            with Stubber(storage.client) as stub, patch.object(routes, "assess_renewal_document_carryover", side_effect=assess):
+                stub.add_response("get_object", {"VersionId": "source-version", "Body": StreamingBody(io.BytesIO(content), len(content))},
+                                  {"Bucket": storage.bucket, "Key": source["object_key"], "VersionId": "source-version"})
+                stub.add_response("put_object", {"VersionId": "copied-version"},
+                                  {"Bucket": storage.bucket, "Key": ANY, "Body": content, "ContentType": source["content_type"]})
+                command = {"case_id": case_id, "template_key": "general", "expected_case_row_version": 1}
+                if fail_after_commit:
+                    with self.assertRaisesRegex(RuntimeError, "synthetic postcommit refresh failed"):
+                        self.client.post("/api/v1/documents/renewal-carryover", json=command, headers={"Authorization": "Bearer dev-manager"})
+                else:
+                    result = self.client.post("/api/v1/documents/renewal-carryover", json=command, headers={"Authorization": "Bearer dev-manager"})
+                    self.assertEqual(result.status_code, 200, result.text)
+                    self.assertEqual(result.json()["carried_documents"][0]["object_version_id"], "copied-version")
+                # No DeleteObject is expected after a successful metadata commit,
+                # including when the subsequent assessment response fails.
+                stub.assert_no_pending_responses()
+            with database.SessionLocal() as session:
+                copied = session.scalar(select(DocumentRecord).where(DocumentRecord.case_id == case_id))
+                self.assertIsNotNone(copied)
+                self.assertEqual(copied.object_version_id, "copied-version")
+                event = session.scalar(select(AuditEventRecord).where(AuditEventRecord.aggregate_id == copied.id))
+                self.assertEqual(event.payload["object_version_id"], "copied-version")
+                self.assertEqual(event.payload["source_object_version_id"], "source-version")
+        finally:
+            storage.client.close()
+
+    def test_renewal_carryover_reads_source_version_and_persists_new_upload_version(self) -> None:
+        self._assert_versioned_document_carryover(False)
+
+    def test_renewal_carryover_refresh_failure_preserves_committed_versioned_object(self) -> None:
+        self._assert_versioned_document_carryover(True)
+
+    def test_renewal_carryover_denied_version_cleanup_is_not_retried(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from backend.routers import documents as routes
+        from backend.storage import ObjectStorageUnavailableError
+        source_documents, source_case_id, case_id = self._prepare_renewal_document_carryover()
+        source = {**source_documents["营业执照"], "object_version_id": "source-version"}
+        content = LocalObjectStorage(self.temp_storage.name).get(source["object_key"])
+        storage = Mock()
+        storage.get.return_value = content
+        storage.put.return_value = "unused-copy-version"
+        storage.delete.side_effect = ObjectStorageUnavailableError()
+        repository = Mock()
+        # A concurrent winner already owns the metadata. Only our unused copy
+        # may be deleted, with its actual upload version, once.
+        repository.carry_over.return_value = {"created_ids": [], "documents": [], "idempotent": True}
+        assessment = {"items": [{"action": "reusable", "source_document": source}]}
+        case = {"row_version": 1, "status": "处理中", "current_stage": "document_upload", "counterparty_id": source["counterparty_id"]}
+        principal = SimpleNamespace(tenant_id=source["tenant_id"], subject="synthetic-actor", name="合成操作员")
+        request = routes.RenewalDocumentCarryoverRequest(case_id=case_id, template_key="general", expected_case_row_version=1)
+        with patch.object(routes, "_renewal_document_context", return_value=(case, source_case_id)), \
+                patch.object(routes, "assess_renewal_document_carryover", return_value=assessment):
+            with self.assertRaises(ObjectStorageUnavailableError):
+                routes.carry_over_renewal_documents(request, principal=principal, approval_repository=Mock(),
+                                                   repository=repository, storage=storage)
+        storage.get.assert_called_once_with(source["object_key"], version_id="source-version")
+        self.assertEqual(storage.delete.call_count, 1)
+        self.assertEqual(storage.delete.call_args.kwargs, {"version_id": "unused-copy-version"})
+
     def test_committee_authority_signoff_routes_roles_and_blocks_duplicate_signer(self) -> None:
         manager = {"Authorization": "Bearer dev-manager"}
         risk = {"Authorization": "Bearer dev-risk"}
@@ -2151,6 +2388,7 @@ class ApiTest(unittest.TestCase):
             record.status = "处理中"
             record.completed_stages = ["registration", "document_upload", "supplement", "approval_submit", "model_selection", "scoring", "credit_proposal"]
             record.case_data = {
+                "approval_submit": {"requested_limit": 25_000_000, "requested_term_days": 30},
                 "scoring": {"rating": "A"},
                 "credit_proposal": {"suggested_limit": 25_000_000, "suggested_payment_term_days": 30, "access_strategy": "准入"},
             }
@@ -3733,7 +3971,7 @@ class ApiTest(unittest.TestCase):
             record.current_stage = "final_strategy"
             record.status = "处理中"
             record.completed_stages = ["registration", "document_upload", "supplement", "approval_submit", "model_selection", "scoring", "credit_proposal"]
-            record.case_data = {"scoring": {"rating": "A"}, "credit_proposal": {"suggested_limit": 100000, "suggested_payment_term_days": 30, "access_strategy": "准入"}}
+            record.case_data = {"approval_submit": {"requested_limit": 100000, "requested_term_days": 30}, "scoring": {"rating": "A"}, "credit_proposal": {"suggested_limit": 100000, "suggested_payment_term_days": 30, "access_strategy": "准入"}}
             session.commit()
             session.refresh(record)
         authorized = self._approve_current_authority(created["case_id"])
@@ -3777,6 +4015,68 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(other_source.status_code, 201)
         self.assertFalse(other_source.json()["idempotent"])
         self.assertEqual(len(self.client.get("/api/v1/credit-facilities/risk-events", headers=client).json()), 2)
+
+        collision_first = self.client.post(
+            f"/api/v1/credit-facilities/{facility['id']}/risk-events",
+            json={**event_payload, "source": "source:part", "external_event_id": "event-1"}, headers=manager,
+        )
+        collision_second = self.client.post(
+            f"/api/v1/credit-facilities/{facility['id']}/risk-events",
+            json={**event_payload, "source": "source", "external_event_id": "part:event-1"}, headers=manager,
+        )
+        self.assertEqual(collision_first.status_code, 201, collision_first.text)
+        self.assertEqual(collision_second.status_code, 201, collision_second.text)
+        self.assertNotEqual(collision_first.json()["alert"]["id"], collision_second.json()["alert"]["id"])
+        for response in (collision_first, collision_second):
+            self.assertEqual(response.json()["risk_event"]["linked_alert_id"], response.json()["alert"]["id"])
+        collision_retry = self.client.post(
+            f"/api/v1/credit-facilities/{facility['id']}/risk-events",
+            json={**event_payload, "source": "source:part", "external_event_id": "event-1"}, headers=manager,
+        )
+        self.assertTrue(collision_retry.json()["idempotent"])
+        self.assertEqual(collision_retry.json()["alert"]["id"], collision_first.json()["alert"]["id"])
+
+        diagnostic_url = "/api/v1/credit-facilities/risk-events/shared-alerts"
+        self.assertEqual(self.client.get(diagnostic_url, headers=client).status_code, 403)
+        self.assertEqual(self.client.get(diagnostic_url, headers=manager).status_code, 403)
+        mixed_principal = Principal(subject="mixed", name="mixed", roles=("client", "auditor"), permissions=frozenset({"audit:view"}), tenant_id="tenant-a", client_id="mixed")
+        with self.assertRaises(HTTPException) as mixed_denial:
+            shared_risk_event_alerts(repository=None, principal=mixed_principal)
+        self.assertEqual(mixed_denial.exception.status_code, 403)
+        self.assertEqual(self.client.get(diagnostic_url, headers=risk).json()["items"], [])
+        with database.SessionLocal() as session:
+            record = session.get(RiskEventRecord, collision_second.json()["risk_event"]["id"])
+            original_alert = record.linked_alert_id
+            record.linked_alert_id = collision_first.json()["alert"]["id"]
+            other_record = session.get(RiskEventRecord, other_source.json()["risk_event"]["id"])
+            other_original_alert = other_record.linked_alert_id
+            other_record.linked_alert_id = alert["id"]
+            session.commit()
+            assert CreditFacilityRepository(session).shared_risk_event_alerts("other-tenant")["items"] == []
+            limited = CreditFacilityRepository(session).shared_risk_event_alerts(record.tenant_id, limit=1)
+            assert len(limited["items"]) == 1 and limited["truncated"]
+            next_page = CreditFacilityRepository(session).shared_risk_event_alerts(record.tenant_id, limit=1, after=limited["next_cursor"])
+            assert len(next_page["items"]) == 1 and not next_page["truncated"]
+            assert next_page["items"][0]["alert_id"] != limited["items"][0]["alert_id"]
+            assert next_page["next_cursor"] is None
+            assert CreditFacilityRepository(session).shared_risk_event_alerts("other-tenant", after=limited["next_cursor"])["items"] == []
+        diagnostic = self.client.get(diagnostic_url, headers=risk)
+        self.assertEqual(diagnostic.status_code, 200)
+        self.assertEqual({item["alert_id"] for item in diagnostic.json()["items"]}, {collision_first.json()["alert"]["id"], alert["id"]})
+        self.assertTrue(all(item["event_count"] == 2 for item in diagnostic.json()["items"]))
+        self.assertFalse(diagnostic.json()["truncated"])
+        self.assertIsNone(diagnostic.json()["next_cursor"])
+        first_alert_id = diagnostic.json()["items"][0]["alert_id"]
+        after_response = self.client.get(diagnostic_url, params={"after": first_alert_id}, headers=risk)
+        self.assertEqual(after_response.status_code, 200)
+        self.assertEqual(len(after_response.json()["items"]), 1)
+        self.assertNotEqual(after_response.json()["items"][0]["alert_id"], first_alert_id)
+        self.assertEqual(self.client.get(diagnostic_url, params={"after": "x" * 37}, headers=risk).status_code, 422)
+        with database.SessionLocal() as session:
+            record = session.get(RiskEventRecord, collision_second.json()["risk_event"]["id"])
+            record.linked_alert_id = original_alert
+            session.get(RiskEventRecord, other_source.json()["risk_event"]["id"]).linked_alert_id = other_original_alert
+            session.commit()
 
         forbidden_control = self.client.post(
             f"/api/v1/credit-facilities/alerts/{alert['id']}/dispose",
@@ -5897,6 +6197,319 @@ class ApiTest(unittest.TestCase):
         )
         self.assertEqual(unsupported_type.status_code, 422)
 
+    def test_document_download_persists_identity_and_response_audit_without_business_changes(self) -> None:
+        headers = {"Authorization": "Bearer dev-client"}
+        auditor = {"Authorization": "Bearer dev-risk"}
+        content = b"%PDF-1.7\nprivate-download-audit-content"
+        uploaded = self.client.post("/api/v1/documents", headers=headers,
+            data={"counterparty_id": self.counterparty["id"], "document_type": "营业执照"},
+            files={"file": ("private-original-name.pdf", content, "application/pdf")})
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+        document = uploaded.json()
+        me = self.client.get("/api/v1/auth/me", headers=headers).json()
+        audit_path = f"/api/v1/audit-events?aggregate_id={document['id']}"
+        before = self.client.get(audit_path, headers=auditor).json()
+        responses = [self.client.get(f"/api/v1/documents/{document['id']}/download", headers=headers) for _ in range(2)]
+        events = self.client.get(audit_path, headers=auditor).json()
+        self.assertEqual(len(before), 1)
+        self.assertEqual(events[:len(before)], before)
+        self.assertEqual(len(events), len(before) + 2)
+        previous_hash = before[-1]["event_hash"]
+        for response, event in zip(responses, events[len(before):]):
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.content, content)
+            self.assertEqual(response.headers["x-download-audit-id"], event["id"])
+            self.assertEqual(response.headers["x-download-audit-hash"], event["event_hash"])
+            self.assertEqual(response.headers["cache-control"], "private, no-store")
+            self.assertEqual(event["event_type"], "document_download_prepared")
+            self.assertEqual(event["actor"], me["subject"])
+            self.assertEqual(event["previous_hash"], previous_hash)
+            self.assertEqual(event["payload"], {
+                "tenant_id": me["tenant_id"], "client_id": me["client_id"], "subject": me["subject"],
+                "document_id": document["id"], "counterparty_id": document["counterparty_id"],
+                "case_id": document["case_id"], "document_row_version": document["row_version"],
+                "sha256": document["sha256"], "size_bytes": len(content),
+                "object_version_id": document["object_version_id"],
+            })
+            self.assertEqual(event["event_hash"], audit_event_hash(event_id=event["id"], **{
+                key: event[key] for key in ("tenant_id", "scope_type", "aggregate_type", "aggregate_id", "event_type", "actor", "payload", "previous_hash")}))
+            previous_hash = event["event_hash"]
+        self.assertNotEqual(responses[0].headers["x-download-audit-id"], responses[1].headers["x-download-audit-id"])
+        current = self.client.get("/api/v1/documents", headers=headers).json()
+        self.assertEqual(current, [document])
+        other = self.headers
+        self.assertEqual(self.client.get(audit_path, headers=other).json(), [])
+
+    def test_document_download_denials_do_not_append_prepared_audit(self) -> None:
+        content = b"%PDF-1.7\nrestricted-document"
+        auditor = {"Authorization": "Bearer dev-risk"}
+        uploaded = self.client.post("/api/v1/documents", headers={"Authorization": "Bearer dev-manager"},
+            data={"counterparty_id": "cp_supplier_mid_001", "document_type": "营业执照"},
+            files={"file": ("restricted.pdf", content, "application/pdf")})
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+        document = uploaded.json()
+        audit_path = f"/api/v1/audit-events?aggregate_id={document['id']}"
+        before = self.client.get(audit_path, headers=auditor).json()
+        for token, status in ((None, 401), ("dev-client", 403), ("dev-admin", 404), ("dev-model-admin", 403)):
+            response = self.client.get(f"/api/v1/documents/{document['id']}/download",
+                headers={"Authorization": "Bearer " + token} if token else {})
+            self.assertEqual(response.status_code, status, response.text)
+            self.assertNotIn(content, response.content)
+            self.assertNotIn("x-download-audit-id", response.headers)
+        self.assertEqual(self.client.get(audit_path, headers=auditor).json(), before)
+
+    def test_document_download_audit_failure_rolls_back_and_blocks_content(self) -> None:
+        content = b"%PDF-1.7\naudit-fail-closed-document"
+        uploaded = self.client.post("/api/v1/documents", headers=self.headers,
+            data={"counterparty_id": self.counterparty["id"], "document_type": "营业执照"},
+            files={"file": ("secret.pdf", content, "application/pdf")})
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+        document = uploaded.json()
+        audit_path = f"/api/v1/audit-events?aggregate_id={document['id']}"
+        before = self.client.get(audit_path, headers=self.headers).json()
+        for target in ("backend.repository.AuditRepository.append", "sqlalchemy.orm.Session.commit"):
+            with self.subTest(target=target), patch(target, side_effect=SQLAlchemyError("private-database-credentials")):
+                response = self.client.get(f"/api/v1/documents/{document['id']}/download", headers=self.headers)
+            self.assertEqual(response.status_code, 503, response.text)
+            self.assertEqual(response.json()["detail"], "下载审计暂时不可用，请稍后重试")
+            self.assertNotIn(content, response.content)
+            self.assertNotIn("private-database-credentials", response.text)
+            for header in ("x-content-sha256", "x-download-audit-id", "x-download-audit-hash", "content-disposition"):
+                self.assertNotIn(header, response.headers)
+            self.assertEqual(self.client.get(audit_path, headers=self.headers).json(), before)
+        self.assertEqual(self.client.get("/api/v1/documents", headers=self.headers).json(), [document])
+
+    def test_document_download_rejects_metadata_changed_during_storage_read(self) -> None:
+        content = b"%PDF-1.7\nconcurrent-metadata"
+        uploaded = self.client.post("/api/v1/documents", headers=self.headers,
+            data={"counterparty_id": self.counterparty["id"], "document_type": "营业执照"},
+            files={"file": ("concurrent.pdf", content, "application/pdf")})
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+        document = uploaded.json()
+        audit_path = f"/api/v1/audit-events?aggregate_id={document['id']}"
+        before = self.client.get(audit_path, headers=self.headers).json()
+        def changed_read(key):
+            with database.SessionLocal() as session:
+                record = session.get(DocumentRecord, document["id"])
+                record.case_id = "synthetic-changed-case"
+                session.commit()
+            return content
+        with patch.object(LocalObjectStorage, "get", side_effect=changed_read):
+            response = self.client.get(f"/api/v1/documents/{document['id']}/download", headers=self.headers)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertNotIn(content, response.content)
+        self.assertNotIn("x-download-audit-id", response.headers)
+        self.assertEqual(self.client.get(audit_path, headers=self.headers).json(), before)
+
+    def test_document_download_rejects_missing_or_corrupt_restored_object(self) -> None:
+        headers = {"Authorization": "Bearer dev-client"}
+        original = b"%PDF-1.7\nsynthetic-restore-evidence"
+        uploaded = self.client.post("/api/v1/documents", headers=headers,
+            data={"counterparty_id": self.counterparty["id"], "document_type": "营业执照"},
+            files={"file": ("restore-evidence.pdf", original, "application/pdf")})
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+        document = uploaded.json()
+        with database.SessionLocal() as session:
+            key = session.get(DocumentRecord, document["id"]).object_key
+        storage = LocalObjectStorage(self.temp_storage.name)
+        path = f"/api/v1/documents/{document['id']}/download"
+        audit_path = f"/api/v1/audit-events?aggregate_id={document['id']}"
+        auditor = {"Authorization": "Bearer dev-risk"}
+        before = self.client.get(audit_path, headers=auditor).json()
+        storage.delete(key)
+        self.assertEqual(self.client.get(path, headers=headers).status_code, 404)
+        for damaged in (original[:-1], b"x" * len(original)):
+            with self.subTest(size=len(damaged)):
+                storage.put(key, damaged, "application/pdf")
+                response = self.client.get(path, headers=headers)
+                self.assertEqual(response.status_code, 409)
+                self.assertNotIn("x-content-sha256", response.headers)
+                self.assertNotIn("x-download-audit-id", response.headers)
+                self.assertNotIn(damaged, response.content)
+        self.assertEqual(self.client.get(audit_path, headers=auditor).json(), before)
+        storage.put(key, original, "application/pdf")
+        recovered = self.client.get(path, headers=headers)
+        self.assertEqual(recovered.status_code, 200)
+        self.assertEqual(recovered.content, original)
+        self.assertEqual(recovered.headers["x-content-sha256"], hashlib.sha256(original).hexdigest())
+        with database.SessionLocal() as session:
+            record = session.get(DocumentRecord, document["id"])
+            self.assertEqual(record.sha256, document["sha256"])
+            self.assertEqual(record.row_version, document["row_version"])
+
+    def _synthetic_s3_storage(self) -> S3ObjectStorage:
+        # SDK requests are intercepted by Stubber, never sent to this address.
+        with patch.dict("os.environ", {
+            "S3_BUCKET": "synthetic-private-bucket", "S3_REGION": "us-east-1",
+            "S3_ENDPOINT_URL": "https://storage.invalid",
+            "S3_ACCESS_KEY_ID": "synthetic-key", "S3_SECRET_ACCESS_KEY": "synthetic-secret",
+        }):
+            return S3ObjectStorage()
+
+    def test_document_s3_download_distinguishes_missing_corrupt_and_unavailable_objects(self) -> None:
+        headers = {"Authorization": "Bearer dev-client"}
+        original = b"%PDF-1.7\nsynthetic-s3-document"
+        uploaded = self.client.post("/api/v1/documents", headers=headers,
+            data={"counterparty_id": self.counterparty["id"], "document_type": "营业执照"},
+            files={"file": ("s3-evidence.pdf", original, "application/pdf")})
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+        document = uploaded.json()
+        path = f"/api/v1/documents/{document['id']}/download"
+        storage = self._synthetic_s3_storage()
+        app.dependency_overrides[get_object_storage] = lambda: storage
+        parameters = {"Bucket": storage.bucket, "Key": document["object_key"]}
+        audit_path = f"/api/v1/audit-events?aggregate_id={document['id']}"
+        auditor = {"Authorization": "Bearer dev-risk"}
+        before = self.client.get(audit_path, headers=auditor).json()
+        try:
+            with Stubber(storage.client) as stubber:
+                for code, status, expected_status in (
+                    ("NoSuchKey", 404, 404), ("NotFound", 404, 503), ("404", 404, 503),
+                    ("AccessDenied", 403, 503), ("NoSuchBucket", 404, 503), ("SlowDown", 503, 503),
+                ):
+                    with self.subTest(code=code):
+                        stubber.add_client_error("get_object", service_error_code=code,
+                            service_message="private-storage-host-and-credentials", http_status_code=status, expected_params=parameters)
+                        response = self.client.get(path, headers=headers)
+                        self.assertEqual(response.status_code, expected_status, response.text)
+                        self.assertNotIn("x-content-sha256", response.headers)
+                        self.assertNotIn("x-download-audit-id", response.headers)
+                        self.assertEqual(self.client.get(audit_path, headers=auditor).json(), before)
+                        for private in (storage.bucket, document["object_key"], "private-storage", "storage.invalid"):
+                            self.assertNotIn(private, response.text)
+                        if expected_status == 503:
+                            self.assertEqual(response.json()["reason_code"], "object_storage_unavailable")
+                for content, status in ((original[:-1], 409), (b"x" * len(original), 409), (original, 200)):
+                    with self.subTest(content_length=len(content), expected_status=status):
+                        raw = io.BytesIO(content)
+                        stubber.add_response("get_object", {"Body": StreamingBody(raw, len(content))}, parameters)
+                        # Authentication must run before any object-store request.
+                        self.assertEqual(self.client.get(path).status_code, 401)
+                        response = self.client.get(path, headers=headers)
+                        self.assertEqual(response.status_code, status, response.text)
+                        self.assertTrue(raw.closed)
+                        if status == 200:
+                            self.assertEqual(response.content, original)
+                            self.assertEqual(response.headers["x-content-sha256"], document["sha256"])
+                        else:
+                            self.assertNotIn("x-content-sha256", response.headers)
+                            self.assertEqual(self.client.get(audit_path, headers=auditor).json(), before)
+                stubber.assert_no_pending_responses()
+            with database.SessionLocal() as session:
+                record = session.get(DocumentRecord, document["id"])
+                self.assertEqual(record.sha256, document["sha256"])
+                self.assertEqual(record.row_version, document["row_version"])
+                self.assertEqual(record.review_status, "pending_review")
+        finally:
+            storage.client.close()
+
+    def test_document_s3_failed_upload_does_not_create_metadata(self) -> None:
+        headers = {"Authorization": "Bearer dev-client"}
+        storage = self._synthetic_s3_storage()
+        app.dependency_overrides[get_object_storage] = lambda: storage
+        content = b"%PDF-1.7\nsynthetic-s3-upload"
+        try:
+            with Stubber(storage.client) as stubber:
+                stubber.add_client_error("put_object", service_error_code="AccessDenied",
+                    service_message="private-sdk-access-details", http_status_code=403,
+                    expected_params={"Bucket": storage.bucket, "Key": ANY, "Body": content, "ContentType": "application/pdf"})
+                response = self.client.post("/api/v1/documents", headers=headers,
+                    data={"counterparty_id": self.counterparty["id"], "document_type": "营业执照"},
+                    files={"file": ("s3-upload.pdf", content, "application/pdf")})
+                self.assertEqual(response.status_code, 503, response.text)
+                self.assertEqual(response.json()["reason_code"], "object_storage_unavailable")
+                self.assertNotIn("private-sdk", response.text)
+                stubber.assert_no_pending_responses()
+            self.assertEqual(self.client.get("/api/v1/documents", headers=headers).json(), [])
+        finally:
+            storage.client.close()
+
+    def test_s3_upload_pins_version_for_download_review_and_audit(self) -> None:
+        storage = self._synthetic_s3_storage()
+        app.dependency_overrides[get_object_storage] = lambda: storage
+        content = b"%PDF-1.7\nversion-bound-business-document"
+        version = "original-upload-version"
+        try:
+            with Stubber(storage.client) as stubber:
+                stubber.add_response("put_object", {"VersionId": version},
+                    {"Bucket": storage.bucket, "Key": ANY, "Body": content, "ContentType": "application/pdf"})
+                uploaded = self.client.post("/api/v1/documents", headers={"Authorization": "Bearer dev-client"},
+                    data={"counterparty_id": self.counterparty["id"], "document_type": "营业执照"},
+                    files={"file": ("versioned.pdf", content, "application/pdf")})
+                self.assertEqual(uploaded.status_code, 201, uploaded.text)
+                document = uploaded.json()
+                self.assertEqual(document["object_version_id"], version)
+                parameters = {"Bucket": storage.bucket, "Key": document["object_key"], "VersionId": version}
+                for _ in range(2):
+                    stubber.add_response("get_object", {"VersionId": version, "Body": StreamingBody(io.BytesIO(content), len(content))}, parameters)
+                downloaded = self.client.get(f"/api/v1/documents/{document['id']}/download", headers={"Authorization": "Bearer dev-client"})
+                self.assertEqual(downloaded.status_code, 200, downloaded.text)
+                self.assertEqual(downloaded.content, content)
+                self.assertEqual(downloaded.headers["x-object-version-id"], version)
+                reviewed = self._review_document(document)
+                self.assertEqual(reviewed["object_version_id"], version)
+                events = self.client.get(f"/api/v1/audit-events?aggregate_id={document['id']}", headers={"Authorization": "Bearer dev-risk"}).json()
+                self.assertEqual([item["event_type"] for item in events], ["document_uploaded", "document_download_prepared", "document_reviewed"])
+                self.assertTrue(all(item["payload"]["object_version_id"] == version for item in events))
+                # A missing pinned version never falls back to the latest one.
+                stubber.add_client_error("get_object", service_error_code="NoSuchVersion", http_status_code=404, expected_params=parameters)
+                missing = self.client.get(f"/api/v1/documents/{document['id']}/download", headers={"Authorization": "Bearer dev-client"})
+                self.assertEqual(missing.status_code, 404)
+                self.assertNotIn("x-object-version-id", missing.headers)
+                self.assertEqual(self.client.get(f"/api/v1/audit-events?aggregate_id={document['id']}", headers={"Authorization": "Bearer dev-risk"}).json(), events)
+                stubber.assert_no_pending_responses()
+        finally: storage.client.close()
+
+    def test_failed_document_metadata_cleanup_deletes_only_uploaded_s3_version(self) -> None:
+        storage = self._synthetic_s3_storage()
+        app.dependency_overrides[get_object_storage] = lambda: storage
+        content = b"%PDF-1.7\nfailed-metadata-version"
+        try:
+            with Stubber(storage.client) as stubber:
+                stubber.add_response("put_object", {"VersionId": "created-version"},
+                    {"Bucket": storage.bucket, "Key": ANY, "Body": content, "ContentType": "application/pdf"})
+                stubber.add_response("delete_object", {"VersionId": "created-version"},
+                    {"Bucket": storage.bucket, "Key": ANY, "VersionId": "created-version"})
+                with patch("backend.repository.DocumentRepository.create", side_effect=ValueError("synthetic metadata refused")):
+                    response = self.client.post("/api/v1/documents", headers={"Authorization": "Bearer dev-client"},
+                        data={"counterparty_id": self.counterparty["id"], "document_type": "营业执照"},
+                        files={"file": ("failed.pdf", content, "application/pdf")})
+                self.assertEqual(response.status_code, 422)
+                self.assertEqual(self.client.get("/api/v1/documents", headers={"Authorization": "Bearer dev-client"}).json(), [])
+                stubber.assert_no_pending_responses()
+        finally: storage.client.close()
+
+    def test_document_s3_unavailable_review_does_not_approve_or_change_metadata(self) -> None:
+        from backend.document_policy import DOCUMENT_REVIEW_CHECKS
+
+        uploaded = self.client.post("/api/v1/documents", headers={"Authorization": "Bearer dev-client"},
+            data={"counterparty_id": self.counterparty["id"], "document_type": "营业执照"},
+            files={"file": ("s3-review.pdf", b"%PDF-1.7\nsynthetic-s3-review", "application/pdf")})
+        self.assertEqual(uploaded.status_code, 201, uploaded.text)
+        document = uploaded.json()
+        risk = {"Authorization": "Bearer dev-risk"}
+        audit_path = f"/api/v1/audit-events?aggregate_id={document['id']}"
+        before = self.client.get(audit_path, headers=risk).json()
+        storage = self._synthetic_s3_storage()
+        app.dependency_overrides[get_object_storage] = lambda: storage
+        try:
+            with Stubber(storage.client) as stubber:
+                stubber.add_client_error("get_object", service_error_code="AccessDenied", http_status_code=403,
+                    expected_params={"Bucket": storage.bucket, "Key": document["object_key"]})
+                response = self.client.post(f"/api/v1/documents/{document['id']}/review", headers=risk,
+                    json={"decision": "verify", "comment": "合成S3故障核验", "expected_row_version": document["row_version"],
+                          "checks": [{"key": item["key"], "label": item["label"], "status": "pass", "note": ""} for item in DOCUMENT_REVIEW_CHECKS]})
+                self.assertEqual(response.status_code, 503, response.text)
+                stubber.assert_no_pending_responses()
+            with database.SessionLocal() as session:
+                record = session.get(DocumentRecord, document["id"])
+                self.assertEqual(record.review_status, "pending_review")
+                self.assertEqual(record.row_version, document["row_version"])
+                self.assertEqual(record.sha256, document["sha256"])
+            self.assertEqual(self.client.get(audit_path, headers=risk).json(), before)
+        finally:
+            storage.client.close()
+
     def test_document_checklist_and_four_eye_item_review(self) -> None:
         client_headers = {"Authorization": "Bearer dev-client"}
         risk_headers = {"Authorization": "Bearer dev-risk"}
@@ -6200,6 +6813,12 @@ class ApiTest(unittest.TestCase):
         self.assertIsNotNone(resumed_case["stage_due_at"])
         self.assertEqual(resumed_case["data"]["_workflow"]["active_document_correction_ids"], [])
         self.assertEqual(resumed_case["timeline"][-1]["类型"], "补件恢复")
+        # SQLite round trips must retain explicit UTC semantics on the wire.
+        for stamp in [closed["requested_at"], closed["resolved_at"], closed["sla_due_at"], verified["created_at"], verified["reviewed_at"], resumed_case["stage_due_at"]]:
+            self.assertEqual(datetime.fromisoformat(stamp).utcoffset(), timedelta(0))
+        for event in resumed_case["timeline"]:
+            if event.get("类型") in {"资料退补", "补件恢复"}:
+                self.assertEqual(datetime.fromisoformat(event["处理时间"]).utcoffset(), timedelta(0))
         final_notifications = self.client.get("/api/v1/notifications?unread_only=true", headers=manager).json()
         self.assertTrue(any(item["level"] == "completed" and item["action"]["page"] == "approvals" for item in final_notifications))
         self.assertTrue(any(item["level"] == "resumed" and item["action"]["case_id"] == case_id for item in final_notifications))

@@ -1,0 +1,66 @@
+{
+  "chain_version": "customer-execution-chain-v1",
+  "target": "pilot",
+  "release_batch_id": "<release-batch-id>",
+  "tenant_id": "<tenant-id>",
+  "customer_runner_summary_hash": "<canonical-sha256-of-runner-summary-json>",
+  "deployment_identity": {
+    "image_digest": "sha256:<64-lowercase-hex-digest>",
+    "commit_sha": "<tested-commit-reference>",
+    "migration_head": "<tested-migration-head>"
+  },
+  "required_checks": [
+    "oidc",
+    "database",
+    "backup_restore",
+    "workspace_smoke"
+  ],
+  "signature_policy": "trusted_directory",
+  "trusted_directory_id": "<directory-id>",
+  "trusted_directory_hash": "<directory-sha256>",
+  "signatures_verified": true,
+  "generated_at": "<ISO-8601-with-timezone>",
+  "status": "passed",
+  "attempt_count": 2,
+  "latest_execution_id": "<latest-customer-run-reference>",
+  "latest_receipt_hash": "<sha256-of-latest-receipt-without-receipt_hash>",
+  "executions": [
+    {
+      "filename": "customer-execution-attempt-1.json",
+      "execution_id": "<first-customer-run-reference>",
+      "receipt_hash": "<sha256-of-first-receipt-without-receipt_hash>",
+      "attempt": 1,
+      "generated_at": "<ISO-8601-with-timezone>",
+      "status": "failed",
+      "lifecycle_status": "superseded",
+      "supersedes_execution_id": null,
+      "revoked_at": null,
+      "deployment_identity": {
+        "image_digest": "sha256:<64-lowercase-hex-digest>",
+        "commit_sha": "<tested-commit-reference>",
+        "migration_head": "<tested-migration-head>"
+      },
+      "required_checks": ["oidc", "database", "backup_restore", "workspace_smoke"]
+    },
+    {
+      "filename": "customer-execution-attempt-2.json",
+      "execution_id": "<latest-customer-run-reference>",
+      "receipt_hash": "<sha256-of-latest-receipt-without-receipt_hash>",
+      "attempt": 2,
+      "generated_at": "<ISO-8601-with-timezone>",
+      "status": "passed",
+      "lifecycle_status": "active",
+      "supersedes_execution_id": "<first-customer-run-reference>",
+      "revoked_at": null,
+      "deployment_identity": {
+        "image_digest": "sha256:<64-lowercase-hex-digest>",
+        "commit_sha": "<tested-commit-reference>",
+        "migration_head": "<tested-migration-head>"
+      },
+      "required_checks": ["oidc", "database", "backup_restore", "workspace_smoke"]
+    }
+  ],
+  "failures": [],
+  "note": "仅索引客户执行回执的 hash 和生命周期，不包含 token、密码、连接串或原始业务 payload。",
+  "chain_hash": "<sha256-of-canonical-chain-without-chain_hash>"
+}

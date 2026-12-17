@@ -1,0 +1,16 @@
+{
+  "schema_version": "database-schema-gate-v1",
+  "dialect": "sqlite",
+  "read_only": true,
+  "expected_heads": [
+    "20260928_0115"
+  ],
+  "current_heads": [
+    "20260928_0115"
+  ],
+  "single_head": true,
+  "at_head": true,
+  "difference_count": 0,
+  "differences": [],
+  "passed": true
+}

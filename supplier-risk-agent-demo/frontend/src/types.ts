@@ -8,6 +8,30 @@ export type Principal = {
   counterparty_id: string | null;
 };
 
+export type WorkspaceRuntimeDiagnostic = {
+  schema_version: "workspace-runtime-diagnostic-v1";
+  status: "ready" | "degraded" | "blocked";
+  service: string;
+  api_version: string;
+  runtime: {
+    environment: "development" | "test" | "staging" | "production";
+    auth_mode: "dev" | "oidc";
+  };
+  scope: {
+    tenant_id: string;
+    client_id: string;
+  };
+  database: {
+    state: "ready" | "degraded" | "blocked";
+    connected: boolean;
+    dialect?: string;
+    reason?: string;
+    at_head?: boolean;
+    expected_heads?: string[];
+    current_heads?: string[];
+  };
+};
+
 export type Counterparty = {
   id: string;
   tenant_id?: string;
@@ -57,6 +81,34 @@ export type CounterpartyPage = {
   offset: number;
 };
 
+export type DecisionModelInputComparison = {
+  schema_version:"decision-model-input-comparison-v1";scope:"scoring_inputs_only";read_only:true;
+  input_contract_version:string;runtime_config_hash:string;asset_resolution_hash:string;model_kind:string;comparison_hash:string;
+  before:{status:string;total_count:number;available_count:number;coverage_rate:number;ready_for_scoring:boolean;blocking_count:number;degraded_count:number;input_hash:string;readiness_hash:string};
+  after:DecisionModelInputComparison["before"];
+  available_delta:number;coverage_delta_percentage_points:number;
+  resolved_blocking_fields:string[];new_blocking_fields:string[];
+  field_changes:Array<{field_path:string;indicator_code:string|null;field_index:number;label:string;before:{status:string;blocking:boolean;reason:string|null};after:{status:string;blocking:boolean;reason:string|null}}>;
+  limitations:string[];
+};
+
+export type CounterpartySupplementDraft = {
+  schema_version:"counterparty-model-supplement-draft-v1";read_only:true;
+  tenant_id:string;counterparty_id:string;model:DecisionExecution["assets"]["model"];
+  baseline:{row_version:number;profile_hash:string};
+  changes:Array<{field_path:string;before_present:boolean;before:unknown;after:unknown}>;
+  content:string;file_format:"json";field_mapping:Record<string,string>;
+  duplicate_strategy:"update";file_name:string;limitations:string[];
+  input_comparison?:DecisionModelInputComparison;
+  screening_comparison?: {
+    scope:"frozen_screening_indicators";read_only:true;enforcement:"diagnostic_only";
+    before:{status:string;total_count:number;evaluated_count:number;degraded_count:number;readiness_hash:string};
+    after:{status:string;total_count:number;evaluated_count:number;degraded_count:number;readiness_hash:string};
+    evaluated_delta:number;limitations:string[];
+  };
+  supply_contract_hash?:string;
+};
+
 export type CounterpartyImportRowReceipt = {
   row_number: number;
   counterparty_id: string | null;
@@ -64,6 +116,78 @@ export type CounterpartyImportRowReceipt = {
   action: "create" | "update" | "skip" | "reject";
   errors: Array<{ field: string; code: string; message: string }>;
   warnings: Array<{ code: string; message: string }>;
+};
+
+export type CounterpartyImportContractField = {
+  target_field: string;
+  label: string;
+  data_type: "string" | "enum" | "boolean" | "number" | "integer" | "object";
+  required: boolean;
+  unit: string | null;
+  enum_values: string[];
+  purpose: string;
+};
+
+export type CounterpartyImportContract = {
+  schema_version: "counterparty-import-contract-v1";
+  contract_version: string;
+  contract_hash: string;
+  file_formats: Array<"json" | "csv">;
+  max_rows: number;
+  max_bytes: number;
+  commit_mode: "atomic_all_or_nothing";
+  unknown_field_policy: "preserve_as_extension";
+  quality_gate: {
+    max_invalid_rate: number;
+    required_value_coverage_rate: number;
+  };
+  fields: CounterpartyImportContractField[];
+};
+
+export type CounterpartySupplementLineage = {
+  schema_version:"counterparty-supplement-import-v1";
+  merge_policy:"preserve_existing_apply_non_null";
+  inherited_fields_are_new_source_evidence:false;
+  subjects:Array<{counterparty_id:string;baseline:{row_version:number;profile_hash:string};changed_paths:string[];baseline_matched:boolean}>;
+};
+
+export type CounterpartyImportQualityReport = {
+  schema_version: "counterparty-import-quality-v2";
+  contract_version: string;
+  status: "passed" | "blocked";
+  mapping_hash: string;
+  report_hash: string;
+  supplement_lineage?:CounterpartySupplementLineage;
+  total_rows: number;
+  valid_rows: number;
+  invalid_rows: number;
+  invalid_rate: number;
+  required_field_count: number;
+  mapped_required_count: number;
+  required_mapping_coverage_rate: number;
+  required_value_coverage_rate: number;
+  source_fields: string[];
+  mapped_targets: string[];
+  unmapped_source_fields: string[];
+  field_metrics: Array<CounterpartyImportContractField & {
+    source_fields: string[];
+    populated_rows: number;
+    missing_rows: number;
+    completeness_rate: number;
+    detected_source_types: string[];
+  }>;
+  issues: Array<{
+    severity: "error" | "warning";
+    field: string;
+    code: string;
+    message: string;
+    count: number;
+  }>;
+  gate: {
+    max_invalid_rate: number;
+    required_value_coverage_rate: number;
+    passed: boolean;
+  };
 };
 
 export type CounterpartyImportBatch = {
@@ -86,6 +210,7 @@ export type CounterpartyImportBatch = {
   skip_count: number;
   committed_count: number;
   row_receipts: CounterpartyImportRowReceipt[];
+  quality_report: CounterpartyImportQualityReport | Record<string, never>;
   precheck_reason: string;
   commit_reason: string | null;
   created_by: string;
@@ -104,6 +229,22 @@ export type CounterpartyImportPage = {
   total: number;
   limit: number;
   offset: number;
+};
+
+export type CounterpartyImportDecisionDraft = {
+  schema_version: "counterparty-import-decision-draft-v1";
+  tenant_id: string;
+  source_batch_id: string;
+  source_import_key: string;
+  source_preview_hash: string;
+  suggested_job_key: string;
+  items: Array<Pick<Counterparty,"id" | "name" | "counterparty_type" | "current_rating" | "source_type">>;
+  total: number;
+  limit: number;
+  offset: number;
+  excluded: Array<{counterparty_id: string; reason: "not_written_by_batch" | "duplicate_subject" | "counterparty_missing" | "counterparty_archived" | "profile_changed"}>;
+  require_quality_evidence: true;
+  scope: "selection_draft_only";
 };
 
 export type CounterpartyImportCorrectionDraft = {
@@ -377,6 +518,8 @@ export type EnterpriseFieldLineage = {
 };
 
 export type RatingReadiness = {
+  indicator_observation_count?:number;
+  indicator_observation_applicability?:IndicatorObservationApplicability;
   mapping_version: string;
   template_key: string;
   model_version: string;
@@ -826,7 +969,10 @@ export type AuthorityPolicyEvidenceComparisonSummary = {
 };
 
 export type ApprovalCase = {
+  tenant_id?: string;
   case_id: string;
+  decision_execution_id?: string | null;
+  idempotent?: boolean;
   counterparty_id: string;
   counterparty_name: string;
   application_type: "new_credit" | "renewal";
@@ -906,6 +1052,7 @@ export type DecisionGovernanceSummary = {
 
 export type CreditReport = {
   id: string;
+  object_version_id?: string | null;
   report_no: string;
   case_id: string;
   counterparty_id: string;
@@ -939,6 +1086,7 @@ export type DocumentRecord = {
   content_type: string;
   size_bytes: number;
   sha256: string;
+  object_version_id?: string | null;
   uploaded_by: string;
   status: string;
   checklist: DocumentCheckResult[];
@@ -1100,7 +1248,13 @@ export type DocumentChecklistItem = {
   document: DocumentRecord | null;
 };
 
+export type ApprovalDocumentDiagnosis = {
+  tenant_id: string; case_id: string; counterparty_id: string; stage: string; row_version: number;
+  ready: boolean; missing: string[]; pending: string[]; exceptions: string[]; required_missing: string[];
+  object_integrity_checked: false; authorization_granted: false;
+};
 export type DocumentChecklist = {
+  approval_gate?: ApprovalDocumentDiagnosis;
   template_key: string;
   items: DocumentChecklistItem[];
   review_checks: Array<{ key: string; label: string }>;
@@ -1763,6 +1917,7 @@ export type RuleCenterReplaySnapshot = {
   field_mapping: Record<string, string>;
   label_field: string | null;
   observed_at_field: string | null;
+  label_evidence: RuleCenterReplayLabelEvidence | null;
   sample_count: number;
   coverage: {
     overall_field_coverage_rate: number;
@@ -1773,12 +1928,72 @@ export type RuleCenterReplaySnapshot = {
     observed_at_coverage_rate: number;
     deidentification: { passed: boolean; scanned_field_count: number; sensitive_fields: string[]; data_classification: string };
     time_travel_check: { passed: boolean; future_observation_count: number };
+    readiness?: {
+      schema_version: "replay-validation-readiness-v1";
+      validation_purpose: "development_replay" | "customer_validation";
+      replay_ready: boolean;
+      data_quality_evidence: "passed" | "not_bound";
+    label_evidence: "complete" | "unavailable_or_incomplete";
+    label_provenance: "customer_confirmed" | "customer_system" | "internal_derived" | "synthetic" | "unknown" | "missing";
+    customer_label_confirmed: boolean;
+      observation_evidence: "complete" | "unavailable_or_incomplete";
+      business_definition: "referenced" | "unconfirmed";
+      evidence_level: "supervised_candidate" | "non_supervised";
+      customer_validation_candidate: boolean;
+      reasons: string[];
+    };
+  };
+  source_evidence: {
+    schema_version?: "replay-source-quality-evidence-v1";
+    status?: "verified";
+    counterparty_import?: RuleCenterReplayDataSource;
+    sample_linkage?: { matched_count: number; source_subject_count: number; sample_ids_hash: string };
   };
   source_hash: string;
   content_hash: string;
   created_by: string;
   created_by_name: string;
   created_at: string | null;
+};
+
+export type RuleCenterReplayDataSource = {
+  id: string;
+  import_key: string;
+  file_name: string;
+  committed_at: string | null;
+  total_count: number;
+  contract_version: string | null;
+  quality_report_hash: string | null;
+  source_hash?: string;
+  preview_hash?: string;
+  eligible?: boolean;
+  ineligible_reason?: string | null;
+};
+
+export type RuleCenterReplayLabelEvidence = {
+  schema_version: "label-evidence-v1";
+  provenance: "customer_confirmed" | "customer_system" | "internal_derived" | "synthetic" | "unknown";
+  source_reference: string;
+  generated_at: string;
+  event_definition_reference: string;
+  confirmed_at?: string | null;
+  confirmed_by?: string | null;
+};
+
+export type RuleCenterReplaySnapshotImportPayload = {
+  source_name: string;
+  schema_version: string;
+  as_of_date: string;
+  evidence_reference: string;
+  data_classification: "deidentified" | "synthetic";
+  field_mapping: Record<string, string>;
+  label_field?: string;
+  observed_at_field?: string;
+  counterparty_import_batch_id?: string;
+  validation_purpose: "development_replay" | "customer_validation";
+  business_definition_reference?: string;
+  label_evidence?: RuleCenterReplayLabelEvidence;
+  records: Array<Record<string, unknown>>;
 };
 
 export type RuleCenterReplayDataset = {
@@ -1824,7 +2039,7 @@ export type RuleCenterReplayComparison = {
     sample_limit: number; max_execution_failure_rate: number; positive_labels: string[]; positive_admissions: string[];
     score_comparison_basis: "standardized_0_100";
     score_scales: Record<"champion" | "challenger", { min: number; max: number; higher_is_better: boolean; standard_min: 0; standard_max: 100 }>;
-    thresholds: { max_psi: number; max_rating_change_rate: number; max_admission_change_rate: number; max_absolute_average_score_delta: number; max_segment_absolute_score_delta: number; max_ks_drop: number; require_labeled_evidence: boolean };
+    thresholds: { max_psi: number; max_rating_change_rate: number; max_admission_change_rate: number; max_absolute_average_score_delta: number; max_segment_absolute_score_delta: number; max_ks_drop: number; require_labeled_evidence: boolean; require_quality_evidence: boolean };
   };
   metrics: {
     sample_count: number; labeled_sample_count: number; champion: RuleCenterReplayComparisonSide; challenger: RuleCenterReplayComparisonSide;
@@ -1836,7 +2051,14 @@ export type RuleCenterReplayComparison = {
   effective_status: "passed" | "blocked" | "exception_pending" | "exception_approved";
   latest_exception: RuleCenterReplayComparisonException | null;
   asset_snapshot: Record<string, unknown>; assets_hash: string;
+  details?: Array<{ sample_id: string; champion: ReplayComparisonSampleSide; challenger: ReplayComparisonSampleSide }>;
   evidence_hash: string; created_by_name: string; created_at: string | null;
+};
+
+type ReplayComparisonSampleSide = {
+  ok: boolean; rating: string; admission: string; business_score: number | null;
+  suggested_limit?: number | null; suggested_term_days?: number | null;
+  scorecard_bins?: Array<{ indicator_code: string; indicator_version: string; indicator_name: string; bin_label: string; score: number; weight: number }>;
 };
 
 export type EditableIndicator = { path: string; label: string; unit: string; value_scale?: "whole" | "fraction"; step: number; min: number; max: number; source?: "enterprise_risk_pool" };
@@ -1964,10 +2186,17 @@ export type ScorecardBin = {
   lower?: number | null; upper?: number | null; lower_inclusive?: boolean; upper_inclusive?: boolean; values?: string[] | null;
 };
 
+export type ScorecardInputContract = {
+  source_kind: "raw" | "derived" | "provider";
+  value_scale: "absolute" | "fraction" | "percent_points" | "multiple" | "category" | "boolean";
+  unit: string | null; purpose: string; source_basis: string; import_target: string | null;
+};
+
 export type ScorecardIndicatorBinding = {
   indicator_code: string; indicator_version: string; indicator_name: string;
   field_path: string;
   data_type: "numeric" | "categorical" | "boolean"; weight: number; bins: ScorecardBin[];
+  input_contract?: ScorecardInputContract | null;
 };
 
 export type ScorecardDefinitionPayload = {
@@ -2009,6 +2238,17 @@ export type ScorecardAsset = {
   config: ScorecardDefinitionPayload; config_hash: string; change_id: string; created_by_name: string; published_at: string | null;
 };
 
+export type ScorecardTrialResult =
+  | { status: "invalid_inputs"; issues: { indicator_index: number; field_path: string; reason: string }[] }
+  | {
+      status: "calculated"; code: string; version: number; config_hash: string;
+      score_scale: ScorecardDefinitionPayload["score_scale"]; score: number; raw_score: number;
+      details: {
+        indicator_code: string; indicator_version: string; indicator_name: string; actual_value: string | number | boolean | null;
+        bin_label: string; score: number; weight_share: number; raw_contribution: number;
+      }[];
+    };
+
 export type ScorecardDevelopmentExclusionRule = {
   field_path: string; operator: "equals" | "not_equals" | "in" | "is_missing" | "not_missing"; value: unknown; reason: string;
 };
@@ -2033,6 +2273,30 @@ export type ScorecardValidationPolicySnapshot = {
   applicable_scorecard_codes: string[]; thresholds: ScorecardValidationThresholds;
 };
 
+export type ScorecardProbabilityEvidenceSummary = {
+  schema_version: "scorecard-probability-input-v1"; field_path: string | null;
+  status: "not_configured" | "untestable" | "complete" | "partial" | "unavailable";
+  evaluated_sample_count: number; valid_sample_count: number; missing_sample_count: number; invalid_sample_count: number;
+};
+
+export type ScorecardDevelopmentRequest = {
+  scorecard_asset_id: string; validation_policy_id?: string; dataset_snapshot_id: string;
+  validation_snapshot_id?: string; oot_snapshot_id?: string; subject_id_field: string;
+  cohort_date_field?: string; predicted_probability_field?: string; segment_fields: string[]; sensitive_attribute_fields: string[];
+  min_segment_sample_count: number; classification_threshold: number;
+  validation_thresholds: ScorecardValidationThresholds; positive_labels: string[];
+  observation_start?: string; observation_end?: string; performance_window_days: number;
+  maturity_days: number; min_sample_count: number; min_event_count: number; min_non_event_count: number;
+  exclusion_rules: ScorecardDevelopmentExclusionRule[]; expected_preflight_hash?: string;
+};
+
+export type ScorecardDevelopmentPreflight = Pick<ScorecardDevelopmentRun,
+  "scorecard_asset_id" | "scorecard_code" | "scorecard_version" | "scorecard_config_hash" |
+  "dataset_snapshot_id" | "dataset_snapshot_hash" | "validation_snapshot_id" | "validation_snapshot_hash" |
+  "oot_snapshot_id" | "oot_snapshot_hash" | "validation_policy_id" | "validation_policy_hash" | "label_policy" | "report"> & {
+    schema_version: "scorecard-development-preflight-v1"; read_only: true; preflight_hash: string;
+};
+
 export type ScorecardDevelopmentRun = {
   id: string; scorecard_asset_id: string; scorecard_code: string; scorecard_version: number; scorecard_config_hash: string;
   dataset_snapshot_id: string; dataset_snapshot_hash: string;
@@ -2043,13 +2307,29 @@ export type ScorecardDevelopmentRun = {
   label_policy: {
     positive_labels: string[]; observation_start: string | null; observation_end: string | null;
     performance_window_days: number; maturity_days: number; min_sample_count: number; min_event_count: number; min_non_event_count: number;
-    subject_id_field?: string; predicted_probability_field?: string | null;
+    subject_id_field?: string; cohort_date_field?: string | null; predicted_probability_field?: string | null;
     segment_fields?: string[]; sensitive_attribute_fields?: string[]; min_segment_sample_count?: number; classification_threshold?: number;
     validation_thresholds: ScorecardValidationThresholds;
     exclusion_rules: ScorecardDevelopmentExclusionRule[];
   };
   report: {
-    schema_version: "scorecard-development-report-v1" | "scorecard-development-report-v2" | "scorecard-development-report-v3" | "scorecard-development-report-v4"; evidence_level: "labeled" | "degraded" | "unlabeled";
+    schema_version: "scorecard-development-report-v1" | "scorecard-development-report-v2" | "scorecard-development-report-v3" | "scorecard-development-report-v4" | "scorecard-development-report-v5" | "scorecard-development-report-v6" | "scorecard-development-report-v7" | "scorecard-development-report-v8" | "scorecard-development-report-v9"; evidence_level: "labeled" | "degraded" | "unlabeled";
+    cohort_time_evidence?: ScorecardCohortTimeEvidence;
+    sample_selection_evidence?: {
+      schema_version: "scorecard-sample-selection-v1";
+      splits: Record<"training" | "validation" | "oot", {
+        snapshot_sample_count: number; excluded_count: number; outside_window_count: number; immature_count: number;
+        time_unverifiable_count: number; labeled_time_unverifiable_count: number; unlabeled_count: number;
+        eligible_sample_count: number; observation_time_required: boolean; exclusion_reasons: Record<string,number>;
+      } | null>;
+    };
+    exclusion_evidence?: {
+      schema_version: "scorecard-exclusion-policy-v1"; comparison: "json_type_aware"; rule_count: number;
+      splits: Record<"training" | "validation" | "oot", {
+        snapshot_sample_count: number; excluded_count: number; included_before_label_window_filter_count: number;
+        rules: Array<{rule_index:number;field_path:string;operator:ScorecardDevelopmentExclusionRule["operator"];reason:string;excluded_count:number}>;
+      } | null>;
+    };
     summary: { snapshot_sample_count: number; eligible_sample_count: number; event_count: number; non_event_count: number; unlabeled_count: number; immature_count: number; outside_window_count: number; excluded_count: number; exclusion_reasons: Record<string, number>; total_information_value: number };
     gates: Record<"sample_count" | "event_count" | "non_event_count", { actual: number; required: number; passed: boolean }>;
     label_definition: { positive_labels: string[]; observation_start: string | null; observation_end: string | null; performance_window_days: number; maturity_days: number };
@@ -2059,7 +2339,9 @@ export type ScorecardDevelopmentRun = {
     }>;
     performance?: Record<"training" | "validation" | "oot", {
       sample_count: number; event_count: number; non_event_count: number;
-      auc: number | null; ks: number | null; brier: number | null; probability_coverage_rate: number;
+      eligible_sample_count?: number; unscored_sample_count?: number; scoring_coverage_rate?: number | null;
+      auc: number | null; ks: number | null; brier: number | null; probability_coverage_rate: number | null;
+      probability_evidence?: ScorecardProbabilityEvidenceSummary;
       score_psi?: number | null; score_distribution: Record<string, number>;
       calibration: Array<{ range: string; sample_count: number; predicted_rate: number | null; actual_rate: number | null }>;
     } | null>;
@@ -2150,7 +2432,7 @@ export type ScorecardPortfolioStability = {
 };
 
 export type ScorecardMonitoringRunConfig = {
-  subject_id_field: string; predicted_probability_field?: string | null;
+  subject_id_field: string; cohort_date_field?: string | null; predicted_probability_field?: string | null;
   segment_fields: string[]; sensitive_attribute_fields: string[];
   min_segment_sample_count: number; classification_threshold: number; positive_labels: string[];
   performance_window_days: number; maturity_days: number; min_sample_count: number; min_event_count: number; min_non_event_count: number;
@@ -2294,16 +2576,29 @@ export type RiskScreeningPolicyRule = {
 };
 
 export type RiskScreeningPolicy = { enabled: boolean; aggregation: "most_restrictive"; rules: RiskScreeningPolicyRule[] };
-export type RiskScreeningStrategySnapshot = { rating: string; risk_segment: string; access_strategy: string; suggested_limit: number; suggested_payment_term_days: number; monitoring_frequency: string; review_required: boolean };
+export type RiskScreeningStrategySnapshot = { total_score?: number; rating: string; risk_segment: string; access_strategy: string; suggested_limit: number; suggested_payment_term_days: number; monitoring_frequency: string; review_required: boolean };
+export type RiskScreeningPolicyHit = {
+  id: string; name: string; expression: string; actual?: unknown;
+  action: Partial<RiskScreeningPolicyAction> & Record<string, unknown>;
+  actions?: Array<{ type: string; value: unknown }>;
+  action_schema?: "rule-actions-v1";
+  rule_version?: number | string | null;
+  stage_index?: number | null;
+  rule_set?: { code?: string; version?: number | string; evaluation_strategy?: string };
+};
 export type RiskScreeningPolicyResult = {
+  schema_version?: "risk-screening-runtime-result-v1";
+  execution_source?: "decision_pipeline";
+  pipeline_code?: string; pipeline_version?: string | number;
   enabled: boolean;
   aggregation: string;
   metrics: Record<"normalized_score" | "completeness" | "critical_indicator_count" | "missing_count", number>;
-  hits: Array<RiskScreeningPolicyRule & { actual: number; expression: string }>;
+  hits: RiskScreeningPolicyHit[];
   before: RiskScreeningStrategySnapshot;
   after: RiskScreeningStrategySnapshot;
   changed: boolean;
-  formula: string;
+  formula?: string;
+  stage_effects?: Array<{stage_index: number; rule_set: {code?: string; version?: number | string}; before: RiskScreeningStrategySnapshot; after: RiskScreeningStrategySnapshot; changed: boolean}>;
 };
 
 export type EnterpriseIndicatorObservation = {
@@ -2313,6 +2608,8 @@ export type EnterpriseIndicatorObservation = {
   indicator_name: string;
   values: Record<string, number | boolean>;
   values_hash: string;
+  definition_snapshot?: {schema_version:"indicator-observation-definition-v1";indicator_id:string;version:string|null;source_scope:string;config_hash:string;definition:Record<string,unknown>;entry_contract:Record<string,unknown>} | null;
+  definition_snapshot_hash?: string | null;
   evidence_document_id?: string | null;
   evidence_reference: string;
   observed_at: string;
@@ -2328,6 +2625,14 @@ export type EnterpriseIndicatorObservation = {
   updated_at: string;
 };
 
+export type IndicatorObservationApplicability = {
+  schema_version:"indicator-observation-applicability-v1";scope:"rating_inputs";asset_resolution_hash:string;
+  applied_count:number;excluded_count:number;
+  applied:Array<{id:string;indicator_id:string;submitted_version:string|null;current_version:string|null}>;
+  excluded:Array<{id:string;indicator_id:string;submitted_version:string|null;current_version:string|null;reason_code:string;reason:string;conflicting_fields:string[]}>;
+  limitations:string[];
+};
+
 export type StrongRule = {
   id: string;
   name: string;
@@ -2337,11 +2642,31 @@ export type StrongRule = {
   action: Record<string, string | number | boolean>;
 };
 
+export type ModelScoringMethod = {
+  code: "generic_weighted" | "corporate_anchor_weighted" | "tech_additive" | "governed_scorecard";
+  label: string;
+  model_weights_used: boolean;
+  description: string;
+};
+
+export type ModelThresholdDefinition = {
+  key: string;
+  label: string;
+  unit: string;
+  value_scale: string;
+  allow_negative: boolean;
+  native_scoring_used: boolean;
+  purpose: string;
+};
+
 export type ModelDetail = ModelSummary & {
   status: string;
   industry_template: string;
   weights: Record<string, number>;
+  scoring_method?: ModelScoringMethod;
+  native_scoring_method?: ModelScoringMethod;
   thresholds: Record<string, number>;
+  threshold_definitions?: ModelThresholdDefinition[];
   strong_rules: StrongRule[];
   strategy_mapping: Array<Record<string, string | number>>;
   editable_indicators: EditableIndicator[];
@@ -2352,6 +2677,11 @@ export type ModelDetail = ModelSummary & {
 };
 
 export type RatingTrace = {
+  asset_resolution?: DecisionExecution["assets"];
+  simulation_baseline?:ModelImpactBaseline;
+  input_readiness?:RatingReadiness;
+  simulation_inputs?: Record<string, number | null>;
+  runtime_context?: ModelLabRuntimeContext;
   ok: boolean;
   result: RatingResult & {
     access_strategy: string;
@@ -2365,18 +2695,34 @@ export type RatingTrace = {
   data_quality?: Record<string, string>;
   limit_calculation?: { 公式: string; 候选上限: Record<string, number>; 约束项: string; 规则调整前额度: number; 规则调整后额度: number };
   formula: string;
-  enterprise_risk_screening: EnterpriseRiskScreening;
+  enterprise_risk_screening: EnterpriseRiskScreening | null;
 };
 
+export type ModelLabRuntimeContext = {
+  schema_version: "model-lab-runtime-context-v1"; read_only: true; tenant_id: string; asset_resolution_hash: string;
+  execution_mode: "resolved_pipeline" | "legacy_scorecard";
+  model: Pick<ModelDetail,"key" | "name" | "version" | "weights" | "thresholds" | "change_reason" | "scoring_method"> & {source_scope:string;config_hash:string};
+  editable_indicators: EditableIndicator[];
+  screening_indicators: Array<{id:string;name:string;version:string|null;source_scope:string;config_hash?:string;category:string;layer:string;
+    field_path:string;data_type:string;model_weight:number;enabled:boolean;input_unit?:string|null;observation_supported:boolean;observation_note:string;
+    scoring:{type:string;formula?:string;missing_score?:number;input_fields?:string[]}}>;
+  rule_stages: Array<{stage_index:number;stage_type:string;rule_set_code:string;rule_set_version:string;evaluation_strategy:string;
+    rules:Array<{code:string;name:string;version:string;source_scope:string;config_hash:string;enabled:boolean;condition_relation:string;
+      conditions:Array<{expression?:string;label?:string;operator?:string;value?:unknown}>;actions:Array<{type:string;value:unknown}>}>}>;
+};
+
+export type ModelImpactBaseline = {schema_version:"model-impact-baseline-v1";input_hash:string;asset_resolution_hash:string};
+
 export type ModelImpact = {
+  baseline_check?:ModelImpactBaseline & {status:"matched"|"not_requested"};
   ok: boolean;
   field_path: string;
   old_value: number | null;
   new_value: number;
   before: RatingTrace["result"];
   after: RatingTrace["result"];
-  before_enterprise_risk_screening: EnterpriseRiskScreening;
-  after_enterprise_risk_screening: EnterpriseRiskScreening;
+  before_enterprise_risk_screening: EnterpriseRiskScreening | null;
+  after_enterprise_risk_screening: EnterpriseRiskScreening | null;
   impact: {
     总分变化: number;
     评级变化: string;
@@ -2384,8 +2730,8 @@ export type ModelImpact = {
     额度变化: number;
     账期变化: number;
     强规则变化: string;
-    企业风险筛查分变化: number;
-    企业风险完整度变化: number;
+    企业风险筛查分变化: number | null;
+    企业风险完整度变化: number | null;
     企业风险贷策命中变化: string;
   };
 };
@@ -2590,6 +2936,7 @@ export type ModelRiskReacceptanceRegulatoryReport = {
 };
 
 export type ModelValidationAttachment = {
+  object_version_id?: string | null;
   id: string; tenant_id: string; model_change_id: string; name: string; reference: string;
   content_type: string; size_bytes: number; sha256: string; status: "active" | "revoked"; scan_status: "not_scanned" | "pending" | "passed" | "rejected";
   scan_engine: string | null; scan_result_reason: string | null; scan_completed_by: string | null; scan_completed_by_name: string | null; scan_completed_at: string | null; row_version: number;
@@ -2890,12 +3237,14 @@ export type ModelGovernanceNotification = {
 };
 
 export type ApiErrorShape = {
-  detail?: string | { code?: string; message?: string };
+  detail?: string | { code?: string; message?: string; input_errors?:unknown };
   error?: { code: string; message: string; trace_id: string; details: Record<string, unknown> };
 };
 
+export type RatingInputIssue = {field_path:string;expected_type:"number"|"boolean"|"string"|"scalar";reason:"FIELD_REQUIRED"|"FIELD_TYPE_INVALID"|"NO_MATCHING_BIN"};
+
 export type DecisionResolvedAssetRef = {
-  asset_type: "model" | "scorecard" | "pipeline" | "rule_set" | "rule";
+  asset_type: "model" | "scorecard" | "pipeline" | "rule_set" | "rule" | "indicator";
   key?: string;
   code?: string;
   version: string | number;
@@ -2922,7 +3271,7 @@ export type TenantRolloutPolicy = {
   traffic_percent: number;
   observation_window_minutes: number;
   min_sample_size: number;
-  thresholds: { max_challenger_failure_rate: number; max_latency_increase_ratio: number; max_score_psi: number; max_admission_distribution_shift: number };
+  thresholds: { max_challenger_failure_rate: number; max_latency_increase_ratio: number; max_score_psi: number; max_admission_distribution_shift: number; require_customer_label_evidence?: boolean };
   config_hash: string;
   assets_hash: string;
   starts_at: string;
@@ -2974,6 +3323,7 @@ export type TenantOutcomeLabel = {
   label_definition_id: string | null; label_definition_version: number | null; label_definition_hash: string | null;
   observed_event: boolean; observation_end: string; maturity_status: "mature" | "immature";
   loss_amount: number | null; exposure_amount: number | null; evidence_reference: string;
+  label_evidence: RuleCenterReplayLabelEvidence | null;
   link_status: "route_only" | "decision_execution"; selected_arm: "champion" | "challenger";
   model_key: string; model_version: string; predicted_score: number; risk_score: number;
   rating: string | null; admission: string | null; routing_evidence_hash: string;
@@ -3015,6 +3365,7 @@ export type TenantMonitoringRun = {
     status: "accepted" | "at_risk" | "blocked" | "evidence_stale";
     reasons: string[]; gate_hash: string;
     checks: Array<{ key: string; label: string; direction: "min" | "max"; value: number | null; threshold: number | null; testable: boolean; passed: boolean | null }>;
+    label_evidence?: { provenance_counts: Record<string, number>; customer_verified_count: number; missing_count: number; all_customer_verified: boolean };
   };
   idempotent?: boolean;
 };
@@ -3093,6 +3444,7 @@ export type TenantSupervisedEvaluation = {
     submitted_count: number; superseded_count: number; verified_count: number; rejected_count: number; pending_verification_count: number;
     mature_count: number; immature_count: number; event_count: number; non_event_count: number;
     execution_linked_count: number; route_only_count: number;
+    label_evidence?: { provenance_counts: Record<string, number>; customer_verified_count: number; missing_count: number; all_customer_verified: boolean };
   };
   metrics: {
     champion: TenantSupervisedArmMetrics; challenger: TenantSupervisedArmMetrics;
@@ -3185,11 +3537,150 @@ export type TenantRolloutScan = {
   evidence_hash: string; created_at: string;
 };
 
+export type DecisionModelInputContract = {
+  contract_version: string; label: string; purpose: string; unit: string | null;
+  input_type?: string;
+  source_kind?: "raw" | "derived" | "provider";
+  value_scale: string; recognized_values: string[]; import_target: string | null;
+  definition_status: "documented" | "needs_confirmation"; source_basis: string; note: string;
+};
+
+export type DecisionModelInputReadiness = {
+  schema_version: "decision-model-input-readiness-v1";
+  scope: "scoring_inputs_only"; read_only: true; model_kind: string;
+  input_hash: string; asset_resolution_hash: string; runtime_config_hash: string;
+  readiness_hash: string; status: "blocked" | "ready_with_degradation" | "ready";
+  ready_for_scoring: boolean; total_count: number; available_count: number; coverage_rate: number;
+  blocking_fields: string[]; degraded_fields: string[]; limitations: string[];
+  input_contract_version?: string;
+  fields: Array<{
+    field_path: string; indicator_code?: string; expected_type: string; required: boolean;
+    status: "available" | "missing" | "invalid" | "unavailable";
+    missing_policy: string; blocking: boolean; reason: string | null;
+    field_contract?: DecisionModelInputContract;
+  }>;
+};
+export type DecisionRuleInputReadiness = {
+  schema_version: "decision-rule-input-readiness-v1"; scope: "static_rule_dependencies";
+  read_only: true; enforcement: "diagnostic_only"; input_hash: string; asset_resolution_hash: string;
+  readiness_hash: string; status: "attention_required" | "runtime_pending" | "inputs_available";
+  condition_count: number; skipped_disabled_count: number; static_dependency_count: number;
+  static_available_count: number; static_coverage_rate: number | null;
+  missing_input_names: string[]; issue_input_names: string[]; runtime_pending_count: number;
+  conditions: Array<{
+    stage_index: number; stage_type: string; rule_set_code: string; rule_code: string;
+    condition_index: number | null; label?: string; expression?: string;
+    status: "attention_required" | "runtime_pending" | "inputs_available" | "expression_invalid" | "definition_missing";
+    dependencies: Array<{
+      input_name: string; source: "input" | "config" | "runtime"; field_paths: string[];
+      status: "missing" | "invalid" | "ambiguous" | "provider_missing" | "deferred" | "available";
+      provider: string | null;
+    }>;
+  }>;
+  limitations: string[];
+};
+
+export type RuleRuntimeEvaluationEvidence = {
+  schema_version: "rule-runtime-evaluation-v1";
+  referenced_count: number; evaluated_count: number; degraded_count: number; triggered_count: number;
+  skipped_disabled_count: number; skipped_first_hit_count: number; skipped_invalid_strategy_count: number;
+  rules: Array<{
+    code: string; name: string; version: string | number;
+    evaluation_status: "evaluated" | "degraded" | "skipped_disabled" | "skipped_first_hit" | "skipped_invalid_strategy";
+    triggered: boolean | null;
+    conditions: Array<{
+      expression: string; actual_value: unknown; threshold: unknown; operator: string; matched: boolean;
+      label: string; evaluation_status: "evaluated" | "missing_input" | "expression_invalid" | "arithmetic_error" | "invalid_input" | "comparison_invalid";
+      error_code: string | null; missing_inputs: string[];
+    }>;
+  }>;
+};
+
+export type SupplyConfigurationAsset = {asset_type:"indicator"|"scorecard"|"model";asset_code:string|null;version:string|number|null;config_hash:string|null;source_scope:string|null};
+export type SupplyAssetTarget = {tenantId:string;modelKey:string;counterpartyId?:string;assetType:"indicator"|"scorecard"|"model";assetCode:string};
+export type DecisionSupplyContract = {
+  schema_version:"decision-supply-contract-v1";read_only:true;asset_resolution_hash:string;contract_hash:string;
+  fields:Array<{field_path:string;expected_type:string;required:boolean;field_contract:DecisionModelInputContract|null;
+    scopes:Array<"scoring"|"screening">;exclusion_reason:string|null;conflict_dimensions?:string[];
+    references:Array<{scope:"scoring"|"screening";indicator_code:string|null;indicator_version:string|number|null;
+      input_type?:string;field_contract:DecisionModelInputContract|null;configuration_asset?:SupplyConfigurationAsset|null}>}>;
+  limitations:string[];
+};
+export type TenantInputContractPreview = {
+  schema_version:"tenant-input-contract-preview-v1";read_only:true;scope:"selected_model_and_pipeline_only";tenant_id:string;
+  candidate:{override_id:string;asset_type:string;asset_code:string;version:string;row_version:number;config_hash:string};
+  selection:{model_key:string};referenced:boolean;status:"not_referenced"|"conflicts_detected"|"no_detected_conflicts";
+  before:DecisionSupplyContract;after:DecisionSupplyContract;
+  field_changes:Array<{field_path:string;before:DecisionSupplyContract["fields"][number]|null;after:DecisionSupplyContract["fields"][number]|null}>;
+  new_conflict_fields:string[];resolved_conflict_fields:string[];remaining_conflict_fields:string[];limitations:string[];preview_hash:string;
+};
+
+export type TenantInputContractConsumers = {
+  schema_version:"tenant-input-contract-consumers-v1";read_only:true;scope:"current_model_default_routes";tenant_id:string;checked_at:string;
+  candidate:TenantInputContractPreview["candidate"];
+  status:"incomplete"|"conflicts_detected"|"no_detected_conflicts"|"not_referenced";
+  coverage:{total_models:number;offset:number;limit:number;returned_models:number;remaining_models:number;coverage_complete:boolean;
+    checked_models:number;failed_models:number;excluded_models:number;referenced_models:number;conflicting_models:number};
+  models:Array<{model_key:string;model_name:string;referenced:boolean|null;
+    status:TenantInputContractPreview["status"]|"not_authorized"|"current_unavailable"|"candidate_unavailable"|"comparison_unavailable";
+    current_model_version?:string;current_pipeline?:{code:string;version:string|number}|null;
+    before_asset_resolution_hash?:string;after_asset_resolution_hash?:string;
+    changed_fields?:string[];new_conflict_fields?:string[];resolved_conflict_fields?:string[];remaining_conflict_fields?:string[];
+    candidate_conflicts?:DecisionSupplyContract["fields"];
+    error:{phase:string;code:string;message:string}|null}>;
+  limitations:string[];preview_hash:string;
+};
+
+export type DecisionInputPreflight = {
+  tenant_id: string; request_id: string; read_only: true;
+  input_source: "platform_counterparty" | "inline_input";
+  assets: DecisionExecution["assets"]; readiness: DecisionModelInputReadiness;
+  rule_readiness: DecisionRuleInputReadiness;
+  screening_readiness?: DecisionScreeningInputEvidence;
+  supply_contract?:DecisionSupplyContract;
+  quality_gate: { ready: boolean; evidence: DecisionExecution["trace"]["input"]["quality_evidence"] | null; error: { code: string; message: string; details: Record<string, unknown> } | null };
+  ready_for_execution_inputs: boolean;
+};
+
+export type DecisionBatchInputReadiness = {
+  schema_version: "decision-batch-input-readiness-v1"; read_only: true;
+  tenant_id: string; job_key: string; request_hash: string; checked_at: string;
+  total_count: number; ready_count: number; blocked_count: number; error_count: number; diagnostic_count: number;
+  ready_for_execution_inputs: boolean; readiness_hash: string; limitations: string[];
+  items: Array<{
+    index: number; request_id: string; counterparty_id: string | null;
+    status: "ready" | "ready_with_diagnostics" | "blocked" | "error";
+    report: DecisionInputPreflight | null;
+    error: {code: string; message: string; details: Record<string, unknown>} | null;
+  }>;
+};
+
+export type DecisionJobCreatePayload = {
+  job_key: string; requests: DecisionRequestPayload[];
+  callback: { mode: "none" | "sandbox"; endpoint_url: string; secret_reference: string; simulate_status_sequence: number[]; max_attempts: number };
+};
+
+export type DecisionScreeningInputEvidence = {
+  schema_version: "decision-screening-input-evidence-v1";
+  scope: "frozen_screening_indicators"; enforcement: "diagnostic_only";
+  input_hash: string; asset_resolution_hash: string; screening_snapshot_hash: string | null;
+  status: "not_applicable" | "evidence_incomplete" | "degraded" | "evaluated";
+  total_count: number; evaluated_count: number; degraded_count: number; missing_input_names: string[];
+  input_fields?: Array<{field_path:string;indicator_code:string;indicator_version:string|number;expected_type:string;required:false;field_contract:DecisionModelInputContract|null}>;
+  indicators: Array<{
+    indicator_code: string; name: string; version: string | number; field_path: string;
+    dependencies: string[]; effective_weight: number; missing_score: number;
+    evaluation_status: string; error_code: string | null; missing_inputs: string[];
+  }>;
+  limitations: string[]; readiness_hash: string;
+};
+
 export type DecisionExecution = {
   tenant_id: string;
   client_id: string;
   request_id: string;
   trace_id: string;
+  approval_case_id?: string | null;
   status: "completed";
   idempotent: boolean;
   counterparty_id: string;
@@ -3200,6 +3691,9 @@ export type DecisionExecution = {
     pipeline: DecisionResolvedAssetRef & { code: string };
     rule_sets: Array<DecisionResolvedAssetRef & { code: string }>;
     rules: Array<DecisionResolvedAssetRef & { code: string }>;
+    indicators?: Array<DecisionResolvedAssetRef & { code: string; effective_weight: number }>;
+    screening_snapshot_version?: string | null;
+    screening_snapshot_hash?: string | null;
     resolution_hash: string;
     degraded_reason?: string | null;
   };
@@ -3210,14 +3704,44 @@ export type DecisionExecution = {
     completed_at: string;
     elapsed_ms: number;
     request: { tenant_id: string; client_id: string; request_id: string; source_system: string; scenario: string };
-    input: { source: "platform_counterparty" | "inline_input"; counterparty_id: string; input_hash: string };
+    input: {
+      source: "platform_counterparty" | "inline_input";
+      counterparty_id: string;
+      input_hash: string;
+      model_readiness?: DecisionModelInputReadiness;
+      model_readiness_hash?: string;
+      rule_readiness?: DecisionRuleInputReadiness;
+      rule_readiness_hash?: string;
+      screening_readiness?: DecisionScreeningInputEvidence;
+      screening_readiness_hash?: string;
+      recovery_origin?: DecisionRecoveryOriginRequest & {
+        schema_version: "decision-recovery-origin-v1"; verified: boolean; source_request_hash: string;
+        input_source_changed: boolean; asset_selection_changed: boolean;
+      } | null;
+      quality_evidence_hash?: string;
+      quality_evidence?: {
+        schema_version: "decision-input-quality-evidence-v1";
+        status: "verified" | "not_bound";
+        source_mode: "explicit_batch" | "automatic_platform_lookup" | "not_bound";
+        required: boolean;
+        enforcement_policy?: DecisionInputQualityEnforcement;
+        reason?: string;
+        counterparty_import: null | {
+          id: string; import_key: string; file_name: string; committed_at: string | null;
+          total_count: number; contract_version: string; quality_report_hash: string;
+          source_hash: string; preview_hash: string;
+        };
+        subject_linkage: { counterparty_id: string; matched: boolean; profile_hash?: string };
+      };
+    };
     assets: DecisionExecution["assets"];
-    pipeline: { pipeline_code: string; pipeline_version: number; stages: Array<{ index: number; stage_type: string; rule_set_code?: string | null; output: Record<string, unknown> }> };
+    pipeline: { pipeline_code: string; pipeline_version: number | string; stages: Array<{ index: number; stage_type: string; rule_set_code?: string | null; output: Record<string, unknown> & { evaluation_evidence?: RuleRuntimeEvaluationEvidence } }> };
     output: { result_hash: string; rating?: string; access_strategy?: string; final_admission?: string };
   };
   evidence: {
     request_hash: string;
     input_hash: string;
+    input_quality_hash: string;
     assets_hash: string;
     result_hash: string;
     trace_hash: string;
@@ -3229,10 +3753,23 @@ export type DecisionExecution = {
   created_at: string | null;
 };
 
+export type DecisionJobItemEvidence = {
+  binding: {
+    schema_version: "decision-job-item-evidence-v1"; read_only: true;
+    scope: "stored_content_and_batch_linkage"; verified: true;
+    job_id: string; job_key: string; item_index: number; request_id: string;
+    job_evidence_hash: string; execution_evidence_hash: string; binding_hash: string;
+    execution_origin: "reused_idempotent_execution" | "executed_from_batch_snapshot";
+    limitations: string[];
+  };
+  execution: DecisionExecution;
+};
+
 export type DecisionRequestPayload = {
   request_id: string;
   counterparty_id: string | null;
   input: Record<string, unknown> | null;
+  input_evidence: { counterparty_import_batch_id: string | null; require_quality_evidence: boolean };
   assets: {
     model_key: string;
     model_version: string | null;
@@ -3241,7 +3778,30 @@ export type DecisionRequestPayload = {
     rule_set_versions: Record<string, number | string>;
     rule_versions: Record<string, number | string>;
   };
-  metadata: { source_system: string; scenario: string };
+  metadata: { source_system: string; scenario: string; recovery_origin?: DecisionRecoveryOriginRequest; [key: string]: unknown };
+};
+
+export type DecisionRecoveryOriginRequest = {
+  job_id: string; item_index: number; request_id: string; job_evidence_hash: string;
+};
+export type DecisionRecoveryDraft = {
+  schema_version: "decision-recovery-draft-v1"; read_only: true;
+  source_job_key: string; original_request_id: string;
+  failure: DecisionJob["failures"][number]; asset_policy: "resolve_current_catalog";
+  quality_policy: "recheck_current_policy"; draft: DecisionRequestPayload;
+};
+
+export type DecisionInputQualityMode = "observe" | "required";
+export type DecisionScenario = "supplier_admission" | "enterprise_rating" | "credit_limit" | "payment_term";
+export type DecisionInputQualityPolicy = {
+  schema_version: string;
+  default_mode: DecisionInputQualityMode;
+  scenario_modes: Partial<Record<DecisionScenario, DecisionInputQualityMode>>;
+};
+export type DecisionInputQualityEnforcement = DecisionInputQualityPolicy & {
+  tenant_id: string; policy_version: number; config_hash: string; scenario: string;
+  platform_mode: DecisionInputQualityMode; caller_mode: DecisionInputQualityMode;
+  effective_mode: DecisionInputQualityMode; caller_can_relax: false;
 };
 
 export type DecisionContract = {
@@ -3251,6 +3811,17 @@ export type DecisionContract = {
   idempotency: string;
   version_policy: string;
   input_modes: string[];
+  input_quality_policy: {
+    schema_version: string;
+    automatic_platform_lookup: boolean;
+    inline_input_requires_explicit_batch: boolean;
+    default_mode: DecisionInputQualityMode;
+    scenario_modes: Partial<Record<DecisionScenario, DecisionInputQualityMode>>;
+    policy_version: number;
+    config_hash: string;
+    caller_can_relax: false;
+    strict_flag: string;
+  };
   error_codes: string[];
   models: Array<{
     key: string;
@@ -3310,6 +3881,31 @@ export type DecisionJob = {
   created_by_name: string;
   row_version: number;
   created_at: string | null;
+};
+
+export type DecisionJobRecoveryReadiness = {
+  schema_version: "decision-job-recovery-readiness-v1"; read_only: true;
+  job_id: string; execution_generation: number; lease_expires_at: string | null; observed_at: string;
+  pending_count: number; settled_count: number; eligible: boolean; can_recover: boolean;
+  blockers: string[]; limitations: string[];
+};
+
+export type DecisionJobProgress = {
+  schema_version: "decision-job-progress-v1";
+  read_only: true;
+  job_id: string;
+  job_status: DecisionJob["status"];
+  journal_available: boolean;
+  total_count: number;
+  settled_count: number;
+  items: Array<{
+    item_index: number; request_id: string; status: "pending" | "succeeded" | "failed";
+    result: Partial<DecisionJob["results"][number]>;
+    failure: Partial<DecisionJob["failures"][number]>;
+    completed_at: string | null; outcome_hash: string | null;
+    input_capture?: { mode: "ready" | "blocked" | "reused_execution" | "legacy_unavailable"; snapshot_hash: string | null; captured_at?: string; input_hash?: string | null; quality_evidence_hash?: string | null };
+  }>;
+  limitations: string[];
 };
 
 export type DecisionWebhook = {
@@ -3500,6 +4096,270 @@ export type OperationsSummary = {
   unread_notifications: { total: number; info: number; warning: number; critical: number };
   last_scan: { run_id: string; run_at: string | null; actor: string; active_cases_scanned: number; active_corrections_scanned: number; notifications_created: number; workflow_notifications_created: number; expired_assignments_released: number; active_facilities_scanned: number; facility_alerts_opened: number; control_conditions_scanned: number; control_conditions_escalated: number; control_notifications_created: number } | null;
   stage_distribution: Array<{ stage: string; label: string; count: number }>;
+};
+
+export type ReleaseReadiness = {
+  evidence_requirements?: Array<{key:string;label:string;scope:string;artifact:string;pilot_required:boolean;production_required:boolean}>;
+  release_authorized?: false;
+  current_gate?: Record<"pilot" | "production", { passed: boolean; failure_count: number; intake_reason_codes?: string[] }>;
+  workspace_observation?: {
+    status: "passed" | "blocked";
+    release_authorized: false;
+    evaluated_at: string;
+    reason_codes: string[];
+    observed_at?: string;
+  };
+  postgres_execution?: {
+    status: "passed" | "blocked";
+    release_authorized: false;
+    evaluated_at: string;
+    reason_codes: string[];
+    missing_scenarios?: {scenario: string; observed: number; required: number}[];
+    execution?: {run_id: string; started_at: string; completed_at: string; file_count: number;
+      source_tree_hash: string; observed_commit_sha: string | null; tracked_inputs_clean: boolean | null};
+  };
+  status: "ready" | "incomplete" | "blocked" | "invalid" | "unavailable" | "stale";
+  pilot_status?: "ready" | "incomplete" | "blocked";
+  production_status?: "ready" | "incomplete" | "blocked";
+  reason?: string;
+  generated_at?: string;
+  tenant_id?: string;
+  release_batch_id?: string;
+  pilot_missing?: string[];
+  pilot_failures?: string[];
+  production_missing?: string[];
+  production_failures?: string[];
+  production_degradations?: string[];
+  intake?: {
+    status: "passed" | "warning" | "invalid";
+    target?: string;
+    manifest_version?: string;
+    manifest_hash?: string;
+    release_batch_id?: string;
+    execution_bound?: boolean;
+    accepted: string[];
+    missing: string[];
+    invalid: string[];
+    scope_rejected?: string[];
+    failures: string[];
+  };
+  checks: Array<{
+    key: string;
+    label?: string;
+    scope?: string;
+    status: string;
+    passed: boolean;
+    pilot_required: boolean;
+    production_required: boolean;
+    reason?: string;
+    deployment_identity?: { image_digest: string; commit_sha: string; migration_head: string };
+    deployment_identity_status?: "invalid";
+    freshness_issue?: "expired" | "invalid_timestamp" | "missing_timestamp";
+    provenance?: { source?: string; commit_sha?: string; generated_at?: string; workflow_run?: string; signature?: { algorithm?: string; key_id?: string; public_key_fingerprint?: string } };
+  }>;
+  release_chain?: {
+    schema_version: "release-chain-projection-v1";
+    evidence_max_age_hours?: number | null;
+    status: "ready" | "incomplete" | "blocked";
+    target: string;
+    batch_id?: string;
+    batch_status: "aligned" | "mismatch" | "not_declared";
+    failure_codes: string[];
+    preflight: {
+      status: "ready" | "incomplete" | "blocked" | "invalid" | "not_configured";
+      target?: string;
+      generated_at?: string;
+      release_batch_id?: string;
+      execution_scope?: string;
+      customer_evidence?: boolean;
+      failed: string[];
+      not_run: string[];
+      verification_failures?: string[];
+      final_check_failures?: string[];
+      intake_reason_code?: "intake_unrecognized_input" | "intake_static_check_input" | "intake_evidence_expired" | "intake_timestamp_unverified" | "intake_manifest_selection_mismatch";
+      signature?: {
+        status: "present" | "absent" | "invalid";
+        algorithm?: string;
+        key_id?: string;
+        public_key_fingerprint?: string;
+        trust_status?: "verified" | "blocked";
+        trust_directory_id?: string;
+        trust_directory_hash?: string;
+      };
+      trust_directory?: {
+        status: "verified" | "blocked" | "invalid";
+        directory_id?: string;
+        directory_hash?: string;
+      };
+      deployment_identity?: { image_digest: string; commit_sha: string; migration_head: string } | null;
+      deployment_identity_failures?: string[];
+    };
+    custody: {
+      status: "accepted" | "blocked" | "invalid" | "not_configured";
+      custody_id?: string;
+      received_by?: string;
+      generated_at?: string;
+      release_batch_id?: string;
+      artifact_count: number;
+      artifact_kinds: string[];
+      failures?: string[];
+    };
+    customer_execution_chain?: {
+      status: "passed" | "blocked" | "invalid" | "not_configured";
+      target?: string;
+      required_checks: string[];
+      attempt_count: number;
+      latest_execution_id?: string;
+      latest_receipt_hash?: string;
+      chain_hash?: string;
+      signature_policy?: string;
+      signatures_verified?: boolean;
+      deployment_identity?: { image_digest: string; commit_sha: string; migration_head: string } | null;
+      deployment_identity_failures?: string[];
+      executions: Array<{
+        execution_id: string;
+        attempt: number | null;
+        status: string;
+        lifecycle_status: string;
+        generated_at: string;
+        required_checks: string[];
+        signature_present: boolean;
+        deployment_identity?: { image_digest: string; commit_sha: string; migration_head: string } | null;
+      }>;
+      failures?: string[];
+    };
+    final_acceptance?: {
+      status: "not_configured" | "incomplete" | "blocked" | "verified";
+      reason_code?: string;
+      verification?: "trusted_signature" | "artifact_binding" | "pinned_dual_source_summary";
+      restore_verification_elapsed_ms?: number;
+      evidence_max_age_hours?: number;
+      policy?: "required" | "signed" | "dual_source";
+      missing?: string[];
+    };
+    customer_acceptance?: {
+      status: "accepted" | "conditional" | "blocked" | "invalid" | "not_configured";
+      decision?: string;
+      operator_id?: string;
+      approver_id?: string;
+      accepted_at?: string;
+      event_count: number;
+      event_types: string[];
+      acknowledged_failure_codes?: string[];
+      failures?: string[];
+      release_id?: string;
+      release_batch_id?: string;
+      tenant_id?: string;
+      acceptance_hash?: string;
+      customer_execution_scope_hash?: string;
+      customer_acceptance_sla_policy_hash?: string;
+      sla?: {
+        status: "not_configured" | "pending" | "met" | "overdue" | "unavailable" | "invalid";
+        submission_status: "not_configured" | "pending" | "met" | "overdue" | "unavailable" | "invalid";
+        remediation_status: "not_applicable" | "not_configured" | "pending" | "overdue" | "unavailable" | "invalid";
+        started_at?: string;
+        started_from?: "release_archive" | "preflight" | "readiness";
+        due_at?: string;
+        submission_hours?: number;
+        remediation_due_at?: string;
+        remediation_hours?: number;
+        policy?: {
+          status: "not_configured" | "approved" | "invalid";
+          policy_ref?: string;
+          policy_hash?: string;
+          submission_hours?: number;
+          remediation_hours?: number;
+          effective_from?: string;
+          expires_at?: string;
+          failures?: string[];
+        };
+      };
+    };
+  };
+  release_archive?: {
+    status: "ready" | "blocked" | "invalid" | "not_configured";
+    release_id?: string;
+    target?: string;
+    generated_at?: string;
+    tenant_id?: string;
+    retention_until?: string;
+    retention_status?: "active" | "expired" | "invalid" | "not_declared";
+    retention_policy_ref?: string;
+    archive_hash?: string;
+    failures?: string[];
+    artifact_count: number;
+    artifact_kinds: string[];
+  };
+  release_archive_history?: {
+    status: "loaded" | "empty" | "invalid" | "not_configured";
+    invalid_count: number;
+    entries: Array<{
+      status: "ready";
+      release_id: string;
+      target: string;
+      generated_at: string;
+      tenant_id?: string;
+      retention_until?: string;
+      retention_status?: "active" | "expired" | "invalid" | "not_declared";
+      retention_policy_ref?: string;
+      archive_hash?: string;
+      artifact_count: number;
+      artifact_kinds: string[];
+    }>;
+    comparison?: {
+      status: "available" | "unavailable";
+      current_release_id?: string;
+      previous_release_id?: string;
+      artifact_count_delta?: number;
+      artifact_kinds_added?: string[];
+      artifact_kinds_removed?: string[];
+    };
+  };
+  release_event_log?: {
+    status: "accepted" | "blocked" | "invalid" | "not_configured";
+    release_id?: string;
+    release_batch_id?: string;
+    target?: string;
+    generated_at?: string;
+    tenant_id?: string;
+    log_hash?: string;
+    trust_directory?: {
+      status: "verified" | "blocked" | "invalid";
+      directory_id?: string;
+      directory_hash?: string;
+    };
+    signature?: {
+      algorithm?: string;
+      key_id?: string;
+      public_key_fingerprint?: string;
+      trust_status?: "verified" | "blocked" | "missing";
+      trust_directory_id?: string;
+      trust_directory_hash?: string;
+    };
+    event_count: number;
+    rollback_state?: "active" | "revoked" | "review" | "rollback_executed" | "rollback_failed" | "restored" | "unknown";
+    failures: string[];
+    timeline: Array<{
+      event_type: string;
+      occurred_at: string;
+      actor_ref?: string;
+      actor_role?: string;
+      change_ticket_ref?: string;
+      reason_code?: string;
+      event_hash?: string;
+    }>;
+  };
+  rollback_decision?: {
+    decision: "clear" | "blocked" | "review_required";
+    recommended_action: "continue_release" | "stop_release_before_activation" | "prepare_manual_rollback_review";
+    can_auto_execute: boolean;
+    reason: string;
+    reason_codes: string[];
+    archive_status: string;
+    rollback_reference_available: boolean;
+    release_id?: string;
+    evidence_refs: Array<{ kind: string; status: string }>;
+  };
 };
 
 export type SlaScanResult = {
@@ -3892,10 +4752,17 @@ export type RiskEvent = {
 };
 
 export type FacilitySummary = {
+  as_of: string;
   total_facilities: number;
   active_facilities: number;
   approved_limit: number;
   used_limit: number;
+  active_used_limit: number;
+  restricted_used_limit: number;
+  frozen_used_limit: number;
+  expired_used_limit: number;
+  closed_used_limit: number;
+  other_used_limit: number;
   available_limit: number;
   high_utilization_facilities: number;
   unresolved_alerts: number;
@@ -3999,9 +4866,24 @@ export type TenantAssetCatalog = {
   items: TenantAssetCatalogItem[];
 };
 
+export type DecisionInputPolicyChange = {
+  schema_version: "decision-input-policy-change-v1"; id: string; tenant_id: string;
+  base_policy: DecisionInputQualityPolicy; base_policy_hash: string; base_policy_version: number;
+  base_tenant_row_version: number; candidate_policy: DecisionInputQualityPolicy; candidate_policy_hash: string;
+  proposal_hash: string; change_reason: string; created_by: string; created_by_name: string;
+  status: "pending_review" | "approved" | "rejected" | "cancelled";
+  impact: Array<{scenario: string; before: DecisionInputQualityMode; after: DecisionInputQualityMode; direction: "relax" | "tighten"}>;
+  integrity_valid: boolean; base_current: boolean; row_version: number;
+  reviewed_by: string | null; reviewed_by_name: string | null; review_comment: string | null;
+  reviewed_at: string | null; applied_policy_version: number | null; created_at: string | null;
+};
+
 export type TenantSummary = {
   id: string; name: string; deployment_mode: "saas" | "dedicated"; status: "active" | "suspended" | "disabled";
   data_region: string; membership_count: number; api_client_count: number; row_version: number;
+  decision_input_policy: DecisionInputQualityPolicy;
+  decision_input_policy_hash: string;
+  decision_input_policy_version: number;
   created_at: string | null; updated_at: string | null;
 };
 
@@ -4158,4 +5040,27 @@ export type NotificationDeliveryOperations = {
     delivery_id: string; channel_id: string; status: TenantNotificationDeliveryStatus;
     status_code: number | null; error: string; attempt_count: number; occurred_at: string;
   }>;
+};
+
+export type ScorecardCohortTimeEvidence = {
+  schema_version: "scorecard-cohort-time-v1"; cohort_date_field: string | null;
+  status: "not_configured" | "verified" | "overlap_or_not_later" | "unverifiable"; passed: boolean;
+  baseline_max_date: string | null; rule: string; scope: string; limitations: string[];
+  splits: Record<"training" | "validation" | "oot", {
+    eligible_count: number; valid_date_count: number; invalid_date_count: number;
+    min_date: string | null; max_date: string | null;
+  } | null>;
+};
+
+export type RatingModelCatalog = {
+  tenant_id: string;
+  input_checked: false;
+  items: Array<{key:string;name:string;version:string|null;source_scope:string|null;
+    status:"available"|"degraded"|"unavailable";reason_code:string|null;analysis_available:boolean}>;
+};
+export type TenantModelAnalysisMetadata = {
+  tenant_id: string;
+  model: ModelDetail;
+  platform_baseline: ModelDetail | null;
+  asset_resolution: NonNullable<RatingTrace["asset_resolution"]>;
 };

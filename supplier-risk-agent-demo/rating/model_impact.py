@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from typing import Callable
 
 from rating.models import DIMENSIONS
 from rating.rules import get_field_value
 from rating.scorecard import rate_counterparty
-from rating.enterprise_indicator_pool import build_model_indicator_details, evaluate_indicator_pool
+from rating.enterprise_indicator_pool import build_model_indicator_details
 
 
 EDITABLE_INDICATORS = [
@@ -60,7 +61,7 @@ TECH_EDITABLE_INDICATORS = [
 ]
 
 
-def get_editable_indicators(config: dict) -> list[dict]:
+def get_editable_indicators(config: dict, *, screening_indicators: list[dict] | None = None) -> list[dict]:
     if config.get("scorecard_type") == "corporate_credit_v2":
         native = CORPORATE_EDITABLE_INDICATORS
     elif config.get("scorecard_type") == "tech_enterprise_basic":
@@ -75,15 +76,19 @@ def get_editable_indicators(config: dict) -> list[dict]:
         boundaries = [value for band in indicator.get("bins", []) for value in (band.get("lower"), band.get("upper")) if value is not None]
         rows.append({"path": indicator["field_path"], "label": f"[治理评分卡] {indicator['indicator_name']}", "unit": "数值", "step": 1.0, "min": min(boundaries, default=0) - 100, "max": max(boundaries, default=100) + 100, "source": "governed_scorecard"})
         existing_paths.add(indicator["field_path"])
-    for indicator in build_model_indicator_details(config):
+    for indicator in build_model_indicator_details(config) if screening_indicators is None else screening_indicators:
         if not indicator["enabled"] or indicator["scoring"]["type"] == "composite_boolean" or indicator["field_path"] in existing_paths:
             continue
+        if screening_indicators is not None and (indicator.get("layer") != "atomic" or indicator["data_type"] == "boolean"):
+            continue
         data_type = indicator["data_type"]
+        if data_type not in {"boolean", "count", "amount", "years", "numeric"}:
+            data_type = "numeric"
         rows.append(
             {
                 "path": indicator["field_path"],
-                "label": f"[企业风险池] {indicator['name']}",
-                "unit": {"boolean": "0/1", "count": "次", "amount": "元", "years": "年", "numeric": "数值"}[data_type],
+                "label": f"[{'当前筛查' if screening_indicators is not None else '企业风险池'}] {indicator['name']}",
+                "unit": indicator.get("input_unit") or {"boolean": "0/1", "count": "次", "amount": "元", "years": "年", "numeric": "单位待确认" if screening_indicators is not None else "数值"}[data_type],
                 "step": 10000.0 if data_type == "amount" else 0.01 if data_type == "numeric" else 1.0,
                 "min": 0.0,
                 "max": {"boolean": 1.0, "count": 100000.0, "amount": 100000000000.0, "years": 200.0, "numeric": 100000000000.0}[data_type],
@@ -94,8 +99,9 @@ def get_editable_indicators(config: dict) -> list[dict]:
     return rows
 
 
-def build_score_calculation_trace(counterparty: dict, config: dict) -> dict:
-    result = rate_counterparty(counterparty, config)
+def build_score_calculation_trace(counterparty: dict, config: dict, *, result: dict | None = None) -> dict:
+    if result is None:
+        result = rate_counterparty(counterparty, config)
     if not result.get("ok"):
         return {
             "ok": False,
@@ -167,22 +173,26 @@ def _build_governed_scorecard_trace(result: dict) -> dict:
     }
 
 
-def simulate_indicator_change(counterparty: dict, config: dict, field_path: str, new_value) -> dict:
+def simulate_indicator_change(counterparty: dict, config: dict, field_path: str, new_value,
+                              *, rating_executor: Callable[[dict], dict] | None = None) -> dict:
     changed = deepcopy(counterparty)
     old_value = get_field_value(counterparty, field_path)
     _set_field_value(changed, field_path, new_value)
-    before = rate_counterparty(counterparty, config)
-    after = rate_counterparty(changed, config)
+    execute = rating_executor or (lambda sample: rate_counterparty(sample, config))
+    before = execute(counterparty)
+    after = execute(changed)
     if not before.get("ok") or not after.get("ok"):
+        failed = before if not before.get("ok") else after
         return {
             "ok": False,
             "error": before.get("error") or after.get("error") or "当前模型配置无法完成敏感性分析",
             "field_path": field_path,
             "old_value": old_value,
             "new_value": new_value,
+            **{key: deepcopy(failed[key]) for key in ("error_code", "input_errors") if key in failed},
         }
-    risk_before = before.get("enterprise_risk_screening") or evaluate_indicator_pool(counterparty, config)
-    risk_after = after.get("enterprise_risk_screening") or evaluate_indicator_pool(changed, config)
+    risk_before = before.get("enterprise_risk_screening")
+    risk_after = after.get("enterprise_risk_screening")
     policy_hits_before = [item["id"] for item in before.get("risk_screening_policy", {}).get("hits", [])]
     policy_hits_after = [item["id"] for item in after.get("risk_screening_policy", {}).get("hits", [])]
     return {
@@ -204,8 +214,8 @@ def simulate_indicator_change(counterparty: dict, config: dict, field_path: str,
             "业务风险档位变化": f"{before.get('business_risk_band', '-')} → {after.get('business_risk_band', '-')}",
             "财务风险档位变化": f"{before.get('financial_risk_band', '-')} → {after.get('financial_risk_band', '-')}",
             "完整度变化": round(after.get("data_completeness", 0) - before.get("data_completeness", 0), 4),
-            "企业风险筛查分变化": round(risk_after["normalized_score"] - risk_before["normalized_score"], 1),
-            "企业风险完整度变化": round(risk_after["completeness"] - risk_before["completeness"], 4),
+            "企业风险筛查分变化": round(risk_after["normalized_score"] - risk_before["normalized_score"], 1) if risk_before and risk_after else None,
+            "企业风险完整度变化": round(risk_after["completeness"] - risk_before["completeness"], 4) if risk_before and risk_after else None,
             "企业风险贷策命中变化": f"{','.join(policy_hits_before) or '无'} → {','.join(policy_hits_after) or '无'}",
         },
     }

@@ -394,7 +394,8 @@ def upgrade() -> None:
         "INSERT INTO tenants (id, name, deployment_mode, status, data_region, row_version) "
         "SELECT :id, :name, 'saas', 'active', 'cn', 1 "
         "WHERE NOT EXISTS (SELECT 1 FROM tenants WHERE id = :id)"
-    ), {"id": LEGACY_TENANT_ID, "name": "恒信演示租户"})
+    ).bindparams(sa.bindparam("id", type_=sa.String(128)), sa.bindparam("name", type_=sa.String(255))),
+        {"id": LEGACY_TENANT_ID, "name": "恒信演示租户"})
     for table in (DATASETS, SNAPSHOTS, REPLAYS, COMPARISONS, EXCEPTIONS):
         op.add_column(table, sa.Column("tenant_id", sa.String(128), nullable=True))
         op.execute(sa.text(f"UPDATE {table} SET tenant_id = :tenant_id WHERE tenant_id IS NULL").bindparams(tenant_id=LEGACY_TENANT_ID))
@@ -435,6 +436,10 @@ def upgrade() -> None:
     op.create_index("ix_rule_center_replay_dataset_snapshots_tenant_id", SNAPSHOTS, ["tenant_id"])
     op.create_index("ix_rule_center_replay_snapshot_tenant_dataset_created", SNAPSHOTS, ["tenant_id", "dataset_id", "created_at"])
 
+    # PostgreSQL requires the referenced composite key before adding its FK.
+    with op.batch_alter_table(COMPARISONS) as batch:
+        batch.create_unique_constraint("uq_rule_center_replay_comparison_tenant_id", ["tenant_id", "id"])
+
     for table, old_columns, fk_name, tenant_fk, composite_fk, target, ondelete in (
         (REPLAYS, ["dataset_snapshot_id"], "fk_rule_center_replay_snapshot", "fk_replay_run_tenant", "fk_rule_center_replay_run_tenant_snapshot", SNAPSHOTS, "RESTRICT"),
         (COMPARISONS, ["dataset_snapshot_id"], None, "fk_replay_comparison_tenant", "fk_rule_center_replay_comparison_tenant_snapshot", SNAPSHOTS, "RESTRICT"),
@@ -447,9 +452,6 @@ def upgrade() -> None:
             batch.alter_column("tenant_id", existing_type=sa.String(128), nullable=False)
             batch.create_foreign_key(tenant_fk, "tenants", ["tenant_id"], ["id"], ondelete="CASCADE")
             batch.create_foreign_key(composite_fk, target, ["tenant_id", old_columns[0]], ["tenant_id", "id"], ondelete=ondelete)
-
-    with op.batch_alter_table(COMPARISONS) as batch:
-        batch.create_unique_constraint("uq_rule_center_replay_comparison_tenant_id", ["tenant_id", "id"])
 
     for table in (REPLAYS, COMPARISONS, EXCEPTIONS):
         op.create_index(f"ix_{table}_tenant_id", table, ["tenant_id"])
@@ -532,8 +534,10 @@ def downgrade() -> None:
         batch.drop_constraint("fk_rule_center_replay_comparison_tenant_snapshot", type_="foreignkey")
         batch.drop_constraint("fk_replay_comparison_tenant", type_="foreignkey")
         batch.create_foreign_key("fk_replay_comparison_snapshot", SNAPSHOTS, ["dataset_snapshot_id"], ["id"], ondelete="RESTRICT")
-        batch.alter_column("champion_pipeline_version", existing_type=sa.String(128), type_=sa.Integer(), existing_nullable=True)
-        batch.alter_column("challenger_pipeline_version", existing_type=sa.String(128), type_=sa.Integer(), existing_nullable=True)
+        batch.alter_column("champion_pipeline_version", existing_type=sa.String(128), type_=sa.Integer(), existing_nullable=True,
+            postgresql_using="champion_pipeline_version::integer")
+        batch.alter_column("challenger_pipeline_version", existing_type=sa.String(128), type_=sa.Integer(), existing_nullable=True,
+            postgresql_using="challenger_pipeline_version::integer")
         batch.drop_column("assets_hash")
         batch.drop_column("asset_snapshot_json")
         batch.drop_column("tenant_id")

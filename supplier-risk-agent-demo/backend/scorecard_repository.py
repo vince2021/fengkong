@@ -10,11 +10,15 @@ from uuid import uuid4
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.orm.exc import StaleDataError
 
 from backend.db_models import DecisionPipelineDefinition, ModelChangeRecord, ModelReleaseRecord, ModelSnapshotRecord, RuleCenterReleasePackage, RuleCenterReleasePackageMember, RuleCenterReplayDataset, RuleCenterReplayDatasetSnapshot, RuleDefinition, RuleSetDefinition, ScorecardDefinition, ScorecardDevelopmentRun, ScorecardMonitoringSavedView, ScorecardMonitoringSchedulerLease, ScorecardMonitoringSchedulerRun, ScorecardMonitoringSlaPolicy, ScorecardValidationMonitoringEvent, ScorecardValidationMonitoringPlan, ScorecardValidationPolicy
-from backend.repository import AuditRepository, ConcurrentUpdateError, NotificationRepository, RuleCenterReplayDatasetRepository, content_hash
-from backend.scorecard_development import DEFAULT_VALIDATION_THRESHOLDS, analyze_scorecard_validation
+from backend.repository import AuditRepository, ConcurrentUpdateError, NotificationRepository, RuleCenterReplayDatasetRepository, content_hash, replace_asset_config
+from backend.scorecard_development import CURRENT_SCORECARD_REPORT_VERSION, DEFAULT_VALIDATION_THRESHOLDS, analyze_scorecard_validation
+from rating.scorecard_validation_thresholds import normalized_validation_thresholds
+from rating.scorecard_development_parameters import normalized_development_numbers
+from rating.scorecard_exclusions import EXCLUSION_MATCHING_VERSION, normalized_exclusion_rules
 from backend.scorecard_validation import validate_scorecard
 from backend.tenant_registry import active_business_tenant_ids
 
@@ -67,10 +71,11 @@ class ScorecardRepository:
             self._verified_snapshot(tenant_id, record.oot_snapshot_id, "时间外集")
         run = self._development_run(record)
         gate = run["report"].get("validation_gate") or {}
-        if run["report"].get("schema_version") != "scorecard-development-report-v4":
-            raise ValueError("评分卡开发验证不是当前 v4 门禁证据，请重新运行")
+        if run["report"].get("schema_version") != CURRENT_SCORECARD_REPORT_VERSION:
+            raise ValueError("评分卡开发验证缺少当前入组日期顺序、样本时间核验、计分覆盖及概率门禁证据，请重新运行")
         if not run["integrity_valid"]:
             raise ValueError("评分卡开发验证证据完整性校验失败")
+        self._require_valid_run_thresholds(record)
         if run["review_status"] != "approved" or not run["review_integrity_valid"]:
             raise ValueError("评分卡开发验证尚未完成有效的独立批准")
         if not gate.get("passed"):
@@ -346,6 +351,7 @@ class ScorecardRepository:
         for key in ("name", "description", "scorecard_asset_id", "validation_policy_id", "training_dataset_id", "validation_dataset_id", "oot_dataset_id", "cadence", "timezone_name", "enabled", "owner"):
             setattr(record, key, plan.get(key))
         record.run_config_json = plan["run_config"]
+        flag_modified(record, "run_config_json")
         record.next_run_at = self._as_utc(plan["next_run_at"])
         record.updated_by = actor
         self.audit.append("scorecard_validation_monitoring_plan", record.id, "monitoring_plan_updated", actor, {"code": record.code, "enabled": record.enabled, "cadence": record.cadence, "next_run_at": record.next_run_at.isoformat()})
@@ -800,8 +806,11 @@ class ScorecardRepository:
                 raise ValueError("复验运行必须固定预警计划的验证策略且策略证据完整")
             if not run.get("integrity_valid"):
                 raise ValueError("复验运行证据完整性校验失败")
+            if (run.get("report") or {}).get("schema_version") != CURRENT_SCORECARD_REPORT_VERSION:
+                raise ValueError("复验运行缺少当前入组日期顺序、计分覆盖门禁及样本时间核验证据，请重新运行")
             if not ((run.get("report") or {}).get("validation_gate") or {}).get("passed"):
                 raise ValueError("复验运行门禁未通过，不能提交独立复验")
+            self._require_valid_run_thresholds(run_record)
             record.status, record.remediation_result = "pending_revalidation", payload["remediation_result"]
             record.remediated_by, record.remediated_at = actor, now
             record.revalidation_run_id, record.revalidation_evidence_hash = run["id"], run["evidence_hash"]
@@ -811,6 +820,14 @@ class ScorecardRepository:
                 raise ValueError("只有待复验预警可以审核，且必须填写复验结论")
             if actor == record.remediated_by:
                 raise PermissionError("整改执行人与独立复验人必须分离")
+            if payload["decision"] == "pass":
+                run_record = self.session.get(ScorecardDevelopmentRun, record.revalidation_run_id)
+                if run_record is None or not self._development_run(run_record)["integrity_valid"]:
+                    raise ValueError("复验运行证据完整性校验失败")
+                if (run_record.report_json.get("schema_version") != CURRENT_SCORECARD_REPORT_VERSION
+                        or not (run_record.report_json.get("validation_gate") or {}).get("passed")):
+                    raise ValueError("复验运行须有当前且通过的验证门禁")
+                self._require_valid_run_thresholds(run_record)
             record.revalidation_conclusion = payload["conclusion"]
             record.revalidated_by, record.revalidated_by_name, record.revalidated_at = actor, actor_name, now
             if payload["decision"] == "pass":
@@ -1022,6 +1039,7 @@ class ScorecardRepository:
         record.is_default = config["is_default"]
         record.applicable_scorecard_codes = config["applicable_scorecard_codes"]
         record.thresholds_json, record.config_hash, record.change_reason = config["thresholds"], content_hash(config), reason
+        flag_modified(record, "thresholds_json")
         self.audit.append("scorecard_validation_policy", record.id, "validation_policy_draft_updated", actor, {"config_hash": record.config_hash})
         self._commit("验证策略草稿更新发生并发冲突")
         self.session.refresh(record)
@@ -1036,6 +1054,7 @@ class ScorecardRepository:
             raise PermissionError("只能提交本人创建的验证策略草稿")
         if record.config_hash != content_hash(self._policy_config(record)):
             raise ValueError("验证策略配置哈希不一致")
+        normalized_validation_thresholds(record.thresholds_json)
         record.status, record.submitted_at = "submitted", datetime.now(timezone.utc)
         self.audit.append("scorecard_validation_policy", record.id, "validation_policy_submitted", actor, {"config_hash": record.config_hash})
         self._commit("验证策略提交发生并发冲突")
@@ -1051,6 +1070,8 @@ class ScorecardRepository:
             raise PermissionError("提交人不能复核自己的验证策略")
         if record.config_hash != content_hash(self._policy_config(record)):
             raise ValueError("验证策略配置哈希不一致")
+        if decision != "reject":
+            normalized_validation_thresholds(record.thresholds_json)
         now = datetime.now(timezone.utc)
         record.reviewed_by, record.reviewed_by_name = actor, actor_name
         record.review_comment, record.reviewed_at = comment, now
@@ -1072,9 +1093,13 @@ class ScorecardRepository:
         self.session.refresh(record)
         return self._validation_policy(record)
 
-    def create_development_run(
-        self, tenant_id: str, payload: dict, actor: str, actor_name: str
-    ) -> dict:
+    def _prepare_development_evidence(self, tenant_id: str, payload: dict) -> dict:
+        """Resolve and analyze once, without creating persistent or audit records."""
+        payload = {**payload, **normalized_development_numbers(payload)}
+        payload.pop("expected_preflight_hash", None)
+        payload["exclusion_rules"] = normalized_exclusion_rules(payload.get("exclusion_rules", []))
+        if "validation_thresholds" in payload:
+            normalized_validation_thresholds(payload["validation_thresholds"])
         asset = self.session.get(ScorecardDefinition, payload["scorecard_asset_id"])
         if asset is None or asset.status != "published":
             raise LookupError("已发布评分卡资产不存在")
@@ -1107,7 +1132,7 @@ class ScorecardRepository:
             policy["validation_thresholds"] = deepcopy(validation_policy.thresholds_json)
             policy["validation_policy"] = self._policy_snapshot(validation_policy)
         else:
-            policy["validation_thresholds"] = {**DEFAULT_VALIDATION_THRESHOLDS, **(policy.get("validation_thresholds") or {})}
+            policy["validation_thresholds"] = normalized_validation_thresholds(policy.get("validation_thresholds", {}))
         snapshots = {
             "training": self._snapshot_payload(snapshot),
             "validation": self._snapshot_payload(validation_snapshot) if validation_snapshot else None,
@@ -1126,23 +1151,53 @@ class ScorecardRepository:
         }
         if validation_policy:
             evidence.update({"validation_policy_id": validation_policy.id, "validation_policy_hash": validation_policy.config_hash})
+        return evidence
+
+    @staticmethod
+    def _development_preflight_hash(tenant_id: str, evidence: dict) -> str:
+        return content_hash({"schema_version": "scorecard-development-preflight-v1", "tenant_id": tenant_id, "evidence": evidence})
+
+    def preflight_development_run(self, tenant_id: str, payload: dict) -> dict:
+        evidence = self._prepare_development_evidence(tenant_id, payload)
+        return {"schema_version": "scorecard-development-preflight-v1", "read_only": True,
+                "preflight_hash": self._development_preflight_hash(tenant_id, evidence), **evidence}
+
+    def create_development_run(
+        self, tenant_id: str, payload: dict, actor: str, actor_name: str
+    ) -> dict:
+        evidence = self._prepare_development_evidence(tenant_id, payload)
+        expected = payload.get("expected_preflight_hash")
+        if expected is not None and expected != self._development_preflight_hash(tenant_id, evidence):
+            raise ConcurrentUpdateError("评分卡、快照或验证口径已变化，请重新预检后固化证据")
+        report = evidence["report"]
+        evidence_hash = content_hash(evidence)
+        existing = self.session.scalar(select(ScorecardDevelopmentRun).where(
+            ScorecardDevelopmentRun.evidence_hash == evidence_hash,
+        ))
+        if existing is not None:
+            return self._development_run(existing)
         record = ScorecardDevelopmentRun(
-            id=str(uuid4()), scorecard_asset_id=asset.id, scorecard_code=asset.code,
-            scorecard_version=asset.version, scorecard_config_hash=asset.config_hash,
-            validation_policy_id=validation_policy.id if validation_policy else None,
-            validation_policy_hash=validation_policy.config_hash if validation_policy else None,
-            dataset_snapshot_id=snapshot.id, dataset_snapshot_hash=snapshot.content_hash,
-            validation_snapshot_id=validation_snapshot.id if validation_snapshot else None,
-            validation_snapshot_hash=validation_snapshot.content_hash if validation_snapshot else None,
-            oot_snapshot_id=oot_snapshot.id if oot_snapshot else None,
-            oot_snapshot_hash=oot_snapshot.content_hash if oot_snapshot else None,
-            label_policy_json=policy, report_json=report, evidence_hash=content_hash(evidence),
+            id=str(uuid4()),
+            **{key: evidence.get(key) for key in (
+                "scorecard_asset_id", "scorecard_code", "scorecard_version", "scorecard_config_hash",
+                "validation_policy_id", "validation_policy_hash", "dataset_snapshot_id", "dataset_snapshot_hash",
+                "validation_snapshot_id", "validation_snapshot_hash", "oot_snapshot_id", "oot_snapshot_hash")},
+            label_policy_json=evidence["label_policy"], report_json=report, evidence_hash=evidence_hash,
             evidence_level=report["evidence_level"], review_status="pending_review",
             created_by=actor, created_by_name=actor_name,
         )
         self.session.add(record)
-        self.session.flush()
-        self.audit.append("scorecard_development_run", record.id, "scorecard_development_run_created", actor_name, {"scorecard_code": asset.code, "scorecard_version": asset.version, "dataset_snapshot_id": snapshot.id, "evidence_level": record.evidence_level, "evidence_hash": record.evidence_hash})
+        try:
+            self.session.flush()
+        except IntegrityError:
+            self.session.rollback()
+            existing = self.session.scalar(select(ScorecardDevelopmentRun).where(
+                ScorecardDevelopmentRun.evidence_hash == evidence_hash,
+            ))
+            if existing is not None:
+                return self._development_run(existing)
+            raise
+        self.audit.append("scorecard_development_run", record.id, "scorecard_development_run_created", actor_name, {"scorecard_code": record.scorecard_code, "scorecard_version": record.scorecard_version, "dataset_snapshot_id": record.dataset_snapshot_id, "evidence_level": record.evidence_level, "evidence_hash": record.evidence_hash})
         self.session.commit()
         self.session.refresh(record)
         return self._development_run(record)
@@ -1161,13 +1216,20 @@ class ScorecardRepository:
         if not current["integrity_valid"]:
             raise ValueError("验证证据完整性校验失败，不能审核")
         gate = record.report_json.get("validation_gate") or {}
+        if decision == "approve" and record.report_json.get("schema_version") != CURRENT_SCORECARD_REPORT_VERSION:
+            raise ValueError("验证运行缺少当前入组日期顺序、计分覆盖门禁及样本时间核验证据，请重新运行；旧证据仍可驳回")
+        if decision == "approve":
+            self._require_valid_run_thresholds(record)
         if decision == "approve" and not gate.get("passed"):
             raise ValueError("验证门禁未通过，不能批准；请驳回并重新运行验证")
         record.review_status = "approved" if decision == "approve" else "rejected"
         record.reviewed_by = actor
         record.reviewed_by_name = actor_name
         record.review_comment = comment
-        record.reviewed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        # PostgreSQL timestamptz interprets naive values in the session zone.
+        # Keep UTC explicit so the persisted timestamp still verifies against
+        # the review hash when the database session is not configured as UTC.
+        record.reviewed_at = datetime.now(timezone.utc)
         record.review_hash = content_hash(self._review_evidence(record))
         self.audit.append("scorecard_development_run", record.id, f"scorecard_development_{record.review_status}", actor_name, {"evidence_hash": record.evidence_hash, "review_hash": record.review_hash, "gate_passed": bool(gate.get("passed"))})
         self._commit("评分卡验证审核发生并发冲突")
@@ -1190,7 +1252,10 @@ class ScorecardRepository:
             dataset = self.session.get(RuleCenterReplayDataset, dataset_id)
             if dataset is None or dataset.status != "active":
                 raise LookupError("持续验证计划绑定的数据集不存在或未启用")
-        config = plan.get("run_config") or {}
+        config = plan.get("run_config", {})
+        numbers = normalized_development_numbers(config)
+        config = {**config, **numbers}
+        config["exclusion_rules"] = normalized_exclusion_rules(config.get("exclusion_rules", []))
         segment_fields = config.get("segment_fields") or []
         sensitive_fields = config.get("sensitive_attribute_fields") or []
         if len(segment_fields) != len(set(segment_fields)) or len(sensitive_fields) != len(set(sensitive_fields)):
@@ -1578,6 +1643,8 @@ class ScorecardRepository:
 
     def create_draft(self, definition: dict, reason: str, actor: str, actor_name: str) -> dict:
         validation = validate_scorecard(definition)
+        if not validation["valid"]:
+            raise ValueError("评分卡配置校验未通过：" + "；".join(validation["errors"]))
         code = definition["code"]
         existing_draft = self.session.scalars(
             select(ModelChangeRecord).where(
@@ -1616,8 +1683,11 @@ class ScorecardRepository:
             raise PermissionError("只能修改本人创建的评分卡草稿")
         if definition["code"] != record.template_key:
             raise ValueError("评分卡编码创建后不可修改")
-        record.config_json = deepcopy(definition)
-        record.validation_json = validate_scorecard(definition)
+        validation = validate_scorecard(definition)
+        if not validation["valid"]:
+            raise ValueError("评分卡配置校验未通过：" + "；".join(validation["errors"]))
+        replace_asset_config(record, definition)
+        record.validation_json = validation
         record.impact_json = self._impact(definition)
         record.change_reason = reason
         self.audit.append("scorecard_change", record.id, "scorecard_draft_updated", actor, {"config_hash": content_hash(definition)})
@@ -2032,7 +2102,7 @@ class ScorecardRepository:
             "code": str(payload["code"]).strip().upper(), "name": str(payload["name"]).strip(),
             "description": str(payload["description"]).strip(), "applicable_scorecard_codes": codes,
             "is_default": bool(payload.get("is_default")),
-            "thresholds": {**DEFAULT_VALIDATION_THRESHOLDS, **deepcopy(payload.get("thresholds") or {})},
+            "thresholds": normalized_validation_thresholds(payload.get("thresholds", {})),
         }
 
     @staticmethod
@@ -2088,10 +2158,56 @@ class ScorecardRepository:
             raise ValueError("只能使用当前生效的验证策略")
         if record.config_hash != content_hash(self._policy_config(record)):
             raise ValueError("验证策略配置哈希不一致")
+        normalized_validation_thresholds(record.thresholds_json)
         applicable = set(record.applicable_scorecard_codes or [])
         if applicable and scorecard_code not in applicable:
             raise ValueError(f"验证策略不适用于评分卡 {scorecard_code}")
         return record
+
+    def _require_valid_run_thresholds(self, record: ScorecardDevelopmentRun) -> None:
+        """Hashes preserve history; fresh governance also needs semantic validity."""
+        normalized_development_numbers(record.label_policy_json)
+        rules = normalized_exclusion_rules((record.label_policy_json or {}).get("exclusion_rules", []))
+        exclusion_evidence = record.report_json.get("exclusion_evidence") or {}
+        if (exclusion_evidence.get("schema_version") != EXCLUSION_MATCHING_VERSION
+                or exclusion_evidence.get("comparison") != "json_type_aware"
+                or type(exclusion_evidence.get("rule_count")) is not int
+                or exclusion_evidence["rule_count"] != len(rules)):
+            raise ValueError("验证运行缺少当前类型明确的样本排除证据，请重新运行")
+        selection_evidence = record.report_json.get("sample_selection_evidence") or {}
+        if selection_evidence.get("schema_version") != "scorecard-sample-selection-v1":
+            raise ValueError("验证运行缺少逐集合样本时间核验证据，请重新运行")
+        numbers = normalized_development_numbers(record.label_policy_json)
+        time_required = bool(numbers["maturity_days"] > 0 or record.label_policy_json.get("observation_start") or record.label_policy_json.get("observation_end"))
+        for split in ("training", "validation", "oot"):
+            metrics = (record.report_json.get("performance") or {}).get(split)
+            selection = (selection_evidence.get("splits") or {}).get(split)
+            if metrics is None and selection is None:
+                continue
+            if not isinstance(selection, dict) or not isinstance(metrics, dict):
+                raise ValueError("验证运行样本筛选集合与计分集合不一致，请重新运行")
+            counts = ("snapshot_sample_count", "excluded_count", "outside_window_count", "immature_count",
+                      "time_unverifiable_count", "labeled_time_unverifiable_count", "unlabeled_count", "eligible_sample_count")
+            if any(type(selection.get(key)) is not int or selection[key] < 0 for key in counts):
+                raise ValueError("验证运行样本时间核验数量无效，请重新运行")
+            if (selection.get("observation_time_required") is not time_required
+                    or selection["labeled_time_unverifiable_count"] > selection["time_unverifiable_count"]
+                    or selection["eligible_sample_count"] != metrics.get("eligible_sample_count")
+                    or sum(selection[key] for key in ("excluded_count", "outside_window_count", "immature_count",
+                           "time_unverifiable_count", "unlabeled_count", "eligible_sample_count")) != selection["snapshot_sample_count"]):
+                raise ValueError("验证运行样本筛选与时间口径不一致，请重新运行")
+            if selection["labeled_time_unverifiable_count"]:
+                raise ValueError("验证运行仍有无法核验观察时间的标签，请补齐真实时间后重新运行")
+        thresholds = normalized_validation_thresholds((record.label_policy_json or {}).get("validation_thresholds"))
+        gate = record.report_json.get("validation_gate") or {}
+        if thresholds != normalized_validation_thresholds(gate.get("thresholds")):
+            raise ValueError("验证报告门槛与固定标签策略不一致，请重新运行")
+        if record.validation_policy_id:
+            policy = self._get_validation_policy(record.validation_policy_id)
+            snapshot = (record.label_policy_json or {}).get("validation_policy") or {}
+            if (thresholds != normalized_validation_thresholds(policy.thresholds_json)
+                    or thresholds != normalized_validation_thresholds(snapshot.get("thresholds"))):
+                raise ValueError("验证运行门槛与固定机构策略不一致，请重新运行")
 
     def _development_run(self, record: ScorecardDevelopmentRun) -> dict:
         evidence = {
@@ -2100,7 +2216,7 @@ class ScorecardRepository:
             "dataset_snapshot_id": record.dataset_snapshot_id, "dataset_snapshot_hash": record.dataset_snapshot_hash,
             "label_policy": record.label_policy_json, "report": record.report_json,
         }
-        has_supplemental_snapshots = record.report_json.get("schema_version") in {"scorecard-development-report-v2", "scorecard-development-report-v3", "scorecard-development-report-v4"}
+        has_supplemental_snapshots = record.report_json.get("schema_version") in {"scorecard-development-report-v2", "scorecard-development-report-v3", "scorecard-development-report-v4", "scorecard-development-report-v5", "scorecard-development-report-v6", "scorecard-development-report-v7", "scorecard-development-report-v8", CURRENT_SCORECARD_REPORT_VERSION}
         if has_supplemental_snapshots:
             evidence.update({
                 "validation_snapshot_id": record.validation_snapshot_id,

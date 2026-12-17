@@ -1,0 +1,14 @@
+{
+  "config_version": "s3-retention-probe-config-v1",
+  "target": "pilot",
+  "endpoint_url": "https://<approved-s3-endpoint>",
+  "region": "<actual-region>",
+  "bucket": "<actual-bucket>",
+  "expected_bucket_owner": "<12-digit-actual-owner>",
+  "object_key": "<approved-object-key>",
+  "version_id": "<independently-selected-non-null-version-id>",
+  "expected_sha256": "<independently-confirmed-content-sha256>",
+  "expected_size_bytes": 0,
+  "retention_mode": "COMPLIANCE",
+  "minimum_retain_until": "<approved-policy-minimum-with-timezone>"
+}

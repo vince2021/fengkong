@@ -1,0 +1,26 @@
+{
+  "schema_version": "backup-restore-evidence-v1",
+  "passed": false,
+  "execution_id": "replace-with-current-execution-id",
+  "environment": "customer-sandbox-name",
+  "tenant_id": "customer-tenant-reference",
+  "backup_reference": "backup-run-reference",
+  "restore_reference": "restore-run-reference",
+  "restore_target": {
+    "host": "restored-db-hostname",
+    "database": "restored-database-name",
+    "schema": "public"
+  },
+  "restore_observation": {
+    "migration_head": "20261001_0118",
+    "decision_smoke_reference": "restore-smoke-run-reference"
+  },
+  "checks": {
+    "backup_created": "not_run",
+    "checksum_verified": "not_run",
+    "restore_completed": "not_run",
+    "migration_head_verified": "not_run",
+    "decision_smoke": "not_run"
+  },
+  "notes": "仅填写脱敏引用和结果；不要写入数据库密码、连接串、备份密钥或客户业务明细。"
+}

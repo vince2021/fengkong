@@ -11,14 +11,19 @@ import backend.database as database
 from backend.database import Base
 from backend.db_models import (
     AuditEventRecord,
+    ModelChangeRecord,
     RuleCenterReplayComparisonException,
     RuleCenterReplayComparisonRun,
     RuleCenterReplayDataset,
     RuleCenterReplayDatasetSnapshot,
+    ScorecardDefinition,
 )
 from backend.main import app
-from backend.repository import RuleCenterReplayComparisonRepository, RuleCenterReplayDatasetRepository
+from backend.repository import DemoRepository, RuleCenterReplayComparisonRepository, RuleCenterReplayDatasetRepository
+from backend.scorecard_repository import ScorecardRepository
 from tests.database_support import IsolatedTestDatabase
+from tests.test_scorecard_center import scorecard
+from rating.model_weight_validation import GENERIC_DIMENSIONS
 
 TENANT_ID = "tenant-demo-hengxin"
 
@@ -27,7 +32,9 @@ class _Models:
     def get_config(self, _demo, key):
         if key not in {"champion", "challenger"}:
             return None
-        return {"version": "1.0" if key == "champion" else "2.0", "decision_pipeline_code": ""}
+        return {"version": "1.0" if key == "champion" else "2.0", "decision_pipeline_code": "",
+                "weights": {key: 0.25 for key in GENERIC_DIMENSIONS},
+                "thresholds": DemoRepository().get_template("general")["thresholds"]}
 
 
 def _rate(sample, config):
@@ -41,22 +48,19 @@ def _rate(sample, config):
 
 
 class _CrossScaleModels:
+    def __init__(self, binding):
+        self.binding = binding
+
     def get_config(self, _demo, key):
         if key == "champion":
-            return {"version": "1.0", "decision_pipeline_code": ""}
+            return {"version": "1.0", "decision_pipeline_code": "",
+                    "weights": {key: 0.25 for key in GENERIC_DIMENSIONS},
+                    "thresholds": DemoRepository().get_template("general")["thresholds"]}
         if key == "challenger":
             return {
                 "version": "2.0",
                 "decision_pipeline_code": "",
-                "scorecard_binding": {
-                    "config": {
-                        "score_scale": {
-                            "min": 300,
-                            "max": 900,
-                            "higher_is_better": True,
-                        }
-                    }
-                },
+                "scorecard_binding": self.binding,
             }
         return None
 
@@ -107,6 +111,8 @@ class TestRuleCenterReplayComparisons(unittest.TestCase):
         with database.SessionLocal() as session:
             session.query(RuleCenterReplayComparisonException).delete()
             session.query(RuleCenterReplayComparisonRun).delete()
+            session.query(ScorecardDefinition).filter(ScorecardDefinition.code == "CROSS_SCALE_SCORE").delete()
+            session.query(ModelChangeRecord).filter(ModelChangeRecord.entity_type == "scorecard", ModelChangeRecord.template_key == "CROSS_SCALE_SCORE").delete()
             session.query(RuleCenterReplayDatasetSnapshot).delete()
             session.query(RuleCenterReplayDataset).delete()
             session.query(AuditEventRecord).delete()
@@ -205,6 +211,17 @@ class TestRuleCenterReplayComparisons(unittest.TestCase):
         self.assertTrue(any("不能验证 Challenger" in item for item in result["gate"]["warnings"]))
 
     @patch("rating.scorecard.rate_counterparty", side_effect=_rate)
+    def test_quality_evidence_requirement_blocks_unbound_snapshot(self, _mock):
+        snapshot_id = self._snapshot()
+        payload = self._payload(snapshot_id)
+        payload["require_quality_evidence"] = True
+        with database.SessionLocal() as session:
+            with self.assertRaisesRegex(ValueError, "要求已通过的数据合同质量证据"):
+                RuleCenterReplayComparisonRepository(session).run(
+                    TENANT_ID, payload, object(), _Models(), "maker", "制作者"
+                )
+
+    @patch("rating.scorecard.rate_counterparty", side_effect=_rate)
     def test_legacy_comparison_without_gate_requires_rerun(self, _mock):
         snapshot_id = self._snapshot()
         with database.SessionLocal() as session:
@@ -283,8 +300,13 @@ class TestRuleCenterReplayComparisons(unittest.TestCase):
             "max_ks_drop": 1,
         })
         with database.SessionLocal() as session:
+            scorecards = ScorecardRepository(session)
+            draft = scorecards.create_draft(scorecard("CROSS_SCALE_SCORE"), "合成跨刻度评分卡", "synthetic-maker", "合成制作者")
+            submitted = scorecards.submit(draft["id"], draft["row_version"], "synthetic-maker", False)
+            scorecards.review(draft["id"], submitted["row_version"], "publish", "跨刻度评分卡独立复核", "synthetic-reviewer", "合成复核人")
+            models = _CrossScaleModels(scorecards.binding_for_asset(scorecards.list_assets()[0]["id"]))
             result = RuleCenterReplayComparisonRepository(session).run(
-                TENANT_ID, payload, object(), _CrossScaleModels(), "maker", "制作者"
+                TENANT_ID, payload, object(), models, "maker", "制作者"
             )
         self.assertTrue(result["gate"]["passed"])
         self.assertEqual(result["config"]["score_comparison_basis"], "standardized_0_100")

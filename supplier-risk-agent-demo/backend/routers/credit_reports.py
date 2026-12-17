@@ -12,7 +12,7 @@ from backend.dependencies import get_approval_repository, get_counterparty_repos
 from backend.repository import ApprovalCaseRepository, ConcurrentUpdateError, CreditReportRepository, DocumentRepository, RatingRunRepository, content_hash
 from backend.schemas import CreditReportCreate
 from backend.security import Principal, enforce_counterparty_scope, require_permissions
-from backend.storage import ObjectStorage
+from backend.storage import ObjectStorage, delete_stored_object, read_document_object
 
 
 router = APIRouter(prefix="/credit-reports", tags=["credit-reports"])
@@ -83,10 +83,12 @@ def create_credit_report(
     report_version = report_repository.next_version(principal.tenant_id, case["case_id"])
     report_id = str(uuid4())
     report_no = f"CR-{case['case_id'][-72:]}-{snapshot_hash[:10]}"
-    object_key = f"reports/{principal.tenant_id}/{case['counterparty_id']}/{case['case_id']}/{snapshot_hash}.pdf"
+    # Each attempt owns its key, including unversioned stores: a losing race
+    # must never overwrite or delete a concurrently sealed report's object.
+    object_key = f"reports/{principal.tenant_id}/{case['counterparty_id']}/{case['case_id']}/{report_id}.pdf"
     pdf_content = render_credit_report_pdf(snapshot, report_no, report_version)
     pdf_sha256 = hashlib.sha256(pdf_content).hexdigest()
-    storage.put(object_key, pdf_content, "application/pdf")
+    object_version_id = storage.put(object_key, pdf_content, "application/pdf")
     try:
         report, idempotent = report_repository.create(
             principal.tenant_id,
@@ -101,17 +103,20 @@ def create_credit_report(
                 "snapshot_json": snapshot,
                 "snapshot_hash": snapshot_hash,
                 "object_key": object_key,
+                "object_version_id": object_version_id,
                 "pdf_sha256": pdf_sha256,
                 "size_bytes": len(pdf_content),
             },
             principal.name,
         )
     except ConcurrentUpdateError as exc:
-        storage.delete(object_key)
+        delete_stored_object(storage, object_key, object_version_id)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception:
-        storage.delete(object_key)
+        delete_stored_object(storage, object_key, object_version_id)
         raise
+    if report["id"] != report_id:
+        delete_stored_object(storage, object_key, object_version_id)
     return {**_public_report(report), "idempotent": idempotent}
 
 
@@ -135,14 +140,16 @@ def verify_credit_report_integrity(
     report = _get_scoped_report(report_id, repository, principal)
     snapshot_actual = content_hash(report["snapshot"])
     try:
-        content = storage.get(report["object_key"])
+        content = read_document_object(storage, report)
         pdf_actual = hashlib.sha256(content).hexdigest()
+        size_valid = len(content) == report["size_bytes"]
         object_exists = True
     except FileNotFoundError:
         pdf_actual = None
         object_exists = False
+        size_valid = False
     snapshot_valid = snapshot_actual == report["snapshot_hash"]
-    pdf_valid = object_exists and pdf_actual == report["pdf_sha256"]
+    pdf_valid = object_exists and size_valid and pdf_actual == report["pdf_sha256"]
     return {
         "report_id": report["id"],
         "report_no": report["report_no"],
@@ -164,10 +171,10 @@ def download_credit_report(
     if content_hash(report["snapshot"]) != report["snapshot_hash"]:
         raise HTTPException(status_code=409, detail="信用报告业务快照完整性校验失败")
     try:
-        content = storage.get(report["object_key"])
+        content = read_document_object(storage, report)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=409, detail="信用报告归档文件不存在") from exc
-    if hashlib.sha256(content).hexdigest() != report["pdf_sha256"]:
+    if len(content) != report["size_bytes"] or hashlib.sha256(content).hexdigest() != report["pdf_sha256"]:
         raise HTTPException(status_code=409, detail="信用报告 PDF 文件指纹校验失败")
     filename = quote(f"{report['report_no']}-信用评级与授信决策报告.pdf")
     return Response(
@@ -177,6 +184,8 @@ def download_credit_report(
             "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
             "X-Report-Snapshot-SHA256": report["snapshot_hash"],
             "X-Report-PDF-SHA256": report["pdf_sha256"],
+            "Cache-Control": "private, no-store",
+            **({"X-Object-Version-Id": report["object_version_id"]} if report["object_version_id"] is not None else {}),
         },
     )
 
@@ -186,7 +195,7 @@ def _verify_documents(documents: list[dict], counterparty_id: str, storage: Obje
         if document["counterparty_id"] != counterparty_id:
             raise HTTPException(status_code=409, detail="审批资料归属完整性校验失败")
         try:
-            content = storage.get(document["object_key"])
+            content = read_document_object(storage, document)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=409, detail=f"资料对象不存在：{document['original_name']}") from exc
         if hashlib.sha256(content).hexdigest() != document["sha256"]:

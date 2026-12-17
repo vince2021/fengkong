@@ -1,9 +1,81 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "./api";
-import type { MonitoringDiffSlaDashboard, RuleCenterReplayComparison, TenantMonitoringDiffCase, TenantMonitoringRun, TenantOutcomeImport, TenantOutcomeLabel, TenantOutcomeLabelDefinition, TenantRolloutEvaluation, TenantRolloutPolicy, TenantRolloutScan, TenantRoutingDecision, TenantSupervisedEvaluation } from "./types";
+import type { MonitoringDiffSlaDashboard, RuleCenterReplayComparison, RuleCenterReplayLabelEvidence, TenantMonitoringDiffCase, TenantMonitoringRun, TenantOutcomeImport, TenantOutcomeLabel, TenantOutcomeLabelDefinition, TenantRolloutEvaluation, TenantRolloutPolicy, TenantRolloutScan, TenantRoutingDecision, TenantSupervisedEvaluation } from "./types";
 
 
 type Notice = { kind: "error" | "success"; text: string };
+type LabelEvidenceProvenance = RuleCenterReplayLabelEvidence["provenance"] | "missing";
+export type LabelEvidenceForm = {
+  provenance: LabelEvidenceProvenance;
+  sourceReference: string;
+  generatedAt: string;
+  eventDefinitionReference: string;
+  confirmedAt: string;
+  confirmedBy: string;
+};
+
+const emptyLabelEvidenceForm: LabelEvidenceForm = {
+  provenance: "missing",
+  sourceReference: "",
+  generatedAt: new Date().toISOString().slice(0, 10),
+  eventDefinitionReference: "",
+  confirmedAt: "",
+  confirmedBy: "",
+};
+
+const labelEvidenceProvenanceLabels: Record<LabelEvidenceProvenance, string> = {
+  missing: "未声明（历史兼容 / 非监督）",
+  customer_confirmed: "客户确认",
+  customer_system: "客户系统",
+  internal_derived: "内部推导",
+  synthetic: "合成数据",
+  unknown: "未知来源",
+};
+
+export function buildLabelEvidence(form: LabelEvidenceForm): RuleCenterReplayLabelEvidence | undefined {
+  if (form.provenance === "missing") return undefined;
+  if (!form.generatedAt || form.sourceReference.trim().length < 3 || form.eventDefinitionReference.trim().length < 3) {
+    throw new Error("已声明标签来源时，必须填写来源引用和事件定义引用");
+  }
+  if (form.provenance === "customer_confirmed" && (!form.confirmedAt || form.confirmedBy.trim().length < 2)) {
+    throw new Error("客户确认标签必须填写确认日期和确认人");
+  }
+  const evidence: RuleCenterReplayLabelEvidence = {
+    schema_version: "label-evidence-v1",
+    provenance: form.provenance,
+    source_reference: form.sourceReference.trim(),
+    generated_at: form.generatedAt,
+    event_definition_reference: form.eventDefinitionReference.trim(),
+  };
+  if (form.provenance === "customer_confirmed") {
+    evidence.confirmed_at = form.confirmedAt;
+    evidence.confirmed_by = form.confirmedBy.trim();
+  }
+  return evidence;
+}
+
+function evidenceProvenanceLabel(value: RuleCenterReplayLabelEvidence | null | undefined): string {
+  return value ? labelEvidenceProvenanceLabels[value.provenance] : labelEvidenceProvenanceLabels.missing;
+}
+
+function isCustomerLabelEvidence(value: RuleCenterReplayLabelEvidence | null | undefined): boolean {
+  return value?.provenance === "customer_system" || value?.provenance === "customer_confirmed";
+}
+
+function LabelEvidenceFields({ value, onChange }: { value: LabelEvidenceForm; onChange: (value: LabelEvidenceForm) => void }) {
+  const update = (patch: Partial<LabelEvidenceForm>) => onChange({ ...value, ...patch });
+  const declared = value.provenance !== "missing";
+  return <div className="label-evidence-fields">
+    <label><span>标签证据来源</span><select value={value.provenance} onChange={(event) => update({ provenance: event.target.value as LabelEvidenceProvenance })}>{Object.entries(labelEvidenceProvenanceLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
+    {declared && <>
+      <label><span>来源引用</span><input value={value.sourceReference} onChange={(event) => update({ sourceReference: event.target.value })} placeholder="如 customer://outcomes/2026Q3" /></label>
+      <label><span>生成日期</span><input type="date" value={value.generatedAt} onChange={(event) => update({ generatedAt: event.target.value })} /></label>
+      <label className="wide"><span>事件定义引用</span><input value={value.eventDefinitionReference} onChange={(event) => update({ eventDefinitionReference: event.target.value })} placeholder="如 label-definition://90d" /></label>
+      {value.provenance === "customer_confirmed" && <><label><span>客户确认日期</span><input type="date" value={value.confirmedAt} onChange={(event) => update({ confirmedAt: event.target.value })} /></label><label><span>客户确认人</span><input value={value.confirmedBy} onChange={(event) => update({ confirmedBy: event.target.value })} placeholder="客户数据负责人" /></label></>}
+      <small className="label-evidence-help">该元数据只声明标签证据来源，不会把内部推导或合成数据升级为客户监督证据。</small>
+    </>}
+  </div>;
+}
 const statusLabels: Record<string, string> = { draft: "草稿", pending_review: "待复核", scheduled: "待生效", active: "灰度中", paused: "已暂停", rolled_back: "已回滚", completed: "已结束", rejected: "已驳回", ready_to_activate: "可激活", window_ended: "观察期结束" };
 const incidentLabels: Record<string, string> = { open: "待确认", acknowledged: "待提交整改", resolution_pending: "待独立复核", resolved: "已关闭" };
 const scanActionLabels: Record<string, string> = { activate: "排期生效", evaluate: "周期评估", close: "观察期收口" };
@@ -41,12 +113,15 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
   const [incidentNote, setIncidentNote] = useState("");
   const [selectedDefinitionId, setSelectedDefinitionId] = useState("");
   const [outcomeForm, setOutcomeForm] = useState({ routeId: "", externalId: "", counterpartyId: "", source: "贷后结果系统", observedEvent: false, observationEnd: new Date().toISOString().slice(0, 10), evidenceReference: "post-loan://outcome/", lossAmount: "", exposureAmount: "" });
+  const [outcomeLabelEvidence, setOutcomeLabelEvidence] = useState<LabelEvidenceForm>({ ...emptyLabelEvidenceForm });
   const [batchForm, setBatchForm] = useState({ importKey: `OUTCOME-${Date.now()}`, source: "贷后结果仓", expectedCount: 1, payload: "[]" });
+  const [batchLabelEvidence, setBatchLabelEvidence] = useState<LabelEvidenceForm>({ ...emptyLabelEvidenceForm });
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [csvImportKey, setCsvImportKey] = useState(`CSV-${Date.now()}`);
   const [definitionForm, setDefinitionForm] = useState({ code: "default_90d", name: "90 天违约口径", description: "观察企业在决策后 90 天内是否发生约定违约事件。", eventType: "default" as "default" | "delinquency" | "loss" | "recovery", observationDays: 90, graceDays: 0, sources: "贷后核心系统,贷后结果系统,贷后结果仓", requireLoss: false, requireExposure: false });
   const [correctingId, setCorrectingId] = useState("");
   const [correctionForm, setCorrectionForm] = useState({ externalId: "", observedEvent: false, observationEnd: new Date().toISOString().slice(0, 10), lossAmount: "", exposureAmount: "", evidenceReference: "post-loan://correction/", reason: "经贷后工单复核，原始结果事实需要冲正并保留版本链" });
+  const [correctionLabelEvidence, setCorrectionLabelEvidence] = useState<LabelEvidenceForm>({ ...emptyLabelEvidenceForm });
   const [supervisedConfig, setSupervisedConfig] = useState({ min_mature_samples: 30, min_events: 5, min_non_events: 5, min_reliable_samples_per_arm: 30, high_risk_threshold: 0.4, bootstrap_resamples: 1000 });
   const [selectedMonitoringRunId, setSelectedMonitoringRunId] = useState("");
   const [diffCaseReason, setDiffCaseReason] = useState("监控快照差异需要固定口径重算并形成独立处置结论");
@@ -56,7 +131,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
   const [restartChangeId, setRestartChangeId] = useState("");
   const [governanceDecision, setGovernanceDecision] = useState<"retain_champion" | "promote_candidate" | "reject_candidate" | "continue_observation">("continue_observation");
   const [busy, setBusy] = useState("");
-  const [thresholds, setThresholds] = useState({ max_challenger_failure_rate: 0.05, max_latency_increase_ratio: 0.5, max_score_psi: 0.25, max_admission_distribution_shift: 0.15 });
+  const [thresholds, setThresholds] = useState({ max_challenger_failure_rate: 0.05, max_latency_increase_ratio: 0.5, max_score_psi: 0.25, max_admission_distribution_shift: 0.15, require_customer_label_evidence: false });
 
   const eligibleComparisons = useMemo(() => comparisons.filter((item) => item.champion_model_key === modelKey && ["passed", "exception_approved"].includes(item.effective_status)), [comparisons, modelKey]);
   const selected = policies.find((item) => item.id === selectedId) ?? policies[0];
@@ -171,6 +246,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
         loss_amount: outcomeForm.lossAmount === "" ? undefined : Number(outcomeForm.lossAmount),
         exposure_amount: outcomeForm.exposureAmount === "" ? undefined : Number(outcomeForm.exposureAmount),
         evidence_reference: outcomeForm.evidenceReference.trim(),
+        label_evidence: buildLabelEvidence(outcomeLabelEvidence),
       });
       await loadEvidence(selected.id);
       setOutcomeForm((current) => ({ ...current, externalId: "", counterpartyId: "", lossAmount: "", exposureAmount: "" }));
@@ -195,7 +271,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
 
   async function ingestOutcomeBatch() {
     if (!selected || !selectedDefinition) return onNotice({ kind: "error", text: "请先选择一个已发布标签口径" });
-    let rows: Array<{ external_label_id: string; routing_decision_id: string; counterparty_id: string; observed_event: boolean; observation_end: string; loss_amount?: number; exposure_amount?: number; evidence_reference: string }>;
+    let rows: Array<{ external_label_id: string; routing_decision_id: string; counterparty_id: string; observed_event: boolean; observation_end: string; loss_amount?: number; exposure_amount?: number; evidence_reference: string; label_evidence?: RuleCenterReplayLabelEvidence }>;
     try {
       const parsed: unknown = JSON.parse(batchForm.payload);
       if (!Array.isArray(parsed) || parsed.length === 0) throw new Error("批次数据必须是非空 JSON 数组");
@@ -207,7 +283,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
     try {
       const result = await api.createTenantRolloutOutcomeImport(selected.id, {
         import_key: batchForm.importKey.trim(), source: batchForm.source.trim(), label_definition_id: selectedDefinition.id,
-        expected_count: batchForm.expectedCount, outcomes: rows,
+        expected_count: batchForm.expectedCount, label_evidence: buildLabelEvidence(batchLabelEvidence), outcomes: rows,
       });
       await loadEvidence(selected.id);
       setBatchForm((current) => ({ ...current, importKey: `OUTCOME-${Date.now()}` }));
@@ -221,7 +297,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
     setBusy("outcome-csv");
     try {
       const result = await api.uploadTenantRolloutOutcomeCsv(selected.id, {
-        file: csvFile, importKey: csvImportKey.trim(), source: batchForm.source.trim(), labelDefinitionId: selectedDefinition.id, expectedCount: batchForm.expectedCount,
+        file: csvFile, importKey: csvImportKey.trim(), source: batchForm.source.trim(), labelDefinitionId: selectedDefinition.id, expectedCount: batchForm.expectedCount, labelEvidence: buildLabelEvidence(batchLabelEvidence),
       });
       await loadEvidence(selected.id);
       setCsvFile(null); setCsvImportKey(`CSV-${Date.now()}`);
@@ -252,6 +328,15 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
       evidenceReference: item.evidence_reference,
       reason: "经贷后工单复核，原始结果事实需要冲正并保留版本链",
     });
+    const evidence = item.label_evidence;
+    setCorrectionLabelEvidence(evidence ? {
+      provenance: evidence.provenance,
+      sourceReference: evidence.source_reference,
+      generatedAt: evidence.generated_at,
+      eventDefinitionReference: evidence.event_definition_reference,
+      confirmedAt: evidence.confirmed_at ?? "",
+      confirmedBy: evidence.confirmed_by ?? "",
+    } : { ...emptyLabelEvidenceForm });
   }
 
   async function correctOutcome(item: TenantOutcomeLabel) {
@@ -264,7 +349,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
         observation_end: new Date(`${correctionForm.observationEnd}T23:59:59+08:00`).toISOString(),
         loss_amount: correctionForm.lossAmount === "" ? undefined : Number(correctionForm.lossAmount),
         exposure_amount: correctionForm.exposureAmount === "" ? undefined : Number(correctionForm.exposureAmount),
-        evidence_reference: correctionForm.evidenceReference.trim(), reason: correctionForm.reason.trim(),
+        evidence_reference: correctionForm.evidenceReference.trim(), label_evidence: buildLabelEvidence(correctionLabelEvidence), reason: correctionForm.reason.trim(),
       });
       setCorrectingId(""); await loadEvidence(selected.id);
       onNotice({ kind: "success", text: "冲正版本已建立，旧标签保留，新标签需重新独立核验" });
@@ -483,6 +568,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
       <label><span>延迟增幅上限</span><input type="number" min="0" step="0.1" value={thresholds.max_latency_increase_ratio} onChange={(event) => setThresholds({ ...thresholds, max_latency_increase_ratio: Number(event.target.value) })} /></label>
       <label><span>评分 PSI 上限</span><input type="number" min="0" step="0.05" value={thresholds.max_score_psi} onChange={(event) => setThresholds({ ...thresholds, max_score_psi: Number(event.target.value) })} /></label>
       <label><span>准入分布偏移</span><input type="number" min="0" max="1" step="0.05" value={thresholds.max_admission_distribution_shift} onChange={(event) => setThresholds({ ...thresholds, max_admission_distribution_shift: Number(event.target.value) })} /></label>
+      <label className="definition-check wide"><input type="checkbox" checked={Boolean(thresholds.require_customer_label_evidence)} onChange={(event) => setThresholds({ ...thresholds, require_customer_label_evidence: event.target.checked })} /><span>发布门禁要求客户标签证据</span><small>开启后，成熟监督样本必须全部声明 customer_system 或 customer_confirmed；未声明、内部推导和合成标签只能作为非监督/诊断证据。</small></label>
       <label className="wide"><span>上线依据</span><input value={reason} onChange={(event) => setReason(event.target.value)} /></label>
       <label className="wide"><span>发布后重启关联变更单（可选）</span><input value={restartChangeId} onChange={(event) => setRestartChangeId(event.target.value)} placeholder="仅用于已回滚/已结束策略的发布后重启" /></label>
       <button disabled={Boolean(busy) || !eligibleComparisons.length} onClick={() => void createPolicy()}>{busy === "create" ? "正在冻结资产…" : "创建灰度草稿"}</button>
@@ -492,7 +578,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
       <div className="rollout-policy-list">{policies.length ? policies.map((policy) => <article key={policy.id} className={`${policy.status} ${selected?.id === policy.id ? "selected" : ""}`} onClick={() => setSelectedId(policy.id)}>
         <header><span className={`governance-status ${policy.status}`}>{statusLabels[policy.effective_status] ?? policy.effective_status}</span><strong>{policy.name}</strong><small>{policy.traffic_percent}%</small></header>
         <div className="rollout-arms"><span><i>Champion</i><b>{policy.champion.model_key}</b><small>{policy.champion.model_version}</small></span><span><i>Challenger</i><b>{policy.challenger.model_key}</b><small>{policy.challenger.model_version}</small></span></div>
-        <footer><code>{policy.config_hash.slice(0, 12)}</code><div>
+        <footer><code>{policy.config_hash.slice(0, 12)}</code><div>{policy.thresholds.require_customer_label_evidence && <span className="soft-chip">客户标签门禁</span>}
           {canManage && policy.status === "draft" && <button className="secondary" onClick={(event) => { event.stopPropagation(); void act(policy, "submit"); }}>提交复核</button>}
           {canReview && policy.status === "pending_review" && <><button className="reject" onClick={(event) => { event.stopPropagation(); void act(policy, "reject"); }}>驳回</button><button onClick={(event) => { event.stopPropagation(); void act(policy, "approve"); }}>批准灰度</button></>}
           {canReview && policy.status === "active" && <><button className="secondary" onClick={(event) => { event.stopPropagation(); void act(policy, "evaluate"); }}>立即评估</button><button className="secondary" onClick={(event) => { event.stopPropagation(); void act(policy, "pause"); }}>暂停</button><button className="reject" onClick={(event) => { event.stopPropagation(); void act(policy, "rollback"); }}>切回 Champion</button></>}
@@ -558,7 +644,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
         </article>)}</div>
       </details>
       <div className="supervision-coverage">
-        <span><b>{activeOutcomes.length}</b>当前标签</span><span><b>{activeOutcomes.filter((item) => item.verification_status === "verified").length}</b>已核验</span><span><b>{activeOutcomes.filter((item) => item.maturity_status === "mature").length}</b>已成熟</span><span><b>{outcomes.filter((item) => item.record_status === "superseded").length}</b>历史冲正</span>
+        <span><b>{activeOutcomes.length}</b>当前标签</span><span><b>{activeOutcomes.filter((item) => item.verification_status === "verified").length}</b>已核验</span><span><b>{activeOutcomes.filter((item) => item.maturity_status === "mature").length}</b>已成熟</span><span><b>{activeOutcomes.filter((item) => isCustomerLabelEvidence(item.label_evidence)).length}</b>客户来源</span><span><b>{activeOutcomes.filter((item) => !item.label_evidence).length}</b>未声明来源</span><span><b>{outcomes.filter((item) => item.record_status === "superseded").length}</b>历史冲正</span>
       </div>
       {canManage && <div className="outcome-entry">
         <label className="wide"><span>已发布标签口径</span><select value={selectedDefinition?.id ?? ""} onChange={(event) => { const definition = publishedDefinitions.find((item) => item.id === event.target.value); setSelectedDefinitionId(event.target.value); if (definition?.source_priorities[0]) { setOutcomeForm((current) => ({ ...current, source: definition.source_priorities[0].source })); setBatchForm((current) => ({ ...current, source: definition.source_priorities[0].source })); } }}><option value="">请选择已发布口径</option>{publishedDefinitions.map((item) => <option key={item.id} value={item.id}>{item.name} · v{item.version} · {item.observation_window_days} 天</option>)}</select></label>
@@ -571,6 +657,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
         <label><span>损失金额</span><input type="number" min="0" value={outcomeForm.lossAmount} onChange={(event) => setOutcomeForm({ ...outcomeForm, lossAmount: event.target.value })} placeholder="可选" /></label>
         <label><span>风险暴露</span><input type="number" min="0.01" value={outcomeForm.exposureAmount} onChange={(event) => setOutcomeForm({ ...outcomeForm, exposureAmount: event.target.value })} placeholder="可选" /></label>
         <label className="wide"><span>原始证据引用</span><input value={outcomeForm.evidenceReference} onChange={(event) => setOutcomeForm({ ...outcomeForm, evidenceReference: event.target.value })} /></label>
+        <LabelEvidenceFields value={outcomeLabelEvidence} onChange={setOutcomeLabelEvidence} />
         <button disabled={Boolean(busy) || !eligibleOutcomeRoutes.length} onClick={() => void ingestOutcome()}>{busy === "outcome-create" ? "绑定中…" : "导入并绑定标签"}</button>
       </div>}
       {canManage && <details className="outcome-batch" open={outcomeImports.length === 0}>
@@ -581,8 +668,9 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
           <label><span>冻结口径</span><input value={selectedDefinition ? `${selectedDefinition.name} · v${selectedDefinition.version}` : "请先选择已发布口径"} disabled /></label>
           <label><span>来源声明数量</span><input type="number" min="1" max="500" value={batchForm.expectedCount} onChange={(event) => setBatchForm({ ...batchForm, expectedCount: Number(event.target.value) })} /></label>
           <label className="wide"><span>标签行 JSON</span><textarea rows={8} value={batchForm.payload} onChange={(event) => setBatchForm({ ...batchForm, payload: event.target.value })} spellCheck={false} /></label>
+          <LabelEvidenceFields value={batchLabelEvidence} onChange={setBatchLabelEvidence} />
           <div className="outcome-batch-actions"><button type="button" className="secondary" onClick={prepareBatchTemplate}>载入路由模板</button><button type="button" disabled={Boolean(busy)} onClick={() => void ingestOutcomeBatch()}>{busy === "outcome-batch" ? "逐行处理中…" : "执行批量导入"}</button></div>
-          <div className="outcome-csv-import"><label><span>生产 CSV 文件</span><input type="file" accept=".csv,text/csv" onChange={(event) => setCsvFile(event.target.files?.[0] ?? null)} /></label><label><span>CSV 批次键</span><input value={csvImportKey} onChange={(event) => setCsvImportKey(event.target.value)} /></label><small>UTF-8 CSV，必须包含 external_label_id、routing_decision_id、counterparty_id、observed_event、observation_end、loss_amount、exposure_amount、evidence_reference；单文件不超过 512KB、500 行。</small><button type="button" className="secondary" disabled={Boolean(busy) || !csvFile} onClick={() => void ingestOutcomeCsv()}>{busy === "outcome-csv" ? "校验并导入中…" : "校验并导入 CSV"}</button></div>
+          <div className="outcome-csv-import"><label><span>生产 CSV 文件</span><input type="file" accept=".csv,text/csv" onChange={(event) => setCsvFile(event.target.files?.[0] ?? null)} /></label><label><span>CSV 批次键</span><input value={csvImportKey} onChange={(event) => setCsvImportKey(event.target.value)} /></label><small>UTF-8 CSV，必须包含 external_label_id、routing_decision_id、counterparty_id、observed_event、observation_end、loss_amount、exposure_amount、evidence_reference；单文件不超过 512KB、500 行。上方标签证据元数据会作为批次默认值写入每一行。</small><button type="button" className="secondary" disabled={Boolean(busy) || !csvFile} onClick={() => void ingestOutcomeCsv()}>{busy === "outcome-csv" ? "校验并导入中…" : "校验并导入 CSV"}</button></div>
         </div>
       </details>}
       {outcomeImports.length > 0 && <div className="outcome-import-ledger">{outcomeImports.slice(0, 3).map((batch) => <article key={batch.id}>
@@ -592,7 +680,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
       </article>)}</div>}
       <div className="outcome-ledger">{outcomes.length ? outcomes.slice(0, 8).map((item) => <div key={item.id}>
         <span className={`outcome-event ${item.observed_event ? "bad" : "good"}`}>{item.observed_event ? "事件" : "正常"}</span>
-        <div><strong>{item.counterparty_id}</strong><small>{item.selected_arm} · {item.model_version} · 历史分值 {item.predicted_score}</small><small>{item.label_definition} · v{item.label_definition_version ?? "legacy"}</small>{item.supersedes_label_id && <small>替代 {item.supersedes_label_id.slice(0, 8)}</small>}</div>
+        <div><strong>{item.counterparty_id}</strong><small>{item.selected_arm} · {item.model_version} · 历史分值 {item.predicted_score}</small><small>{item.label_definition} · v{item.label_definition_version ?? "legacy"}</small><small>标签证据：{evidenceProvenanceLabel(item.label_evidence)}</small>{item.supersedes_label_id && <small>替代 {item.supersedes_label_id.slice(0, 8)}</small>}</div>
         <div><b>{item.maturity_status === "mature" ? "已成熟" : "观察中"}</b><small>{item.link_status === "decision_execution" ? "Decision API 强关联" : "路由证据关联"}</small></div>
         <div className="outcome-state"><span className={`governance-status ${item.record_status}`}>{item.record_status === "active" ? "当前" : "已冲正"}</span><span className={`governance-status ${item.verification_status}`}>{item.verification_status === "verified" ? "已核验" : item.verification_status === "rejected" ? "已驳回" : "待核验"}</span></div>
         <div className="outcome-actions">{canManage && item.record_status === "active" && <button className="secondary" disabled={Boolean(busy)} onClick={() => beginCorrection(item)}>冲正</button>}{canReview && item.record_status === "active" && item.verification_status === "pending_verification" && <><button className="reject" disabled={Boolean(busy)} onClick={() => void verifyOutcome(item, "reject")}>驳回</button><button disabled={Boolean(busy)} onClick={() => void verifyOutcome(item, "verify")}>核验通过</button></>}</div>
@@ -604,12 +692,13 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
           <label><span>损失 / 暴露</span><span className="paired-input"><input type="number" min="0" value={correctionForm.lossAmount} onChange={(event) => setCorrectionForm({ ...correctionForm, lossAmount: event.target.value })} placeholder="损失" /><input type="number" min="0.01" value={correctionForm.exposureAmount} onChange={(event) => setCorrectionForm({ ...correctionForm, exposureAmount: event.target.value })} placeholder="暴露" /></span></label>
           <label className="wide"><span>证据引用</span><input value={correctionForm.evidenceReference} onChange={(event) => setCorrectionForm({ ...correctionForm, evidenceReference: event.target.value })} /></label>
           <label className="wide"><span>冲正依据</span><input value={correctionForm.reason} onChange={(event) => setCorrectionForm({ ...correctionForm, reason: event.target.value })} /></label>
+          <LabelEvidenceFields value={correctionLabelEvidence} onChange={setCorrectionLabelEvidence} />
           <div className="outcome-correction-actions"><button className="secondary" onClick={() => setCorrectingId("")}>取消</button><button disabled={Boolean(busy)} onClick={() => void correctOutcome(item)}>{busy === `correct:${item.id}` ? "冲正中…" : "确认建立替代版本"}</button></div>
         </div>}
       </div>) : <div className="governance-empty">暂无结果标签。在线路由完成后，可从贷后或核心系统回流成熟结果。</div>}</div>
       {(monitoringRuns.length > 0 || canReview) && <div className="monitoring-run-ledger">
         <header><div><strong>租户监控快照治理</strong><small>发布状态控制证据可见性；阈值门禁进一步判断能否用于正式模型再接受。非监督快照只作为诊断证据。</small></div><div className="monitoring-run-header-actions">{canReview && <button className="secondary" disabled={Boolean(busy)} onClick={() => void scanMonitoringGates()}>{busy === "monitoring-gate-scan" ? "扫描中…" : "扫描门禁"}</button>}{canReview && <button disabled={Boolean(busy) || !selectedDefinition} onClick={() => void generateMonitoringRuns()}>{busy === "monitoring-generate" ? "生成中…" : "生成快照"}</button>}<span>{monitoringRuns.length} 条快照</span></div></header>
-        {monitoringRuns.slice(0, 6).map((item) => <article key={item.id}><div><strong>{item.model_version}</strong><small>{item.run_key} · {item.evidence_level === "supervised" ? "监督" : "非监督"} · {new Date(item.observed_to).toLocaleString("zh-CN")}</small>{item.monitoring_gate?.reasons[0] && <small className="monitoring-gate-reason">{item.monitoring_gate.reasons[0]}</small>}</div><div className="monitoring-run-statuses"><span className={`governance-status ${item.governance_status}`}>{monitoringGovernanceLabels[item.governance_status] ?? item.governance_status}</span>{item.monitoring_gate && <span className={`governance-status monitoring-gate-${item.monitoring_gate.status}`}>{monitoringGateLabels[item.monitoring_gate.status]}</span>}</div><div className="monitoring-run-actions">{canManage && ["draft", "rejected"].includes(item.governance_status) && <button disabled={Boolean(busy)} onClick={() => void submitMonitoringRun(item)}>{busy === `monitoring-submit:${item.id}` ? "提交中…" : "提交复核"}</button>}{canReview && item.governance_status === "pending_review" && <><button className="reject" disabled={Boolean(busy)} onClick={() => void reviewMonitoringRun(item, "reject")}>驳回</button><button disabled={Boolean(busy)} onClick={() => void reviewMonitoringRun(item, "approve")}>发布</button></>}{canReview && item.governance_status === "published" && <button className="secondary" disabled={Boolean(busy)} onClick={() => void retractMonitoringRun(item)}>撤回</button>}<button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => void showMonitoringDiff(item)}>查看差异</button>{canManage && <button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => void createMonitoringDiffCase(item)}>{busy === `monitoring-diff-case:${item.id}` ? "登记中…" : "登记工单"}</button>}</div></article>)}
+        {monitoringRuns.slice(0, 6).map((item) => <article key={item.id}><div><strong>{item.model_version}</strong><small>{item.run_key} · {item.evidence_level === "supervised" ? "监督" : "非监督（仅诊断）"} · {new Date(item.observed_to).toLocaleString("zh-CN")}</small>{item.monitoring_gate?.label_evidence && <small>标签来源覆盖：客户 {item.monitoring_gate.label_evidence.customer_verified_count} · 未声明 {item.monitoring_gate.label_evidence.missing_count} · {item.monitoring_gate.label_evidence.all_customer_verified ? "全部客户来源" : "存在非客户来源"}</small>}{item.monitoring_gate?.reasons[0] && <small className="monitoring-gate-reason">{item.monitoring_gate.reasons[0]}</small>}</div><div className="monitoring-run-statuses"><span className={`governance-status ${item.governance_status}`}>{monitoringGovernanceLabels[item.governance_status] ?? item.governance_status}</span>{item.monitoring_gate && <span className={`governance-status monitoring-gate-${item.monitoring_gate.status}`}>{monitoringGateLabels[item.monitoring_gate.status]}</span>}</div><div className="monitoring-run-actions">{canManage && ["draft", "rejected"].includes(item.governance_status) && <button disabled={Boolean(busy)} onClick={() => void submitMonitoringRun(item)}>{busy === `monitoring-submit:${item.id}` ? "提交中…" : "提交复核"}</button>}{canReview && item.governance_status === "pending_review" && <><button className="reject" disabled={Boolean(busy)} onClick={() => void reviewMonitoringRun(item, "reject")}>驳回</button><button disabled={Boolean(busy)} onClick={() => void reviewMonitoringRun(item, "approve")}>发布</button></>}{canReview && item.governance_status === "published" && <button className="secondary" disabled={Boolean(busy)} onClick={() => void retractMonitoringRun(item)}>撤回</button>}<button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => void showMonitoringDiff(item)}>查看差异</button>{canManage && <button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => void createMonitoringDiffCase(item)}>{busy === `monitoring-diff-case:${item.id}` ? "登记中…" : "登记工单"}</button>}</div></article>)}
       </div>}
       {(monitoringDiffCases.length > 0 || canManage) && <div className="monitoring-diff-case-ledger">
         <header><div><strong>监控差异处置台账</strong><small>按原截止时间、标签口径和冻结模型重算；原快照不覆盖。重大工单关闭前，关联快照不能发布。</small></div><span>{monitoringDiffCases.filter((item) => !["resolved", "rejected"].includes(item.status)).length} 条待办</span></header>
@@ -633,7 +722,7 @@ export default function TenantRolloutPanel({ modelKey, canManage, canReview, onN
         {canReview && <button disabled={Boolean(busy)} onClick={() => void evaluateSupervised()}>{busy === "supervised-evaluate" ? "计算中…" : "生成监督评估"}</button>}
       </div>
       {latestSupervised && <div className={`supervised-result ${latestSupervised.evidence_level}`}>
-        <header><div><strong>{latestSupervised.evidence_level === "supervised" ? "监督证据已就绪" : latestSupervised.evidence_level === "insufficient_maturity" ? "等待标签成熟" : "监督标签不足"}</strong><span>{latestSupervised.metrics.degraded_reason ?? latestSupervised.metrics.comparison?.conclusion}</span><small>{latestSupervised.tenant_monitoring_run_id ? `已绑定租户监控快照 · ${latestSupervised.tenant_monitoring_evidence_hash?.slice(0, 12)}` : "历史兼容评估，未绑定租户监控快照"}</small></div><div className="supervised-result-status"><span className={`governance-status ${latestSupervised.status}`}>{evaluationStatusLabels[latestSupervised.status]}</span><code>{latestSupervised.evidence_hash.slice(0, 16)}</code></div></header>
+        <header><div><strong>{latestSupervised.evidence_level === "supervised" ? "监督证据已就绪" : latestSupervised.evidence_level === "insufficient_maturity" ? "等待标签成熟" : "监督标签不足"}</strong><span>{latestSupervised.metrics.degraded_reason ?? latestSupervised.metrics.comparison?.conclusion}</span><small>{latestSupervised.tenant_monitoring_run_id ? `已绑定租户监控快照 · ${latestSupervised.tenant_monitoring_evidence_hash?.slice(0, 12)}` : "历史兼容评估，未绑定租户监控快照"}</small>{latestSupervised.coverage.label_evidence && <small>标签证据：客户来源 {latestSupervised.coverage.label_evidence.customer_verified_count} 条 · 未声明 {latestSupervised.coverage.label_evidence.missing_count} 条 · {latestSupervised.coverage.label_evidence.all_customer_verified ? "已满足客户来源覆盖" : "不能宣称客户监督"}</small>}</div><div className="supervised-result-status"><span className={`governance-status ${latestSupervised.status}`}>{evaluationStatusLabels[latestSupervised.status]}</span><code>{latestSupervised.evidence_hash.slice(0, 16)}</code></div></header>
         <div className="supervised-arms">{(["champion", "challenger"] as const).map((arm) => { const metric = latestSupervised.metrics[arm]; return <div key={arm}><strong>{arm === "champion" ? "Champion" : "Challenger"}</strong><span>{metric.sample_count} 样本 · 事件率 {percent(metric.event_rate)} · {metric.statistical_reliability === "statistically_reliable" ? "统计可靠" : "方向性"}</span><dl><div><dt>AUC</dt><dd>{metric.auc?.toFixed(3) ?? "--"}</dd></div><div><dt>AUC 95% CI</dt><dd>{decimalInterval(metric.auc_confidence_interval)}</dd></div><div><dt>KS</dt><dd>{metric.ks?.toFixed(3) ?? "--"}</dd></div><div><dt>KS 95% CI</dt><dd>{decimalInterval(metric.ks_confidence_interval)}</dd></div><div><dt>损失率</dt><dd>{percent(metric.loss_rate)}</dd></div><div><dt>风险暴露</dt><dd>{metric.total_exposure_amount.toLocaleString("zh-CN")}</dd></div><div><dt>事件率 95% CI</dt><dd>{interval(metric.event_rate_confidence_interval)}</dd></div><div><dt>损失率 95% CI</dt><dd>{interval(metric.loss_rate_confidence_interval)}</dd></div><div><dt>TP / FP</dt><dd>{metric.confusion_matrix.true_positive} / {metric.confusion_matrix.false_positive}</dd></div><div><dt>TN / FN</dt><dd>{metric.confusion_matrix.true_negative} / {metric.confusion_matrix.false_negative}</dd></div></dl><small>月度稳定性：{trendLabel(metric.stability_trend.direction)} · 分群公平性：不可评估</small></div>; })}</div>
         {latestSupervised.metrics.comparison && <div className="supervised-comparison"><strong>双模型差异信号</strong><span>AUC Δ {latestSupervised.metrics.comparison.auc_delta.toFixed(3)}（{signalLabel(latestSupervised.metrics.comparison.auc_difference_signal)}，95% CI {decimalInterval(latestSupervised.metrics.comparison.auc_difference_confidence_interval)}）</span><span>KS Δ {latestSupervised.metrics.comparison.ks_delta.toFixed(3)}（{signalLabel(latestSupervised.metrics.comparison.ks_difference_signal)}，95% CI {decimalInterval(latestSupervised.metrics.comparison.ks_difference_confidence_interval)}）</span><small>区间重叠：AUC {latestSupervised.metrics.comparison.confidence_interval_overlap.auc === null ? "--" : latestSupervised.metrics.comparison.confidence_interval_overlap.auc ? "是" : "否"} · KS {latestSupervised.metrics.comparison.confidence_interval_overlap.ks === null ? "--" : latestSupervised.metrics.comparison.confidence_interval_overlap.ks ? "是" : "否"}。分群指标仅用于稳定性观察，未绑定受保护属性，不能作公平性结论。</small></div>}
         <p>{latestSupervised.metrics.note}</p>

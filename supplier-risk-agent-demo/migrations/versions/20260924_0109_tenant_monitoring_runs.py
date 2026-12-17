@@ -54,12 +54,12 @@ def upgrade() -> None:
         batch.add_column(sa.Column("tenant_monitoring_evidence_hash", sa.String(64), nullable=True))
         batch.create_foreign_key("fk_tenant_supervised_evaluation_monitoring_run", "tenant_monitoring_runs", ["tenant_monitoring_run_id"], ["id"], ondelete="RESTRICT")
         batch.create_index("ix_tenant_supervised_evaluations_tenant_monitoring_run_id", ["tenant_monitoring_run_id"])
-        batch.create_index("ix_tenant_supervised_evaluations_tenant_monitoring_evidence_hash", ["tenant_monitoring_evidence_hash"])
+        batch.create_index(op.f("ix_tenant_supervised_evaluations_tenant_monitoring_evidence_hash"), ["tenant_monitoring_evidence_hash"])
 
 
 def downgrade() -> None:
     with op.batch_alter_table("tenant_supervised_evaluations") as batch:
-        batch.drop_index("ix_tenant_supervised_evaluations_tenant_monitoring_evidence_hash")
+        batch.drop_index(op.f("ix_tenant_supervised_evaluations_tenant_monitoring_evidence_hash"))
         batch.drop_index("ix_tenant_supervised_evaluations_tenant_monitoring_run_id")
         batch.drop_constraint("fk_tenant_supervised_evaluation_monitoring_run", type_="foreignkey")
         batch.drop_column("tenant_monitoring_evidence_hash")

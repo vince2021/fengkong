@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { api } from "./api";
-import type { Counterparty, DecisionPipelineDefinition, ModelSummary, PipelineSimulationResult, PipelineStage, RuleAction, RuleCenterAssetType, RuleCenterGovernanceChange, RuleCenterPackagePreview, RuleCenterReleasePackage, RuleCenterReplayComparison, RuleCenterReplayDataset, RuleCenterReplayRun, RuleCenterReplaySnapshot, RuleCenterVersionHistory, RuleCondition, RuleDefinition, RuleSetDefinition, RuleTestResult } from "./types";
+import { ReplayComparisonReference } from "./ReplayComparisonReference";
+import type { Counterparty, DecisionPipelineDefinition, ModelSummary, PipelineSimulationResult, PipelineStage, RuleAction, RuleCenterAssetType, RuleCenterGovernanceChange, RuleCenterPackagePreview, RuleCenterReleasePackage, RuleCenterReplayComparison, RuleCenterReplayDataSource, RuleCenterReplayDataset, RuleCenterReplayRun, RuleCenterReplaySnapshot, RuleCenterReplaySnapshotImportPayload, RuleCenterReplayLabelEvidence, RuleCenterVersionHistory, RuleCondition, RuleDefinition, RuleSetDefinition, RuleTestResult } from "./types";
 
 type Notice = { kind: "error" | "success"; text: string };
 type AssetTab = "rules" | "ruleSets" | "pipelines";
@@ -26,6 +27,7 @@ type ReplayComparisonPayload = {
   max_segment_absolute_score_delta: number;
   max_ks_drop: number;
   require_labeled_evidence: boolean;
+  require_quality_evidence: boolean;
 };
 
 const tabLabels: Record<AssetTab, string> = { rules: "规则", ruleSets: "规则集", pipelines: "决策管线" };
@@ -362,7 +364,7 @@ export default function RuleCenter({ counterparties, currentSubject, canView, ca
     finally { setSaving(false); }
   }
 
-  async function importReplaySnapshot(datasetId: string, payload: { source_name: string; schema_version: string; as_of_date: string; evidence_reference: string; data_classification: "deidentified" | "synthetic"; field_mapping: Record<string, string>; label_field?: string; observed_at_field?: string; records: Array<Record<string, unknown>> }) {
+  async function importReplaySnapshot(datasetId: string, payload: RuleCenterReplaySnapshotImportPayload) {
     setSaving(true);
     try {
       const snapshot = await api.importRuleCenterReplaySnapshot(datasetId, payload);
@@ -372,7 +374,7 @@ export default function RuleCenter({ counterparties, currentSubject, canView, ca
     finally { setSaving(false); }
   }
 
-  async function runReplayComparison(payload: { dataset_snapshot_id: string; champion_model_key: string; challenger_model_key: string; champion_pipeline_code?: string; challenger_pipeline_code?: string; segment_field: string; positive_labels: string[]; positive_admissions: string[]; sample_limit: number; max_execution_failure_rate: number; max_psi: number; max_rating_change_rate: number; max_admission_change_rate: number; max_absolute_average_score_delta: number; max_segment_absolute_score_delta: number; max_ks_drop: number; require_labeled_evidence: boolean }) {
+  async function runReplayComparison(payload: ReplayComparisonPayload) {
     setSaving(true);
     try {
       const result = await api.runRuleCenterReplayComparison(payload);
@@ -516,7 +518,7 @@ function ReleasePackagePanel({ changes, packages, models, pipelines, datasets, s
   onAnalyze: () => void;
   onCreate: () => void;
   onCreateDataset: (payload: { code: string; name: string; description: string }) => void;
-  onImportSnapshot: (datasetId: string, payload: { source_name: string; schema_version: string; as_of_date: string; evidence_reference: string; data_classification: "deidentified" | "synthetic"; field_mapping: Record<string, string>; label_field?: string; observed_at_field?: string; records: Array<Record<string, unknown>> }) => void;
+  onImportSnapshot: (datasetId: string, payload: RuleCenterReplaySnapshotImportPayload) => void;
   onCompare: (payload: ReplayComparisonPayload) => void;
   onRequestComparisonException: (comparisonId: string, payload: { reason: string; business_impact: string; compensating_controls: string; valid_until: string }) => void;
   onReviewComparisonException: (comparisonId: string, exceptionId: string, expectedRowVersion: number, decision: "approve" | "reject", comment: string) => void;
@@ -614,7 +616,7 @@ function ReplayDatasetWorkbench({ datasets, snapshots, models, pipelines, compar
   canReview: boolean;
   saving: boolean;
   onCreate: (payload: { code: string; name: string; description: string }) => void;
-  onImport: (datasetId: string, payload: { source_name: string; schema_version: string; as_of_date: string; evidence_reference: string; data_classification: "deidentified" | "synthetic"; field_mapping: Record<string, string>; label_field?: string; observed_at_field?: string; records: Array<Record<string, unknown>> }) => void;
+  onImport: (datasetId: string, payload: RuleCenterReplaySnapshotImportPayload) => void;
   onCompare: (payload: ReplayComparisonPayload) => void;
   onRequestComparisonException: (comparisonId: string, payload: { reason: string; business_impact: string; compensating_controls: string; valid_until: string }) => void;
   onReviewComparisonException: (comparisonId: string, exceptionId: string, expectedRowVersion: number, decision: "approve" | "reject", comment: string) => void;
@@ -630,6 +632,16 @@ function ReplayDatasetWorkbench({ datasets, snapshots, models, pipelines, compar
   const [asOfDate, setAsOfDate] = useState(new Date().toISOString().slice(0, 10));
   const [evidenceReference, setEvidenceReference] = useState("");
   const [classification, setClassification] = useState<"deidentified" | "synthetic">("deidentified");
+  const [validationPurpose, setValidationPurpose] = useState<"development_replay" | "customer_validation">("customer_validation");
+  const [qualitySources, setQualitySources] = useState<RuleCenterReplayDataSource[]>([]);
+  const [qualitySourceId, setQualitySourceId] = useState("");
+  const [businessDefinitionReference, setBusinessDefinitionReference] = useState("");
+  const [labelProvenance, setLabelProvenance] = useState<RuleCenterReplayLabelEvidence["provenance"]>("customer_system");
+  const [labelSourceReference, setLabelSourceReference] = useState("");
+  const [labelGeneratedAt, setLabelGeneratedAt] = useState("");
+  const [eventDefinitionReference, setEventDefinitionReference] = useState("");
+  const [labelConfirmedAt, setLabelConfirmedAt] = useState("");
+  const [labelConfirmedBy, setLabelConfirmedBy] = useState("");
   const [labelField, setLabelField] = useState("");
   const [observedAtField, setObservedAtField] = useState("");
   const [mappingJson, setMappingJson] = useState("{}");
@@ -637,6 +649,8 @@ function ReplayDatasetWorkbench({ datasets, snapshots, models, pipelines, compar
   const [formError, setFormError] = useState("");
   const [comparisonExpanded, setComparisonExpanded] = useState(false);
   const [comparisonSnapshotId, setComparisonSnapshotId] = useState("");
+  const [comparisonHistoryId, setComparisonHistoryId] = useState("");
+  const selectedComparison = comparisons.find(item => item.id === comparisonHistoryId) ?? comparisons[0];
   const [championModelKey, setChampionModelKey] = useState("");
   const [challengerModelKey, setChallengerModelKey] = useState("");
   const [championPipelineCode, setChampionPipelineCode] = useState("");
@@ -651,6 +665,7 @@ function ReplayDatasetWorkbench({ datasets, snapshots, models, pipelines, compar
   const [maxSegmentScoreDelta, setMaxSegmentScoreDelta] = useState(15);
   const [maxKsDrop, setMaxKsDrop] = useState(0.05);
   const [requireLabeledEvidence, setRequireLabeledEvidence] = useState(false);
+  const [requireQualityEvidence, setRequireQualityEvidence] = useState(true);
   useEffect(() => {
     if (!datasets.some((item) => item.id === datasetId)) setDatasetId(datasets[0]?.id ?? "");
   }, [datasetId, datasets]);
@@ -661,6 +676,13 @@ function ReplayDatasetWorkbench({ datasets, snapshots, models, pipelines, compar
     if (!pipelines.some((item) => item.code === championPipelineCode)) setChampionPipelineCode(pipelines[0]?.code ?? "");
     if (!pipelines.some((item) => item.code === challengerPipelineCode)) setChallengerPipelineCode(pipelines[0]?.code ?? "");
   }, [championModelKey, championPipelineCode, challengerModelKey, challengerPipelineCode, comparisonSnapshotId, models, pipelines, snapshots]);
+  useEffect(() => {
+    if (!expanded) return;
+    void api.ruleCenterReplayDataSources().then((sources) => {
+      setQualitySources(sources);
+      setQualitySourceId((current) => sources.some((item) => item.id === current && item.eligible) ? current : sources.find((item) => item.eligible)?.id ?? "");
+    }).catch((error: Error) => setFormError(`质量证据来源加载失败：${error.message}`));
+  }, [expanded]);
   const create = () => {
     if (!code.trim() || !datasetName.trim() || description.trim().length < 5) { setFormError("请完整填写编码、名称和数据集说明"); return; }
     setFormError("");
@@ -676,17 +698,33 @@ function ReplayDatasetWorkbench({ datasets, snapshots, models, pipelines, compar
         source_name: sourceName.trim(), schema_version: schemaVersion.trim(), as_of_date: asOfDate,
         evidence_reference: evidenceReference.trim(), data_classification: classification,
         field_mapping, ...(labelField.trim() ? { label_field: labelField.trim() } : {}),
-        ...(observedAtField.trim() ? { observed_at_field: observedAtField.trim() } : {}), records,
+        ...(observedAtField.trim() ? { observed_at_field: observedAtField.trim() } : {}),
+        ...(qualitySourceId ? { counterparty_import_batch_id: qualitySourceId } : {}),
+        validation_purpose: validationPurpose,
+        ...(businessDefinitionReference.trim() ? { business_definition_reference: businessDefinitionReference.trim() } : {}),
+        ...((labelSourceReference.trim() || eventDefinitionReference.trim() || labelGeneratedAt) ? {
+          label_evidence: {
+            schema_version: "label-evidence-v1",
+            provenance: labelProvenance,
+            source_reference: labelSourceReference.trim(),
+            generated_at: labelGeneratedAt,
+            event_definition_reference: eventDefinitionReference.trim(),
+            ...(labelConfirmedAt ? { confirmed_at: labelConfirmedAt } : {}),
+            ...(labelConfirmedBy.trim() ? { confirmed_by: labelConfirmedBy.trim() } : {}),
+          },
+        } : {}),
+        records,
       });
     } catch (error) { setFormError(error instanceof Error ? error.message : "快照 JSON 无法解析"); }
   };
   return <section className="replay-dataset-workbench">
     <header><div><span>REPLAY DATA ASSETS</span><strong>历史回放数据集</strong><small>{datasets.length} 个数据集 · {snapshots.length} 个不可变快照</small></div><button type="button" className="secondary-button" onClick={() => setExpanded(!expanded)}>{expanded ? "收起数据资产" : "管理数据资产"}</button></header>
-    <div className="replay-dataset-strip">{datasets.length ? datasets.map((dataset) => <article key={dataset.id}><div><strong>{dataset.name}</strong><code>{dataset.code}</code></div>{dataset.latest_snapshot ? <><span><small>最新快照</small><b>v{dataset.latest_snapshot.version} · {dataset.latest_snapshot.as_of_date}</b></span><span><small>样本 / 标签覆盖</small><b>{dataset.latest_snapshot.sample_count} / {formatPercent(dataset.latest_snapshot.coverage.label_coverage_rate)}</b></span><span><small>字段覆盖</small><b>{formatPercent(dataset.latest_snapshot.coverage.overall_field_coverage_rate)}</b></span><code title={dataset.latest_snapshot.content_hash}>{dataset.latest_snapshot.content_hash.slice(0, 12)}</code></> : <small>尚无快照</small>}</article>) : <div className="replay-dataset-empty">尚未建立历史回放数据集</div>}</div>
+    <div className="replay-dataset-strip">{datasets.length ? datasets.map((dataset) => <article key={dataset.id}><div><strong>{dataset.name}</strong><code>{dataset.code}</code></div>{dataset.latest_snapshot ? <><span><small>最新快照</small><b>v{dataset.latest_snapshot.version} · {dataset.latest_snapshot.as_of_date}</b></span><span><small>样本 / 标签覆盖</small><b>{dataset.latest_snapshot.sample_count} / {formatPercent(dataset.latest_snapshot.coverage.label_coverage_rate)}</b></span><span><small>标签来源</small><b>{dataset.latest_snapshot.coverage.readiness?.label_provenance === "customer_confirmed" ? "客户确认" : dataset.latest_snapshot.coverage.readiness?.label_provenance === "customer_system" ? "客户系统" : dataset.latest_snapshot.coverage.readiness?.label_provenance === "missing" ? "未声明" : "非客户确认"}</b></span><span><small>验证准备度</small><b>{dataset.latest_snapshot.coverage.readiness?.customer_validation_candidate ? "待治理复核" : "非监督证据"}</b></span><code title={dataset.latest_snapshot.content_hash}>{dataset.latest_snapshot.content_hash.slice(0, 12)}</code></> : <small>尚无快照</small>}</article>) : <div className="replay-dataset-empty">尚未建立历史回放数据集</div>}</div>
     {expanded && canManage && <div className="replay-dataset-editor">
       <nav><button type="button" className={mode === "import" ? "active" : ""} onClick={() => setMode("import")}>导入快照</button><button type="button" className={mode === "create" ? "active" : ""} onClick={() => setMode("create")}>新建数据集</button></nav>
       {mode === "create" ? <div className="replay-dataset-create"><Field label="数据集编码"><input value={code} onChange={(event) => setCode(event.target.value)} placeholder="HISTORY-2026-H1" /></Field><Field label="数据集名称"><input value={datasetName} onChange={(event) => setDatasetName(event.target.value)} placeholder="历史审批样本" /></Field><Field label="数据集说明"><input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="业务范围与样本口径" /></Field><button type="button" className="primary-button" disabled={saving} onClick={create}>创建数据集</button></div> : <>
-        <div className="replay-snapshot-meta"><Field label="目标数据集"><select value={datasetId} onChange={(event) => setDatasetId(event.target.value)}><option value="">请选择数据集</option>{datasets.map((dataset) => <option key={dataset.id} value={dataset.id}>{dataset.name} · {dataset.code}</option>)}</select></Field><Field label="数据源"><input value={sourceName} onChange={(event) => setSourceName(event.target.value)} placeholder="风险数据仓库" /></Field><Field label="模式版本"><input value={schemaVersion} onChange={(event) => setSchemaVersion(event.target.value)} /></Field><Field label="时间截面"><input type="date" value={asOfDate} onChange={(event) => setAsOfDate(event.target.value)} /></Field><Field label="数据分级"><select value={classification} onChange={(event) => setClassification(event.target.value as "deidentified" | "synthetic")}><option value="deidentified">已脱敏</option><option value="synthetic">合成数据</option></select></Field><Field label="证据引用"><input value={evidenceReference} onChange={(event) => setEvidenceReference(event.target.value)} placeholder="warehouse://risk/replay/..." /></Field><Field label="标签字段"><input value={labelField} onChange={(event) => setLabelField(event.target.value)} placeholder="decision.label" /></Field><Field label="观察时间字段"><input value={observedAtField} onChange={(event) => setObservedAtField(event.target.value)} placeholder="observed_at" /></Field></div>
+        <div className="replay-snapshot-meta"><Field label="目标数据集"><select value={datasetId} onChange={(event) => setDatasetId(event.target.value)}><option value="">请选择数据集</option>{datasets.map((dataset) => <option key={dataset.id} value={dataset.id}>{dataset.name} · {dataset.code}</option>)}</select></Field><Field label="验证用途"><select value={validationPurpose} onChange={(event) => setValidationPurpose(event.target.value as typeof validationPurpose)}><option value="customer_validation">客户验证候选</option><option value="development_replay">开发回放</option></select></Field><Field label="已通过质量门禁的导入批次"><select value={qualitySourceId} onChange={(event) => setQualitySourceId(event.target.value)}><option value="">未绑定（仅非监督证据）</option>{qualitySources.map((source) => <option key={source.id} value={source.id} disabled={!source.eligible}>{source.import_key} · {source.contract_version ?? "无当前合同"}{source.eligible ? "" : " · 不可用"}</option>)}</select></Field><Field label="业务口径确认引用"><input value={businessDefinitionReference} onChange={(event) => setBusinessDefinitionReference(event.target.value)} placeholder="approval://data-owner/..." /></Field><Field label="数据源"><input value={sourceName} onChange={(event) => setSourceName(event.target.value)} placeholder="风险数据仓库" /></Field><Field label="模式版本"><input value={schemaVersion} onChange={(event) => setSchemaVersion(event.target.value)} /></Field><Field label="时间截面"><input type="date" value={asOfDate} onChange={(event) => setAsOfDate(event.target.value)} /></Field><Field label="数据分级"><select value={classification} onChange={(event) => { const next = event.target.value as "deidentified" | "synthetic"; setClassification(next); if (next === "synthetic") setLabelProvenance("synthetic"); }}><option value="deidentified">已脱敏</option><option value="synthetic">合成数据</option></select></Field><Field label="证据引用"><input value={evidenceReference} onChange={(event) => setEvidenceReference(event.target.value)} placeholder="warehouse://risk/replay/..." /></Field><Field label="标签字段"><input value={labelField} onChange={(event) => setLabelField(event.target.value)} placeholder="decision.label" /></Field><Field label="观察时间字段"><input value={observedAtField} onChange={(event) => setObservedAtField(event.target.value)} placeholder="observed_at" /></Field><Field label="标签来源类型"><select value={labelProvenance} onChange={(event) => setLabelProvenance(event.target.value as RuleCenterReplayLabelEvidence["provenance"])}><option value="customer_confirmed">客户确认</option><option value="customer_system">客户系统结果</option><option value="internal_derived">内部推导</option><option value="synthetic">合成标签</option><option value="unknown">未知来源</option></select></Field><Field label="标签来源引用"><input value={labelSourceReference} onChange={(event) => setLabelSourceReference(event.target.value)} placeholder="customer://outcome-batch/2026Q2" /></Field><Field label="标签生成日期"><input type="date" value={labelGeneratedAt} onChange={(event) => setLabelGeneratedAt(event.target.value)} /></Field><Field label="事件定义引用"><input value={eventDefinitionReference} onChange={(event) => setEventDefinitionReference(event.target.value)} placeholder="label-definition://default-90d" /></Field>{labelProvenance === "customer_confirmed" && <><Field label="客户确认日期"><input type="date" value={labelConfirmedAt} onChange={(event) => setLabelConfirmedAt(event.target.value)} /></Field><Field label="确认人"><input value={labelConfirmedBy} onChange={(event) => setLabelConfirmedBy(event.target.value)} placeholder="客户数据负责人" /></Field></>}</div>
+        <p className="replay-readiness-note">客户验证候选还必须有标签来源、生成日期和事件定义；只有客户确认或客户系统结果才会进入候选，内部推导/合成/未知标签仍明确降级为非监督证据。</p>
         <div className="replay-snapshot-json"><label><span>字段映射 JSON</span><textarea value={mappingJson} onChange={(event) => setMappingJson(event.target.value)} spellCheck={false} /></label><label><span>样本记录 JSON</span><textarea value={recordsJson} onChange={(event) => setRecordsJson(event.target.value)} spellCheck={false} /></label></div><footer><button type="button" className="primary-button" disabled={saving || !datasetId} onClick={importSnapshot}>校验并固化快照</button></footer>
       </>}
       {formError && <p className="replay-error">{formError}</p>}
@@ -695,10 +733,15 @@ function ReplayDatasetWorkbench({ datasets, snapshots, models, pipelines, compar
       <header><div><span>CHAMPION / CHALLENGER</span><strong>双模型并行验证</strong><small>同一不可变快照 · 已固化 {comparisons.length} 份比较证据</small></div><button type="button" className="secondary-button" onClick={() => setComparisonExpanded(!comparisonExpanded)}>{comparisonExpanded ? "收起验证配置" : "配置并行验证"}</button></header>
       {comparisonExpanded && canManage && <div className="comparison-form">
         <div className="comparison-fields"><Field label="数据集快照"><select value={comparisonSnapshotId} onChange={(event) => setComparisonSnapshotId(event.target.value)}><option value="">请选择快照</option>{snapshots.map((snapshot) => <option key={snapshot.id} value={snapshot.id}>v{snapshot.version} · {snapshot.as_of_date} · {snapshot.sample_count} 条</option>)}</select></Field><Field label="Champion 模型"><select value={championModelKey} onChange={(event) => setChampionModelKey(event.target.value)}>{models.map((model) => <option key={model.key} value={model.key}>{model.name} · {model.version}</option>)}</select></Field><Field label="Champion 管线"><select value={championPipelineCode} onChange={(event) => setChampionPipelineCode(event.target.value)}>{pipelines.map((pipeline) => <option key={pipeline.code} value={pipeline.code}>{pipeline.name} · v{pipeline.version}</option>)}</select></Field><Field label="Challenger 模型"><select value={challengerModelKey} onChange={(event) => setChallengerModelKey(event.target.value)}>{models.map((model) => <option key={model.key} value={model.key}>{model.name} · {model.version}</option>)}</select></Field><Field label="Challenger 管线"><select value={challengerPipelineCode} onChange={(event) => setChallengerPipelineCode(event.target.value)}>{pipelines.map((pipeline) => <option key={pipeline.code} value={pipeline.code}>{pipeline.name} · v{pipeline.version}</option>)}</select></Field><Field label="分群字段"><input value={segmentField} onChange={(event) => setSegmentField(event.target.value)} /></Field><Field label="正类标签"><input value={positiveLabels} onChange={(event) => setPositiveLabels(event.target.value)} placeholder="bad,default,reject" /></Field><Field label="预测正类准入"><input value={positiveAdmissions} onChange={(event) => setPositiveAdmissions(event.target.value)} placeholder="reject,禁入" /></Field></div>
-        <div className="comparison-thresholds"><Field label="PSI 上限"><input type="number" min="0" max="100" step="0.01" value={maxPsi} onChange={(event) => setMaxPsi(Number(event.target.value))} /></Field><Field label="评级变化率上限 %"><input type="number" min="0" max="100" step="1" value={maxRatingChangePercent} onChange={(event) => setMaxRatingChangePercent(Number(event.target.value))} /></Field><Field label="准入变化率上限 %"><input type="number" min="0" max="100" step="1" value={maxAdmissionChangePercent} onChange={(event) => setMaxAdmissionChangePercent(Number(event.target.value))} /></Field><Field label="平均分差上限"><input type="number" min="0" step="1" value={maxAverageScoreDelta} onChange={(event) => setMaxAverageScoreDelta(Number(event.target.value))} /></Field><Field label="分群分差上限"><input type="number" min="0" step="1" value={maxSegmentScoreDelta} onChange={(event) => setMaxSegmentScoreDelta(Number(event.target.value))} /></Field><Field label="KS 下降上限"><input type="number" min="0" max="1" step="0.01" value={maxKsDrop} onChange={(event) => setMaxKsDrop(Number(event.target.value))} /></Field><label className="comparison-label-requirement"><input type="checkbox" checked={requireLabeledEvidence} onChange={(event) => setRequireLabeledEvidence(event.target.checked)} /><span><b>必须提供标签证据</b><small>无标签样本将阻断，而非仅降级提示</small></span></label></div>
-        <footer><button type="button" className="primary-button" disabled={saving || !comparisonSnapshotId || !championModelKey || !challengerModelKey || !championPipelineCode || !challengerPipelineCode || !segmentField.trim() || !positiveLabels.trim() || !positiveAdmissions.trim()} onClick={() => onCompare({ dataset_snapshot_id: comparisonSnapshotId, champion_model_key: championModelKey, challenger_model_key: challengerModelKey, champion_pipeline_code: championPipelineCode, challenger_pipeline_code: challengerPipelineCode, segment_field: segmentField.trim(), positive_labels: positiveLabels.split(",").map((item) => item.trim()).filter(Boolean), positive_admissions: positiveAdmissions.split(",").map((item) => item.trim()).filter(Boolean), sample_limit: 500, max_execution_failure_rate: 0, max_psi: maxPsi, max_rating_change_rate: maxRatingChangePercent / 100, max_admission_change_rate: maxAdmissionChangePercent / 100, max_absolute_average_score_delta: maxAverageScoreDelta, max_segment_absolute_score_delta: maxSegmentScoreDelta, max_ks_drop: maxKsDrop, require_labeled_evidence: requireLabeledEvidence })}>运行并固化比较证据</button></footer>
+        <div className="comparison-thresholds"><Field label="PSI 上限"><input type="number" min="0" max="100" step="0.01" value={maxPsi} onChange={(event) => setMaxPsi(Number(event.target.value))} /></Field><Field label="评级变化率上限 %"><input type="number" min="0" max="100" step="1" value={maxRatingChangePercent} onChange={(event) => setMaxRatingChangePercent(Number(event.target.value))} /></Field><Field label="准入变化率上限 %"><input type="number" min="0" max="100" step="1" value={maxAdmissionChangePercent} onChange={(event) => setMaxAdmissionChangePercent(Number(event.target.value))} /></Field><Field label="平均分差上限"><input type="number" min="0" step="1" value={maxAverageScoreDelta} onChange={(event) => setMaxAverageScoreDelta(Number(event.target.value))} /></Field><Field label="分群分差上限"><input type="number" min="0" step="1" value={maxSegmentScoreDelta} onChange={(event) => setMaxSegmentScoreDelta(Number(event.target.value))} /></Field><Field label="KS 下降上限"><input type="number" min="0" max="1" step="0.01" value={maxKsDrop} onChange={(event) => setMaxKsDrop(Number(event.target.value))} /></Field><label className="comparison-label-requirement"><input type="checkbox" checked={requireLabeledEvidence} onChange={(event) => setRequireLabeledEvidence(event.target.checked)} /><span><b>必须提供标签证据</b><small>无标签样本将阻断，而非仅降级提示</small></span></label><label className="comparison-label-requirement"><input type="checkbox" checked={requireQualityEvidence} onChange={(event) => setRequireQualityEvidence(event.target.checked)} /><span><b>必须绑定质量证据</b><small>未绑定已通过数据合同的快照禁止进入验证</small></span></label></div>
+        <footer><button type="button" className="primary-button" disabled={saving || !comparisonSnapshotId || !championModelKey || !challengerModelKey || !championPipelineCode || !challengerPipelineCode || !segmentField.trim() || !positiveLabels.trim() || !positiveAdmissions.trim()} onClick={() => onCompare({ dataset_snapshot_id: comparisonSnapshotId, champion_model_key: championModelKey, challenger_model_key: challengerModelKey, champion_pipeline_code: championPipelineCode, challenger_pipeline_code: challengerPipelineCode, segment_field: segmentField.trim(), positive_labels: positiveLabels.split(",").map((item) => item.trim()).filter(Boolean), positive_admissions: positiveAdmissions.split(",").map((item) => item.trim()).filter(Boolean), sample_limit: 500, max_execution_failure_rate: 0, max_psi: maxPsi, max_rating_change_rate: maxRatingChangePercent / 100, max_admission_change_rate: maxAdmissionChangePercent / 100, max_absolute_average_score_delta: maxAverageScoreDelta, max_segment_absolute_score_delta: maxSegmentScoreDelta, max_ks_drop: maxKsDrop, require_labeled_evidence: requireLabeledEvidence, require_quality_evidence: requireQualityEvidence })}>运行并固化比较证据</button></footer>
       </div>}
-      {comparisons[0] ? <ComparisonEvidence comparison={comparisons[0]} currentSubject={currentSubject} canManage={canManage} canReview={canReview} saving={saving} onRequestException={onRequestComparisonException} onReviewException={onReviewComparisonException} /> : <div className="comparison-empty">尚无双模型比较证据</div>}
+      {selectedComparison ? <>
+        <Field label="已固化比较记录"><select aria-label="已固化比较记录" value={comparisons.some(item => item.id === comparisonHistoryId) ? comparisonHistoryId : ""} onChange={event => setComparisonHistoryId(event.target.value)}>
+          <option value="">跟随最新记录</option>
+          {comparisons.map(item => <option key={item.id} value={item.id}>{formatDate(item.created_at)} · {item.champion_model_key} / {item.challenger_model_key} · {item.id}</option>)}
+        </select></Field>
+        <ComparisonEvidence key={selectedComparison.id} comparison={selectedComparison} currentSubject={currentSubject} canManage={canManage} canReview={canReview} saving={saving} onRequestException={onRequestComparisonException} onReviewException={onReviewComparisonException} /></> : <div className="comparison-empty">尚无双模型比较证据</div>}
     </section>
   </section>;
 }
@@ -723,7 +766,7 @@ function ComparisonEvidence({ comparison, currentSubject, canManage, canReview, 
   const distribution = (values: Record<string, number>) => Object.entries(values).filter(([, count]) => count > 0).map(([label, count]) => `${label} ${count}`).join(" · ") || "无";
   const statusLabels: Record<RuleCenterReplayComparison["effective_status"], string> = { passed: "门禁通过", blocked: "门禁阻断", exception_pending: "待例外复核", exception_approved: "限期例外批准" };
   const exceptionStatusLabels = { pending_review: "待独立复核", approved: "限期批准", rejected: "已驳回" } as const;
-  const formatGateValue = (key: string, value: number) => key.includes("rate") ? formatPercent(value) : key === "require_labeled_evidence" ? (value ? "是" : "否") : value.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+  const formatGateValue = (key: string, value: number | boolean) => typeof value === "boolean" ? (value ? "是" : "否") : key.includes("rate") ? formatPercent(value) : value.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
   const canRequest = canManage && !comparison.gate.passed && (!exception || exception.status === "rejected");
   const canActOnReview = Boolean(exception && exception.status === "pending_review" && canReview && exception.requested_by !== currentSubject);
   const submitException = () => {
@@ -733,10 +776,26 @@ function ComparisonEvidence({ comparison, currentSubject, canManage, canReview, 
   return <section className={`comparison-evidence ${comparison.effective_status}`}>
     <header><div><strong>{comparison.evidence_level === "labeled" ? "监督验证证据" : "非监督稳定性证据"}</strong><small>快照 {comparison.dataset_snapshot_hash.slice(0, 12)} · {formatDate(comparison.created_at)}</small></div><span className={`comparison-gate-status ${comparison.effective_status}`}>{statusLabels[comparison.effective_status]}</span><code title={comparison.evidence_hash}>{comparison.evidence_hash.slice(0, 12)}</code></header>
     <section className={`comparison-gate ${comparison.gate.passed ? "passed" : "blocked"}`}><header><div><strong>{comparison.gate.summary}</strong><small>确定性阈值校验 · {comparison.gate.violations.length} 项超限</small></div><b>{comparison.gate.passed ? "PASS" : "BLOCK"}</b></header>{comparison.gate.violations.length > 0 && <div className="comparison-violations">{comparison.gate.violations.map((violation) => <article key={violation.key}><span><strong>{violation.label}</strong><small>{violation.message}</small></span><b>{formatGateValue(violation.key, violation.actual)}</b><i>上限 {formatGateValue(violation.key, violation.threshold)}</i></article>)}</div>}{comparison.gate.warnings.map((warning) => <p className="replay-warning" key={warning}>{warning}</p>)}</section>
+    <ReplayComparisonReference comparison={comparison} />
+    {comparison.evidence_level === "unlabeled" && <p className="replay-warning">当前记录仅支持稳定性比较，不能据此判断违约识别效果。KS 和混淆矩阵不作为监督结论。</p>}
     {metrics.warning && <p className="replay-warning">{metrics.warning}</p>}
     <div className="comparison-metrics"><span><small>样本 / 标签</small><b>{metrics.sample_count} / {metrics.labeled_sample_count}</b></span><span><small>标准分平均差</small><b>{metrics.average_score_delta === null ? "—" : formatSigned(metrics.average_score_delta)}</b></span><span><small>PSI</small><b>{metrics.psi.toFixed(4)}</b></span><span><small>评级变化</small><b>{formatPercent(metrics.rating_change_rate)}</b></span><span><small>准入变化</small><b>{formatPercent(metrics.admission_change_rate)}</b></span></div>
     <div className="comparison-sides">{(["champion", "challenger"] as const).map((side) => { const value = metrics[side]; return <article key={side}><header><strong>{side === "champion" ? "Champion" : "Challenger"}</strong><small>{comparison[`${side}_model_key`]} {comparison[`${side}_model_version`]} · {comparison[`${side}_pipeline_code`]} v{comparison[`${side}_pipeline_version`] ?? "legacy"}</small></header><div><span><small>均分 / 中位</small><b>{value.score_mean?.toFixed(2) ?? "—"} / {value.score_median?.toFixed(2) ?? "—"}</b></span><span><small>KS</small><b>{value.ks?.toFixed(4) ?? "—"}</b></span><span><small>失败率</small><b>{formatPercent(value.failure_rate)}</b></span></div><p><b>评级</b>{distribution(value.rating_distribution)}</p><p><b>准入</b>{distribution(value.admission_distribution)}</p>{value.confusion_matrix && <p><b>混淆矩阵</b>TP {value.confusion_matrix.tp} · FP {value.confusion_matrix.fp} · TN {value.confusion_matrix.tn} · FN {value.confusion_matrix.fn}</p>}</article>; })}</div>
     <div className="comparison-segments"><strong>分群稳定性 · {comparison.segment_field} · 0–100 标准分</strong><div><table><thead><tr><th>分群</th><th>样本</th><th>Champion 均分</th><th>Challenger 均分</th><th>平均差</th><th>评级变化</th><th>准入变化</th></tr></thead><tbody>{metrics.segments.map((row) => <tr key={row.segment}><th>{row.segment}</th><td>{row.sample_count}</td><td>{row.champion_score_mean?.toFixed(2) ?? "—"}</td><td>{row.challenger_score_mean?.toFixed(2) ?? "—"}</td><td>{row.average_score_delta === null ? "—" : formatSigned(row.average_score_delta)}</td><td>{formatPercent(row.rating_change_rate)}</td><td>{formatPercent(row.admission_change_rate)}</td></tr>)}</tbody></table></div></div>
+    {!!comparison.details?.length && <details className="comparison-segments">
+      <summary>查看逐笔回放：评级、准入和评分卡分箱</summary>
+      <div><table><thead><tr><th>样本</th><th>Champion</th><th>Challenger</th></tr></thead>
+        <tbody>{comparison.details.map((row, index) => <tr key={`${row.sample_id}:${index}`}>
+          <th scope="row">{row.sample_id}</th>
+          {(["champion", "challenger"] as const).map(side => { const sample = row[side]; return <td key={side}>
+            {sample.ok ? <><strong>{sample.rating} · {sample.admission}</strong><br />
+              <span>评分 {sample.business_score ?? "—"} · 建议额度 {sample.suggested_limit ?? "—"} · 建议账期 {sample.suggested_term_days == null ? "—" : `${sample.suggested_term_days} 天`}</span>
+              {!!sample.scorecard_bins?.length && <ul>{sample.scorecard_bins.map(bin => <li key={bin.indicator_code}>
+                {bin.indicator_name} v{bin.indicator_version}：{bin.bin_label}（{bin.score} 分，权重 {bin.weight}）
+              </li>)}</ul>}</> : "执行失败"}
+          </td>; })}
+        </tr>)}</tbody></table></div>
+    </details>}
     {!comparison.gate.passed && <section className="comparison-exception"><header><div><strong>门禁例外治理</strong><small>例外仅改变处置状态，不改写原始门禁证据。</small></div>{canRequest && <button type="button" className="secondary-button" disabled={saving} onClick={() => setExceptionExpanded(!exceptionExpanded)}>{exceptionExpanded ? "收起申请" : exception?.status === "rejected" ? "重新申请" : "申请限期例外"}</button>}</header>
       {exception && <article className={`comparison-exception-record ${exception.status}`}><header><span><strong>{exceptionStatusLabels[exception.status]}</strong><small>申请人 {exception.requested_by_name} · 有效期至 {exception.valid_until}</small></span><code title={exception.request_hash}>{exception.request_hash.slice(0, 12)}</code></header><dl><div><dt>申请原因</dt><dd>{exception.reason}</dd></div><div><dt>业务影响</dt><dd>{exception.business_impact}</dd></div><div><dt>补偿控制</dt><dd>{exception.compensating_controls}</dd></div></dl>{exception.review_comment && <p><b>复核意见</b>{exception.review_comment}</p>}{exception.reviewed_by_name && <small>复核人 {exception.reviewed_by_name} · {formatDate(exception.reviewed_at)}</small>}</article>}
       {exceptionExpanded && canRequest && <div className="comparison-exception-form"><label><span>例外原因</span><textarea value={reason} onChange={(event) => setReason(event.target.value)} maxLength={1000} placeholder="说明无法立即满足门禁的原因（至少 5 个字符）" /></label><label><span>业务影响</span><textarea value={businessImpact} onChange={(event) => setBusinessImpact(event.target.value)} maxLength={1000} placeholder="说明阻断上线带来的业务影响" /></label><label><span>补偿控制</span><textarea value={compensatingControls} onChange={(event) => setCompensatingControls(event.target.value)} maxLength={1000} placeholder="说明限期内的监控、抽检或回退措施" /></label><label><span>有效期（最长 180 天）</span><input type="date" value={validUntil} min={new Date().toISOString().slice(0, 10)} onChange={(event) => setValidUntil(event.target.value)} /></label><footer><button type="button" className="primary-button" disabled={saving || reason.trim().length < 5 || businessImpact.trim().length < 5 || compensatingControls.trim().length < 5 || !validUntil} onClick={submitException}>提交独立复核</button></footer></div>}

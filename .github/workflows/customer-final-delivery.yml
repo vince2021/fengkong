@@ -1,0 +1,115 @@
+name: Customer Final Delivery Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '发布目标，不执行部署'
+        required: true
+        type: choice
+        options: [pilot, production]
+      tenant_id:
+        required: true
+        type: string
+      release_batch_id:
+        required: true
+        type: string
+      resume_request:
+        description: '固定续办工件的 customer-artifact-request-v1 JSON'
+        required: true
+        type: string
+      signoff_request:
+        description: '固定独立签收工件的 customer-artifact-request-v1 JSON'
+        required: true
+        type: string
+      handoff_hash:
+        description: '独立确认的原交接包 hash'
+        required: true
+        type: string
+      evidence_trust:
+        description: '仓库内证据受信目录路径'
+        required: true
+        type: string
+      evidence_trust_hash:
+        description: '独立批准的证据受信目录 hash'
+        required: true
+        type: string
+      signoff_trust:
+        description: '仓库内客户签收受信目录路径'
+        required: true
+        type: string
+      signoff_trust_hash:
+        description: '独立批准的签收受信目录 hash'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: customer-final-delivery-${{ inputs.tenant_id }}-${{ inputs.release_batch_id }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    # Administrators must configure independent reviewers and branch restrictions.
+    environment: customer-final-delivery
+    runs-on: ${{ vars.CUSTOMER_FINAL_DELIVERY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: supplier-risk-agent-demo/requirements.txt
+      - name: Install Runtime Dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Verify Runtime Dependency Health
+        run: python -m pip check
+      - name: Prepare Summary Directory
+        id: summary
+        run: |
+          summary_dir=$(mktemp -d "${RUNNER_TEMP}/final-delivery.XXXXXXXX")
+          printf 'path=%s/final-delivery-verification.json\n' "$summary_dir" >> "$GITHUB_OUTPUT"
+      - name: Verify Fixed Customer Artifacts
+        id: verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FINAL_DELIVERY_RESUME_REQUEST: ${{ inputs.resume_request }}
+          FINAL_DELIVERY_SIGNOFF_REQUEST: ${{ inputs.signoff_request }}
+          APPROVED_RESUME_WORKFLOW_ID: ${{ vars.CUSTOMER_RESUME_WORKFLOW_ID }}
+          APPROVED_SIGNOFF_WORKFLOW_ID: ${{ vars.CUSTOMER_SIGNOFF_WORKFLOW_ID }}
+          DELIVERY_TARGET: ${{ inputs.target }}
+          DELIVERY_TENANT: ${{ inputs.tenant_id }}
+          DELIVERY_BATCH: ${{ inputs.release_batch_id }}
+          DELIVERY_HANDOFF_HASH: ${{ inputs.handoff_hash }}
+          DELIVERY_EVIDENCE_TRUST: ${{ inputs.evidence_trust }}
+          DELIVERY_EVIDENCE_TRUST_HASH: ${{ inputs.evidence_trust_hash }}
+          DELIVERY_SIGNOFF_TRUST: ${{ inputs.signoff_trust }}
+          DELIVERY_SIGNOFF_TRUST_HASH: ${{ inputs.signoff_trust_hash }}
+          DELIVERY_MAX_AGE_HOURS: ${{ vars.CUSTOMER_FINAL_DELIVERY_MAX_AGE_HOURS || '168' }}
+          DELIVERY_SUMMARY: ${{ steps.summary.outputs.path }}
+        run: |
+          python -m scripts.verify_final_delivery \
+            --repository "$GITHUB_REPOSITORY" --commit-sha "$GITHUB_SHA" \
+            --resume-workflow-id "$APPROVED_RESUME_WORKFLOW_ID" --signoff-workflow-id "$APPROVED_SIGNOFF_WORKFLOW_ID" \
+            --target "$DELIVERY_TARGET" --tenant-id "$DELIVERY_TENANT" --release-batch-id "$DELIVERY_BATCH" \
+            --handoff-hash "$DELIVERY_HANDOFF_HASH" --repository-trust-root .. \
+            --evidence-trust "../$DELIVERY_EVIDENCE_TRUST" --evidence-trust-hash "$DELIVERY_EVIDENCE_TRUST_HASH" \
+            --signoff-trust "../$DELIVERY_SIGNOFF_TRUST" --signoff-trust-hash "$DELIVERY_SIGNOFF_TRUST_HASH" \
+            --max-age-hours "$DELIVERY_MAX_AGE_HOURS" --output "$DELIVERY_SUMMARY"
+      - name: Upload Verification Summary
+        if: ${{ always() && steps.verification.outcome != 'skipped' && steps.summary.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-final-delivery-verification
+          path: ${{ steps.summary.outputs.path }}
+          if-no-files-found: ignore
+          retention-days: 30

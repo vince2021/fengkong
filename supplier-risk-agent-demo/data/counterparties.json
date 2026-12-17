@@ -207,7 +207,11 @@
       "operating_abnormal_count": 0,
       "equity_freeze_count": 0,
       "tax_credit_level": "A",
-      "related_party_high_risk": false
+      "related_party_high_risk": false,
+      "shareholder_change_count_1y": 0,
+      "legal_representative_change_count_1y": 0,
+      "key_person_change_count_1y": 0,
+      "negative_news_count_3y": 0
     },
     "internal": {
       "cooperation_years": 5,
@@ -299,7 +303,11 @@
       "operating_abnormal_count": 0,
       "equity_freeze_count": 0,
       "tax_credit_level": "A",
-      "related_party_high_risk": false
+      "related_party_high_risk": false,
+      "shareholder_change_count_1y": 0,
+      "legal_representative_change_count_1y": 0,
+      "key_person_change_count_1y": 0,
+      "negative_news_count_3y": 0
     },
     "internal": {
       "cooperation_years": 1,
@@ -618,7 +626,11 @@
       "operating_abnormal_count": 0,
       "equity_freeze_count": 0,
       "tax_credit_level": "A",
-      "related_party_high_risk": false
+      "related_party_high_risk": false,
+      "shareholder_change_count_1y": 0,
+      "legal_representative_change_count_1y": 0,
+      "key_person_change_count_1y": 0,
+      "negative_news_count_3y": 0
     },
     "internal": {
       "cooperation_years": 6,

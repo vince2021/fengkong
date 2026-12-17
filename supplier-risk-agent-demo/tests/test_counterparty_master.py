@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, func, select
 
 import backend.database as database
+from backend.counterparty_repository import CounterpartyRepository
 from backend.db_models import AuditEventRecord, CounterpartyRecord
 from backend.main import app
 from backend.repository import clear_persistent_data
@@ -85,6 +86,41 @@ class CounterpartyMasterApiTest(unittest.TestCase):
         self.assertIn("corporate_profile", sample)
         self.assertEqual(sample["tenant_id"], "tenant-demo-hengxin")
         self.assertEqual(len(sample["profile_hash"]), 64)
+
+    def test_json_type_changes_round_trip_with_hash_version_and_audit(self) -> None:
+        current = self.create(external={"type_probe": 0}, internal={"nested": {"type_probe": 0}},
+            financial={"type_probe": 0}, extensions={"type_probe": {"nested": 0}})
+        identifier = current["id"]
+        for value in (False, 0, 1, True, 1, 0):
+            with self.subTest(value=value, kind=type(value).__name__):
+                previous_hash, previous_version = current["profile_hash"], current["row_version"]
+                response = self.client.patch(f"/api/v1/counterparties/{identifier}", headers=self.manager, json={
+                    "expected_row_version": previous_version, "reason": "合成回归：保留JSON数值和布尔类型差异",
+                    "external": {"type_probe": value}, "internal": {"nested": {"type_probe": value}},
+                    "financial": {"type_probe": value}, "extensions": {"type_probe": {"nested": value}}})
+                self.assertEqual(response.status_code, 200, response.text)
+                loaded = self.client.get(f"/api/v1/counterparties/{identifier}", headers=self.manager)
+                self.assertEqual(loaded.status_code, 200, loaded.text)
+                current = loaded.json()
+                for actual in (current["external"]["type_probe"], current["internal"]["nested"]["type_probe"],
+                        current["financial"]["type_probe"], current["type_probe"]["nested"]):
+                    self.assertIs(type(actual), type(value))
+                    self.assertEqual(actual, value)
+                self.assertEqual(current["row_version"], previous_version + 1)
+                self.assertNotEqual(current["profile_hash"], previous_hash)
+                with database.SessionLocal() as session:
+                    record = CounterpartyRepository(session)._record("tenant-demo-hengxin", identifier)
+                    self.assertEqual(record.profile_hash, CounterpartyRepository._profile_hash(record))
+                    self.assertIs(type(record.external_json["type_probe"]), type(value))
+                history = self.client.get(f"/api/v1/counterparties/{identifier}/history", headers=self.manager)
+                self.assertEqual(history.status_code, 200, history.text)
+                latest = history.json()[0]
+                self.assertEqual(latest["row_version"], current["row_version"])
+                self.assertTrue({"external", "internal", "financial", "type_probe"}.issubset(latest["changed_fields"]))
+                repeated = self.client.patch(f"/api/v1/counterparties/{identifier}", headers=self.manager, json={
+                    "expected_row_version": current["row_version"], "external": {"type_probe": value},
+                    "reason": "相同JSON内容仍应拒绝无效重复编辑"})
+                self.assertEqual(repeated.status_code, 422, repeated.text)
 
     def test_create_requires_manager_permission_and_enforces_tenant_uniqueness(self) -> None:
         forbidden = self.client.post("/api/v1/counterparties", headers=self.risk, json=self.payload())

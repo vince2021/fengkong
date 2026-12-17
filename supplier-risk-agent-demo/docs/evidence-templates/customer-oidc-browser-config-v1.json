@@ -1,0 +1,36 @@
+{
+  "config_version": "customer-oidc-browser-config-v1",
+  "app_url": "https://<customer-workspace-host>",
+  "issuer": "https://<customer-identity-host>/realms/<customer-realm>",
+  "client_id": "<actual-frontend-client-id>",
+  "environment": "<opaque-environment-reference>",
+  "refresh_timeout_seconds": 180,
+  "selectors": {
+    "username": "input[name=username]",
+    "password": "input[name=password]",
+    "submit": "button[type=submit]"
+  },
+  "accounts": {
+    "operator": {
+      "username_env": "CUSTOMER_OIDC_OPERATOR_USER",
+      "password_env": "CUSTOMER_OIDC_OPERATOR_PASSWORD",
+      "subject": "<operator-oidc-subject>",
+      "tenant_id": "<customer-tenant-id>",
+      "role": "risk_manager"
+    },
+    "limited": {
+      "username_env": "CUSTOMER_OIDC_LIMITED_USER",
+      "password_env": "CUSTOMER_OIDC_LIMITED_PASSWORD",
+      "subject": "<limited-oidc-subject>",
+      "tenant_id": "<customer-tenant-id>",
+      "role": "relationship_manager"
+    },
+    "other_tenant": {
+      "username_env": "CUSTOMER_OIDC_OTHER_USER",
+      "password_env": "CUSTOMER_OIDC_OTHER_PASSWORD",
+      "subject": "<other-tenant-oidc-subject>",
+      "tenant_id": "<other-customer-tenant-id>",
+      "role": "risk_manager"
+    }
+  }
+}

@@ -7,6 +7,7 @@ from datetime import date, datetime, time, timezone
 from typing import Any
 
 from rating.enterprise_indicator_pool import apply_verified_indicator_observations, get_enterprise_risk_indicator
+from backend.indicator_observation_applicability import select_applicable_observations
 
 
 def validate_indicator_observation(indicator_id: str, values: dict[str, Any]) -> tuple[dict, dict[str, Any]]:
@@ -42,25 +43,18 @@ def observed_datetime(value: date) -> datetime:
     return datetime.combine(value, time.min, tzinfo=timezone.utc)
 
 
-def apply_effective_observations(rating_input: dict, readiness: dict, observations: list[dict]) -> tuple[dict, dict]:
-    prepared = apply_verified_indicator_observations(rating_input, observations)
-    effective = [
-        {
-            "id": item["id"],
-            "indicator_id": item["indicator_id"],
-            "values_hash": item["values_hash"],
-            "observed_at": item["observed_at"],
-            "reviewed_by": item.get("reviewed_by"),
-        }
-        for item in observations
-        if item.get("status") == "verified"
-    ]
+def apply_effective_observations(rating_input: dict, readiness: dict, observations: list[dict], *, assets: dict) -> tuple[dict, dict]:
+    applicable, evidence = select_applicable_observations(rating_input, observations, assets)
+    prepared = apply_verified_indicator_observations(rating_input, applicable)
+    effective = evidence["applied"]
     updated = deepcopy(readiness)
     updated["indicator_observation_count"] = len(effective)
     updated["indicator_observation_hash"] = _hash(effective)
+    updated["indicator_observation_applicability"] = evidence
     updated["data_snapshot_hash"] = _hash({
         "governed_data_snapshot_hash": readiness.get("data_snapshot_hash"),
         "indicator_observations": effective,
+        "excluded_indicator_observations": evidence["excluded"],
     })
     prepared["_data_governance"] = deepcopy(updated)
     return prepared, updated

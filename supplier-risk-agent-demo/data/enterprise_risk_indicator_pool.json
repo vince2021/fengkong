@@ -945,7 +945,7 @@
         "准入排查"
       ],
       "data_source": "工商登记、企业年报与公开经营数据",
-      "data_type": "boolean",
+      "data_type": "years",
       "field_path": "external.established_years",
       "max_score": 3,
       "default_weight": 1,

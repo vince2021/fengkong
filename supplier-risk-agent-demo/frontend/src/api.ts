@@ -1,15 +1,26 @@
-import type { ApiErrorShape, ApprovalAction, ApprovalCase, AuthorityPolicyActivationRun, AuthorityPolicyActivationScan, AuthorityPolicyActivationStatus, AuthorityPolicyConfig, AuthorityPolicyEvidence, AuthorityPolicyEvidenceAnchor, AuthorityPolicyEvidenceAnchorReceipt, AuthorityPolicyEvidenceComparison, AuthorityPolicyImpact, AuthorityPolicyRecord, AuthorityPolicyScenarioComparison, AuthorityPolicySnapshot, Counterparty, CounterpartyGovernanceEvidence, CounterpartyGovernanceEvidenceVerification, CounterpartyHistoryEvent, CounterpartyImportBatch, CounterpartyImportCorrectionDraft, CounterpartyImportMappingTemplate, CounterpartyImportPage, CounterpartyPage, CreditFacility, CreditFacilityDetail, CreditReport, CreditReportIntegrity, DecisionGovernanceSummary, DecisionPipelineDefinition, DecisionVariance, DocumentChecklist, DocumentCheckResult, DocumentCorrection, DocumentCorrectionTask, DocumentPrecheck, DocumentRecord, DocumentVersionComparison, EnterpriseDataConflict, EnterpriseDataImport, EnterpriseDataProfile, EnterpriseDataResolution, EnterpriseFieldLineage, EnterpriseIndicatorObservation, FacilityAlert, FacilityControlCondition, FacilityControlExtension, FacilitySummary, IndicatorCatalogItem, IndicatorPoolResponse, ModelChangeRecord, ModelDetail, ModelGovernanceNotification, ModelImpact, ModelMonitoringRun, ModelMonitoringSchedule, ModelOutcome, ModelOutcomeImport, ModelReleaseApprovalDashboard, ModelReleaseRecord, ModelRiskCatalog, ModelSummary, ModelValidationAttachment, ModelValidationReport, ModelValidationReportIssuance, MonitoringIssue, MonitoringSchedulerTick, MonitoringSummary, NotificationRecord, OperationsSummary, PersonalTaskAssignment, PersonalTaskQueue, PipelineSimulationResult, PipelineStage, PortfolioRatingBatch, Principal, RatingReadiness, RatingResult, RatingTrace, RawEnterpriseProfile, RenewalDocumentCarryover, RenewalRiskReview, RiskEvent, RiskScreeningPolicy, RuleAction, RuleCenterActivationResult, RuleCenterAssetType, RuleCenterGovernanceChange, RuleCenterPackagePreview, RuleCenterReleasePackage, RuleCenterReplayDataset, RuleCenterReplayRun, RuleCenterReplaySnapshot, RuleCenterVersionHistory, RuleCondition, RuleDefinition, RuleSetDefinition, RuleTestResult, SalesDemoChampionChallenger, SalesDemoOverview, SalesDemoPostCreditAlert, SalesDemoRun, SalesDemoValueDashboard, ScorecardAsset, ScorecardChange, ScorecardDefinitionPayload, ScorecardDevelopmentExclusionRule, ScorecardDevelopmentRun, ScorecardDevelopmentTrends, ScorecardMonitoringBulkAssignResult, ScorecardMonitoringEvent, ScorecardMonitoringEventFilters, ScorecardMonitoringExecution, ScorecardMonitoringPlan, ScorecardMonitoringRunConfig, ScorecardMonitoringSavedView, ScorecardMonitoringSchedulerExecution, ScorecardMonitoringSchedulerHealth, ScorecardMonitoringSlaPolicy, ScorecardPortfolioStability, ScorecardValidationPolicy, ScorecardValidationThresholds, SlaScanHistory, SlaScanResult, SlaScanRetryResult, StrongRule, TeamTaskBoard } from "./types";
-import type { RuleCenterReplayComparison, RuleCenterReplayComparisonException } from "./types";
+import type { ScorecardTrialResult } from "./types";
+import type { RatingModelCatalog, TenantModelAnalysisMetadata, ApiErrorShape, ApprovalAction, ApprovalCase, AuthorityPolicyActivationRun, AuthorityPolicyActivationScan, AuthorityPolicyActivationStatus, AuthorityPolicyConfig, AuthorityPolicyEvidence, AuthorityPolicyEvidenceAnchor, AuthorityPolicyEvidenceAnchorReceipt, AuthorityPolicyEvidenceComparison, AuthorityPolicyImpact, AuthorityPolicyRecord, AuthorityPolicyScenarioComparison, AuthorityPolicySnapshot, Counterparty, CounterpartyGovernanceEvidence, CounterpartyGovernanceEvidenceVerification, CounterpartyHistoryEvent, CounterpartyImportBatch, CounterpartyImportContract, CounterpartyImportCorrectionDraft, CounterpartyImportMappingTemplate, CounterpartyImportPage, CounterpartyPage, CreditFacility, CreditFacilityDetail, CreditReport, CreditReportIntegrity, DecisionGovernanceSummary, DecisionPipelineDefinition, DecisionVariance, DocumentChecklist, DocumentCheckResult, DocumentCorrection, DocumentCorrectionTask, DocumentPrecheck, DocumentRecord, DocumentVersionComparison, EnterpriseDataConflict, EnterpriseDataImport, EnterpriseDataProfile, EnterpriseDataResolution, EnterpriseFieldLineage, EnterpriseIndicatorObservation, FacilityAlert, FacilityControlCondition, FacilityControlExtension, FacilitySummary, IndicatorCatalogItem, IndicatorPoolResponse, ModelChangeRecord, ModelDetail, ModelGovernanceNotification, ModelImpact, ModelMonitoringRun, ModelMonitoringSchedule, ModelOutcome, ModelOutcomeImport, ModelReleaseApprovalDashboard, ModelReleaseRecord, ModelRiskCatalog, ModelSummary, ModelValidationAttachment, ModelValidationReport, ModelValidationReportIssuance, MonitoringIssue, MonitoringSchedulerTick, MonitoringSummary, NotificationRecord, OperationsSummary, PersonalTaskAssignment, PersonalTaskQueue, PipelineSimulationResult, PipelineStage, PortfolioRatingBatch, Principal, RatingReadiness, RatingResult, RatingTrace, RawEnterpriseProfile, ReleaseReadiness, RenewalDocumentCarryover, RenewalRiskReview, RiskEvent, RiskScreeningPolicy, RuleAction, RuleCenterActivationResult, RuleCenterAssetType, RuleCenterGovernanceChange, RuleCenterPackagePreview, RuleCenterReleasePackage, RuleCenterReplayDataset, RuleCenterReplayRun, RuleCenterReplaySnapshot, RuleCenterVersionHistory, RuleCondition, RuleDefinition, RuleSetDefinition, RuleTestResult, SalesDemoChampionChallenger, SalesDemoOverview, SalesDemoPostCreditAlert, SalesDemoRun, SalesDemoValueDashboard, ScorecardAsset, ScorecardChange, ScorecardDefinitionPayload, ScorecardDevelopmentExclusionRule, ScorecardDevelopmentRun, ScorecardDevelopmentTrends, ScorecardMonitoringBulkAssignResult, ScorecardMonitoringEvent, ScorecardMonitoringEventFilters, ScorecardMonitoringExecution, ScorecardMonitoringPlan, ScorecardMonitoringRunConfig, ScorecardMonitoringSavedView, ScorecardMonitoringSchedulerExecution, ScorecardMonitoringSchedulerHealth, ScorecardMonitoringSlaPolicy, ScorecardPortfolioStability, ScorecardValidationPolicy, ScorecardValidationThresholds, SlaScanHistory, SlaScanResult, SlaScanRetryResult, StrongRule, TeamTaskBoard, WorkspaceRuntimeDiagnostic } from "./types";
+import type { RuleCenterReplayComparison, RuleCenterReplayComparisonException, RuleCenterReplayDataSource, RuleCenterReplaySnapshotImportPayload } from "./types";
 import type { CreditCalibrationAnalyzeRequest, CreditCalibrationComparison, CreditCalibrationConfig, CreditCalibrationPlan, CreditCalibrationRun, CreditCalibrationResult } from "./types";
-import type { DecisionClientProfile, DecisionContract, DecisionExecution, DecisionFieldMappingPayload, DecisionFieldMappingResult, DecisionJob, DecisionRequestPayload, DecisionSandboxPackage, DecisionWebhook } from "./types";
+import type { DecisionClientProfile, DecisionContract, DecisionExecution, DecisionInputPreflight, DecisionFieldMappingPayload, DecisionFieldMappingResult, DecisionJob, DecisionRecoveryDraft, DecisionRequestPayload, DecisionSandboxPackage, DecisionWebhook } from "./types";
 import type { TenantAssetBinding, TenantAssetCatalog, TenantAssetOverride, TenantAssetResolution, TenantAssetType } from "./types";
+import type { TenantInputContractConsumers, TenantInputContractPreview } from "./types";
+import type { DecisionInputPolicyChange } from "./types";
+import type { DecisionJobItemEvidence, DecisionJobProgress, DecisionJobRecoveryReadiness } from "./types";
+import type { DecisionBatchInputReadiness, DecisionJobCreatePayload } from "./types";
+import type { CounterpartyImportDecisionDraft } from "./types";
+import type { CounterpartySupplementDraft } from "./types";
 import type { EntitlementLifecycleRun, EntitlementLifecycleStatus, EntitlementPreview, ProductPackage, ProductPackageAsset, ProductPackageQuotas, TenantEntitlement, TenantSummary, TenantUsageDailyRecord, TenantUsageStatement, TenantUsageSummary } from "./types";
-import type { MonitoringDiffSlaDashboard, TenantMonitoringDiffCase, TenantMonitoringRun, TenantOutcomeImport, TenantOutcomeLabel, TenantOutcomeLabelDefinition, TenantRolloutEvaluation, TenantRolloutPolicy, TenantRolloutScan, TenantRoutingDecision, TenantSupervisedEvaluation, TenantSupervisedUpgradeDecision, TenantSupervisedVerificationReport } from "./types";
+import type { MonitoringDiffSlaDashboard, RuleCenterReplayLabelEvidence, TenantMonitoringDiffCase, TenantMonitoringRun, TenantOutcomeImport, TenantOutcomeLabel, TenantOutcomeLabelDefinition, TenantRolloutEvaluation, TenantRolloutPolicy, TenantRolloutScan, TenantRoutingDecision, TenantSupervisedEvaluation, TenantSupervisedUpgradeDecision, TenantSupervisedVerificationReport } from "./types";
 import type { ModelRiskAcceptance, ModelRiskAcceptanceRole, ModelRiskCatalogResponse, ModelRiskPolicy, ModelRiskReacceptance, ModelRiskReacceptanceAuditPackage, ModelRiskReacceptanceRegulatoryReport, ModelRiskReacceptanceReviewQueueItem, ModelRiskReviewQueueItem, ModelRiskReviewSavedView, ModelRiskReviewSlaTrend, ModelRiskReviewWorkbench, ModelRiskUnifiedReviewQueueItem } from "./types";
 import type { NotificationDeliveryOperations, TenantNotificationChannel, TenantNotificationChannelPayload, TenantNotificationChannelTestResult, TenantNotificationDelivery, TenantNotificationDeliveryLedger, TenantNotificationDeliveryStatus, TenantNotificationDispatchResult } from "./types";
+import { AUTH_SESSION_EVENT, authMode, getAccessToken, getDevToken, setDevToken } from "./auth";
+import { resolveApiBase } from "./apiConfig";
+import type { ModelImpactBaseline } from "./types";
+import type { ScorecardDevelopmentPreflight, ScorecardDevelopmentRequest } from "./types";
+import type { RatingInputIssue } from "./types";
+import { parseRatingInputIssues } from "./RatingInputDiagnostics";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000/api/v1";
-const TOKEN_KEY = "risk-platform.dev-token";
 export const API_STATUS_EVENT = "risk-platform:api-status";
 type ModelOutcomePayload = { external_observation_id: string; source: string; template_key: string; model_version: string; counterparty_id: string; population_period: string; predicted_score: number; predicted_pd: number; observed_event: boolean; prediction_at: string; observation_end: string; evidence_reference: string };
 
@@ -28,11 +39,11 @@ export const devIdentities = [
 ] as const;
 
 export function getToken(): string {
-  return localStorage.getItem(TOKEN_KEY) ?? "dev-manager";
+  return getDevToken();
 }
 
 export function setToken(token: string): void {
-  localStorage.setItem(TOKEN_KEY, token);
+  setDevToken(token);
 }
 
 function reportApiStatus(connected: boolean): void {
@@ -40,22 +51,27 @@ function reportApiStatus(connected: boolean): void {
 }
 
 function apiUnavailableError(): Error {
-  return new Error("无法连接业务服务，请确认 API 已启动后重试");
+  return new Error("无法连接业务服务或服务返回了重定向，请检查 API 和代理配置后重试");
 }
 
 export class ApiRequestError extends Error {
-  constructor(message: string, public readonly status: number, public readonly code?: string) {
+  constructor(message: string, public readonly status: number, public readonly code?: string, public readonly inputErrors:RatingInputIssue[] = []) {
     super(message);
     this.name = "ApiRequestError";
   }
 }
 
 async function fetchApi(path: string, init: RequestInit = {}): Promise<Response> {
+  const apiBase = resolveApiBase(import.meta.env.VITE_API_BASE_URL, authMode);
   try {
-    const response = await fetch(`${API_BASE}${path}`, init);
+    const response = await fetch(`${apiBase}${path}`, { ...init, redirect: "error" });
     reportApiStatus(true);
+    if (authMode === "oidc" && response.status === 401) window.dispatchEvent(new Event(AUTH_SESSION_EVENT));
     return response;
-  } catch {
+  } catch (error) {
+    // Navigation, identity changes and read-only timeouts deliberately abort
+    // requests; they are not observations that the API is disconnected.
+    if (init.signal?.aborted) throw error;
     reportApiStatus(false);
     throw apiUnavailableError();
   }
@@ -63,26 +79,34 @@ async function fetchApi(path: string, init: RequestInit = {}): Promise<Response>
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${getToken()}`);
+  const token = await getAccessToken();
+  if (!token) {
+    if (authMode === "oidc") window.dispatchEvent(new Event(AUTH_SESSION_EVENT));
+    throw new ApiRequestError("登录会话已结束，请重新登录", 401, "AUTH_REQUIRED");
+  }
+  headers.set("Authorization", `Bearer ${token}`);
   if (init.body && !(init.body instanceof FormData)) headers.set("Content-Type", "application/json");
   const response = await fetchApi(path, { ...init, headers });
   if (!response.ok) {
     let message = `请求失败（${response.status}）`;
     let code: string | undefined;
+    let inputErrors:RatingInputIssue[]=[];
     try {
       const error = (await response.json()) as ApiErrorShape;
       if (error.error?.message) {
         code = error.error.code;
         message = `${error.error.code}：${error.error.message}`;
+        inputErrors=parseRatingInputIssues(error.error.details?.input_errors);
       } else if (typeof error.detail === "string") message = error.detail;
       else if (error.detail?.message) {
         code = error.detail.code;
         message = `${error.detail.code ? `${error.detail.code}：` : ""}${error.detail.message}`;
+        inputErrors=parseRatingInputIssues(error.detail.input_errors);
       }
     } catch {
       // Non-JSON gateway errors keep the status-based message.
     }
-    throw new ApiRequestError(message, response.status, code);
+    throw new ApiRequestError(message, response.status, code, inputErrors);
   }
   return response.json() as Promise<T>;
 }
@@ -95,7 +119,11 @@ function queryString(values: object): string {
 }
 
 async function download(path: string, fallbackFilename = "scorecard-monitoring-events.csv"): Promise<void> {
-  const response = await fetchApi(path, { headers: { Authorization: `Bearer ${getToken()}` } });
+  await downloadWithMetadata(path, fallbackFilename);
+}
+
+async function downloadWithMetadata(path: string, fallbackFilename: string) {
+  const response = await authenticatedFetch(path);
   if (!response.ok) {
     let message = `下载失败（${response.status}）`;
     try {
@@ -114,16 +142,35 @@ async function download(path: string, fallbackFilename = "scorecard-monitoring-e
   const link = document.createElement("a");
   link.href = blobUrl; link.download = filename; document.body.appendChild(link); link.click(); link.remove();
   URL.revokeObjectURL(blobUrl);
+  return { filename, headers: response.headers };
+}
+
+async function authenticatedFetch(path: string): Promise<Response> {
+  const token = await getAccessToken();
+  if (!token) {
+    if (authMode === "oidc") window.dispatchEvent(new Event(AUTH_SESSION_EVENT));
+    throw new ApiRequestError("登录会话已结束，请重新登录", 401, "AUTH_REQUIRED");
+  }
+  return fetchApi(path, { headers: { Authorization: `Bearer ${token}` } });
 }
 
 export const api = {
   me: () => request<Principal>("/auth/me"),
+  workspaceRuntimeDiagnostic: () => request<WorkspaceRuntimeDiagnostic>("/health/workspace"),
   decisionContract: () => request<DecisionContract>("/decisions/contract"),
   decisionSandbox: () => request<DecisionSandboxPackage>("/decisions/sandbox"),
+  decisionInputReadiness: (payload: DecisionRequestPayload) => request<DecisionInputPreflight>("/decisions/input-readiness", { method: "POST", body: JSON.stringify(payload) }),
   runDecision: (payload: DecisionRequestPayload) => request<DecisionExecution>("/decisions", { method: "POST", body: JSON.stringify(payload) }),
-  decisionExecution: (requestId: string) => request<DecisionExecution>(`/decisions/${encodeURIComponent(requestId)}`),
+  decisionExecution: (requestId: string, signal?: AbortSignal) => request<DecisionExecution>(`/decisions/${encodeURIComponent(requestId)}`, { signal }),
   decisionJobs: () => request<DecisionJob[]>("/decision-jobs"),
-  createDecisionJob: (payload: { job_key: string; requests: DecisionRequestPayload[]; callback: { mode: "none" | "sandbox"; endpoint_url: string; secret_reference: string; simulate_status_sequence: number[]; max_attempts: number } }) => request<DecisionJob>("/decision-jobs", { method: "POST", body: JSON.stringify(payload) }),
+  decisionJob: (jobId: string) => request<DecisionJob>(`/decision-jobs/${encodeURIComponent(jobId)}`),
+  decisionRecoveryDraft: (jobId: string, index: number) => request<DecisionRecoveryDraft>(`/decision-jobs/${encodeURIComponent(jobId)}/failures/${index}/draft`),
+  decisionJobRecoveryReadiness: (jobId: string) => request<DecisionJobRecoveryReadiness>(`/decision-jobs/${encodeURIComponent(jobId)}/recovery-readiness`),
+  recoverDecisionJob: (jobId: string, expected_generation: number, reason: string) => request<DecisionJob>(`/decision-jobs/${encodeURIComponent(jobId)}/recover`, { method: "POST", body: JSON.stringify({expected_generation, reason}) }),
+  decisionJobProgress: (jobId: string) => request<DecisionJobProgress>(`/decision-jobs/${encodeURIComponent(jobId)}/progress`),
+  decisionJobItemEvidence: (jobId: string, index: number) => request<DecisionJobItemEvidence>(`/decision-jobs/${encodeURIComponent(jobId)}/results/${index}/evidence`),
+  decisionBatchInputReadiness: (payload: DecisionJobCreatePayload) => request<DecisionBatchInputReadiness>("/decision-jobs/input-readiness", {method: "POST", body: JSON.stringify(payload)}),
+  createDecisionJob: (payload: DecisionJobCreatePayload) => request<DecisionJob>("/decision-jobs", { method: "POST", body: JSON.stringify(payload) }),
   runDecisionJob: (jobId: string) => request<DecisionJob>(`/decision-jobs/${encodeURIComponent(jobId)}/run`, { method: "POST" }),
   decisionJobWebhooks: (jobId: string) => request<DecisionWebhook[]>(`/decision-jobs/${encodeURIComponent(jobId)}/webhooks`),
   retryDecisionWebhook: (deliveryId: string) => request<DecisionWebhook>(`/decision-webhooks/${encodeURIComponent(deliveryId)}/retry`, { method: "POST" }),
@@ -132,13 +179,25 @@ export const api = {
   decisionClientProfile: () => request<DecisionClientProfile>("/decisions/client-profile"),
   previewDecisionFieldMapping: (payload: DecisionFieldMappingPayload) => request<DecisionFieldMappingResult>("/decisions/field-mapping/preview", { method: "POST", body: JSON.stringify(payload) }),
   downloadDecisionIntegrationKit: () => download("/decisions/integration-kit", "hengxin-decision-api-sandbox-kit.zip"),
-  salesDemoOverview: () => request<SalesDemoOverview>("/sales-demo/overview"),
-  salesDemoValueDashboard: () => request<SalesDemoValueDashboard>("/sales-demo/value-dashboard"),
-  salesDemoChampionChallenger: () => request<SalesDemoChampionChallenger>("/sales-demo/showcases/champion-challenger"),
-  salesDemoPostCreditAlert: () => request<SalesDemoPostCreditAlert>("/sales-demo/showcases/post-credit-alert"),
+  salesDemoOverview: (signal?: AbortSignal) => request<SalesDemoOverview>("/sales-demo/overview", { signal }),
+  salesDemoValueDashboard: (signal?: AbortSignal) => request<SalesDemoValueDashboard>("/sales-demo/value-dashboard", { signal }),
+  salesDemoChampionChallenger: (signal?: AbortSignal) => request<SalesDemoChampionChallenger>("/sales-demo/showcases/champion-challenger", { signal }),
+  salesDemoPostCreditAlert: (signal?: AbortSignal) => request<SalesDemoPostCreditAlert>("/sales-demo/showcases/post-credit-alert", { signal }),
   salesDemoScenario: (scenarioKey: string, storyKey?: string) => request<SalesDemoRun>(`/sales-demo/scenarios/${encodeURIComponent(scenarioKey)}${storyKey ? `?story=${encodeURIComponent(storyKey)}` : ""}`),
   downloadSalesDemoBrief: (scenarioKey: string, storyKey: string) => download(`/sales-demo/scenarios/${encodeURIComponent(scenarioKey)}/brief?story=${encodeURIComponent(storyKey)}`, `${scenarioKey}-${storyKey}-executive-brief.md`),
-  downloadSalesDemoPilotPackage: () => download("/sales-demo/pilot-package", "enterprise-credit-platform-roadshow-pilot-package.zip"),
+  downloadSalesDemoPilotPackage: async () => {
+    const { filename, headers } = await downloadWithMetadata(
+      "/sales-demo/pilot-package", "enterprise-credit-platform-roadshow-pilot-package.zip",
+    );
+    const packageHash = headers.get("X-Package-Hash");
+    const manifestHash = headers.get("X-Evidence-Hash");
+    const sha256 = /^[a-f0-9]{64}$/;
+    return {
+      filename,
+      packageHash: packageHash && sha256.test(packageHash) ? packageHash : null,
+      manifestHash: manifestHash && sha256.test(manifestHash) ? manifestHash : null,
+    };
+  },
   counterparties: () => request<Counterparty[]>("/counterparties"),
   counterpartyPage: (filters: { q?: string; counterparty_type?: "supplier" | "customer"; status?: "active" | "archived"; limit?: number; offset?: number }) => {
     const params = new URLSearchParams();
@@ -146,6 +205,7 @@ export const api = {
     return request<CounterpartyPage>(`/counterparties/page?${params.toString()}`);
   },
   counterparty: (id: string, includeArchived = false) => request<Counterparty>(`/counterparties/${encodeURIComponent(id)}${includeArchived ? "?include_archived=true" : ""}`),
+  counterpartySupplementDraft: (id:string,payload:{assets:DecisionRequestPayload["assets"];readiness_hash:string;values:Record<string,unknown>}) => request<CounterpartySupplementDraft>(`/counterparties/${encodeURIComponent(id)}/supplement-draft`,{method:"POST",body:JSON.stringify(payload)}),
   counterpartyHistory: (id: string) => request<CounterpartyHistoryEvent[]>(`/counterparties/${encodeURIComponent(id)}/history`),
   counterpartyGovernanceEvidence: (id: string) => request<CounterpartyGovernanceEvidence>(`/governance-evidence/counterparties/${encodeURIComponent(id)}`),
   verifyCounterpartyGovernanceEvidence: (evidence: CounterpartyGovernanceEvidence) => request<CounterpartyGovernanceEvidenceVerification>("/governance-evidence/verify", { method: "POST", body: JSON.stringify({ package: evidence }) }),
@@ -154,6 +214,8 @@ export const api = {
   updateCounterparty: (id: string, payload: Record<string, unknown>) => request<Counterparty>(`/counterparties/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),
   archiveCounterparty: (id: string, payload: { expected_row_version: number; reason: string }) => request<Counterparty>(`/counterparties/${encodeURIComponent(id)}/archive`, { method: "POST", body: JSON.stringify(payload) }),
   counterpartyImports: (status?: CounterpartyImportBatch["status"]) => request<CounterpartyImportPage>(`/counterparties/imports${status ? `?status=${encodeURIComponent(status)}` : ""}`),
+  counterpartyImportDecisionDraft: (batchId: string, offset = 0) => request<CounterpartyImportDecisionDraft>(`/counterparties/imports/${encodeURIComponent(batchId)}/decision-draft?limit=100&offset=${offset}`),
+  counterpartyImportContract: () => request<CounterpartyImportContract>("/counterparties/import-contract"),
   precheckCounterpartyImport: (payload: { import_key: string; file_name: string; file_format: "json" | "csv"; content: string; duplicate_strategy: "reject" | "skip" | "update"; field_mapping: Record<string, string>; reason: string }) =>
     request<CounterpartyImportBatch>("/counterparties/imports/precheck", { method: "POST", body: JSON.stringify(payload) }),
   commitCounterpartyImport: (id: string, payload: { expected_row_version: number; preview_hash: string; reason: string }) =>
@@ -177,9 +239,10 @@ export const api = {
   reviewEnterpriseDataResolution: (id: string, payload: { expected_row_version: number; decision: "approve" | "reject"; comment: string }) =>
     request<EnterpriseDataResolution>(`/data-governance/resolutions/${id}/review`, { method: "POST", body: JSON.stringify(payload) }),
   approvalCases: () => request<ApprovalCase[]>("/approval-cases"),
-  approvalCase: (id: string) => request<ApprovalCase>(`/approval-cases/${id}`),
-  createApprovalCase: (counterpartyId: string) =>
-    request<ApprovalCase>("/approval-cases", { method: "POST", body: JSON.stringify({ counterparty_id: counterpartyId }) }),
+  verifyApprovalDecisionOrigin: (id: string, signal?: AbortSignal) => request<{ status: "verified" | "mismatch" | "unavailable" }>(`/approval-cases/${encodeURIComponent(id)}/decision-origin-verification`, { signal }),
+  approvalCase: (id: string, signal?: AbortSignal) => request<ApprovalCase>(`/approval-cases/${id}`, { signal }),
+  createApprovalCase: (counterpartyId: string, decisionRequestId?: string) =>
+    request<ApprovalCase>("/approval-cases", { method: "POST", body: JSON.stringify({ counterparty_id: counterpartyId, ...(decisionRequestId ? { decision_request_id: decisionRequestId } : {}) }) }),
   advanceApprovalCase: (id: string, rowVersion: number, payload: Record<string, unknown>) =>
     request<ApprovalCase>(`/approval-cases/${id}/advance`, {
       method: "POST",
@@ -256,7 +319,7 @@ export const api = {
   decisionGovernanceSummary: () => request<DecisionGovernanceSummary>("/decision-governance/summary"),
   verifyCreditReport: (id: string) => request<CreditReportIntegrity>(`/credit-reports/${id}/integrity`),
   downloadCreditReport: async (report: CreditReport) => {
-    const response = await fetchApi(`/credit-reports/${report.id}/download`, { headers: { Authorization: `Bearer ${getToken()}` } });
+    const response = await authenticatedFetch(`/credit-reports/${report.id}/download`);
     if (!response.ok) {
       let message = `报告下载失败（${response.status}）`;
       try {
@@ -282,7 +345,9 @@ export const api = {
   portfolioRatingBatches: (templateKey?: string) => request<PortfolioRatingBatch[]>(`/ratings/batches${templateKey ? `?template_key=${encodeURIComponent(templateKey)}` : ""}`),
   createPortfolioRatingBatch: (payload: { batch_key: string; template_key: string; counterparty_type: "all" | "supplier" | "customer" }) =>
     request<PortfolioRatingBatch>("/ratings/batches", { method: "POST", body: JSON.stringify(payload) }),
-  models: () => request<ModelSummary[]>("/models"),
+  ratingModelCatalog: (signal?: AbortSignal) => request<RatingModelCatalog>("/ratings/models", { signal }),
+  analysisModel: (key: string) => request<TenantModelAnalysisMetadata>(`/ratings/models/${encodeURIComponent(key)}`),
+  models: (signal?: AbortSignal) => request<ModelSummary[]>("/models", { signal }),
   model: (templateKey: string) => request<ModelDetail>(`/models/${templateKey}`),
   tenantAssets: (assetType?: TenantAssetType) => request<TenantAssetCatalog>(`/tenant-assets${assetType ? `?asset_type=${encodeURIComponent(assetType)}` : ""}`),
   resolveTenantAsset: (assetType: TenantAssetType, assetCode: string) =>
@@ -297,9 +362,20 @@ export const api = {
     request<TenantAssetOverride>(`/tenant-assets/overrides/${id}`, { method: "PUT", body: JSON.stringify(payload) }),
   submitTenantAssetOverride: (id: string, expectedRowVersion: number, reason: string) =>
     request<TenantAssetOverride>(`/tenant-assets/overrides/${id}/submit`, { method: "POST", body: JSON.stringify({ expected_row_version: expectedRowVersion, reason }) }),
+  previewTenantInputContract: (id:string,expectedRowVersion:number,modelKey:string) =>
+    request<TenantInputContractPreview>(`/tenant-assets/overrides/${id}/input-contract-preview`, {method:"POST",body:JSON.stringify({expected_row_version:expectedRowVersion,assets:{model_key:modelKey}})}),
+  previewTenantInputConsumers: (id:string,expectedRowVersion:number,offset=0) =>
+    request<TenantInputContractConsumers>(`/tenant-assets/overrides/${id}/input-contract-consumers`, {method:"POST",body:JSON.stringify({expected_row_version:expectedRowVersion,offset,limit:50})}),
   reviewTenantAssetOverride: (id: string, expectedRowVersion: number, decision: "approve" | "reject", comment: string) =>
     request<TenantAssetOverride>(`/tenant-assets/overrides/${id}/review`, { method: "POST", body: JSON.stringify({ expected_row_version: expectedRowVersion, decision, comment }) }),
   tenants: () => request<{ items: TenantSummary[]; total: number; limit: number; offset: number }>("/tenant-admin/tenants?limit=200&offset=0"),
+  tenantDetails: (tenantId: string) => request<TenantSummary>(`/tenant-admin/tenants/${encodeURIComponent(tenantId)}`),
+  decisionInputPolicyChanges: (tenantId: string) => request<DecisionInputPolicyChange[]>(`/tenant-admin/tenants/${encodeURIComponent(tenantId)}/decision-input-policy/changes?limit=200`),
+  proposeDecisionInputPolicyChange: (tenantId: string, payload: { default_mode: TenantSummary["decision_input_policy"]["default_mode"]; scenario_modes: TenantSummary["decision_input_policy"]["scenario_modes"]; expected_row_version: number; reason: string }) => request<DecisionInputPolicyChange>(`/tenant-admin/tenants/${encodeURIComponent(tenantId)}/decision-input-policy/changes`, { method: "POST", body: JSON.stringify(payload) }),
+  reviewDecisionInputPolicyChange: (tenantId: string, changeId: string, expectedRowVersion: number, decision: "approve" | "reject", comment: string) => request<DecisionInputPolicyChange>(`/tenant-admin/tenants/${encodeURIComponent(tenantId)}/decision-input-policy/changes/${encodeURIComponent(changeId)}/review`, { method: "POST", body: JSON.stringify({expected_row_version: expectedRowVersion, decision, comment}) }),
+  cancelDecisionInputPolicyChange: (tenantId: string, changeId: string, expectedRowVersion: number, reason: string) => request<DecisionInputPolicyChange>(`/tenant-admin/tenants/${encodeURIComponent(tenantId)}/decision-input-policy/changes/${encodeURIComponent(changeId)}/cancel`, { method: "POST", body: JSON.stringify({expected_row_version: expectedRowVersion, reason}) }),
+  updateDecisionInputPolicy: (tenantId: string, payload: { default_mode: TenantSummary["decision_input_policy"]["default_mode"]; scenario_modes: TenantSummary["decision_input_policy"]["scenario_modes"]; expected_row_version: number; reason: string }) =>
+    request<TenantSummary>(`/tenant-admin/tenants/${encodeURIComponent(tenantId)}/decision-input-policy`, { method: "PATCH", body: JSON.stringify(payload) }),
   productPackages: () => request<ProductPackage[]>("/tenant-admin/product-packages"),
   createProductPackage: (payload: { code: string; name: string; description: string; environment_scopes: Array<"sandbox" | "production">; assets: ProductPackageAsset[]; quotas: ProductPackageQuotas; expiry_policy: "block"; reason: string }) =>
     request<ProductPackage>("/tenant-admin/product-packages", { method: "POST", body: JSON.stringify(payload) }),
@@ -373,17 +449,21 @@ export const api = {
     request<RuleCenterReleasePackage>(`/rule-center/governance/packages/${id}/review`, { method: "POST", body: JSON.stringify({ expected_row_version: rowVersion, decision, comment }) }),
   ruleCenterPackageReplays: (id: string) => request<RuleCenterReplayRun[]>(`/rule-center/governance/packages/${id}/replays`),
   ruleCenterReplayDatasets: () => request<RuleCenterReplayDataset[]>("/rule-center/governance/replay-datasets"),
+  ruleCenterReplayDataSources: () => request<RuleCenterReplayDataSource[]>("/rule-center/governance/replay-data-sources"),
   createRuleCenterReplayDataset: (payload: { code: string; name: string; description: string }) => request<RuleCenterReplayDataset>("/rule-center/governance/replay-datasets", { method: "POST", body: JSON.stringify(payload) }),
   ruleCenterReplaySnapshots: () => request<RuleCenterReplaySnapshot[]>("/rule-center/governance/replay-datasets/snapshots"),
-  importRuleCenterReplaySnapshot: (datasetId: string, payload: { source_name: string; schema_version: string; as_of_date: string; evidence_reference: string; data_classification: "deidentified" | "synthetic"; field_mapping: Record<string, string>; label_field?: string; observed_at_field?: string; records: Array<Record<string, unknown>> }) => request<RuleCenterReplaySnapshot>(`/rule-center/governance/replay-datasets/${datasetId}/snapshots`, { method: "POST", body: JSON.stringify(payload) }),
+  importRuleCenterReplaySnapshot: (datasetId: string, payload: RuleCenterReplaySnapshotImportPayload) => request<RuleCenterReplaySnapshot>(`/rule-center/governance/replay-datasets/${datasetId}/snapshots`, { method: "POST", body: JSON.stringify(payload) }),
   ruleCenterReplayComparisons: () => request<RuleCenterReplayComparison[]>("/rule-center/governance/replay-comparisons"),
-  runRuleCenterReplayComparison: (payload: { dataset_snapshot_id: string; champion_model_key: string; challenger_model_key: string; champion_pipeline_code?: string; challenger_pipeline_code?: string; segment_field: string; positive_labels: string[]; positive_admissions: string[]; sample_limit: number; max_execution_failure_rate: number; max_psi: number; max_rating_change_rate: number; max_admission_change_rate: number; max_absolute_average_score_delta: number; max_segment_absolute_score_delta: number; max_ks_drop: number; require_labeled_evidence: boolean }) => request<RuleCenterReplayComparison>("/rule-center/governance/replay-comparisons", { method: "POST", body: JSON.stringify(payload) }),
+  runRuleCenterReplayComparison: (payload: { dataset_snapshot_id: string; champion_model_key: string; challenger_model_key: string; champion_pipeline_code?: string; challenger_pipeline_code?: string; segment_field: string; positive_labels: string[]; positive_admissions: string[]; sample_limit: number; max_execution_failure_rate: number; max_psi: number; max_rating_change_rate: number; max_admission_change_rate: number; max_absolute_average_score_delta: number; max_segment_absolute_score_delta: number; max_ks_drop: number; require_labeled_evidence: boolean; require_quality_evidence: boolean }) => request<RuleCenterReplayComparison>("/rule-center/governance/replay-comparisons", { method: "POST", body: JSON.stringify(payload) }),
   requestRuleCenterReplayComparisonException: (comparisonId: string, payload: { reason: string; business_impact: string; compensating_controls: string; valid_until: string }) => request<RuleCenterReplayComparisonException>(`/rule-center/governance/replay-comparisons/${comparisonId}/exceptions`, { method: "POST", body: JSON.stringify(payload) }),
   reviewRuleCenterReplayComparisonException: (comparisonId: string, exceptionId: string, payload: { expected_row_version: number; decision: "approve" | "reject"; comment: string }) => request<RuleCenterReplayComparisonException>(`/rule-center/governance/replay-comparisons/${comparisonId}/exceptions/${exceptionId}/review`, { method: "POST", body: JSON.stringify(payload) }),
   runRuleCenterPackageReplay: (id: string, payload: { dataset_snapshot_id: string; model_key: string; pipeline_code?: string; sample_limit: number; min_sample_count: number; max_decision_change_rate: number; max_execution_failure_rate: number }) =>
     request<RuleCenterReplayRun>(`/rule-center/governance/packages/${id}/replays`, { method: "POST", body: JSON.stringify(payload) }),
   indicatorPool: () => request<IndicatorPoolResponse>("/indicator-pool"),
   indicatorCatalog: () => request<{ count: number; items: IndicatorCatalogItem[] }>("/indicator-center/catalog"),
+  trialScorecard: (assetId: string, values: (string | number | boolean | null)[], signal?: AbortSignal) =>
+    request<ScorecardTrialResult>(`/indicator-center/scorecards/${encodeURIComponent(assetId)}/trial`,
+      { method: "POST", body: JSON.stringify({ values }), signal }),
   scorecards: () => request<ScorecardAsset[]>("/indicator-center/scorecards"),
   scorecardChanges: () => request<ScorecardChange[]>("/indicator-center/scorecard-changes"),
   scorecardDevelopmentRuns: () => request<ScorecardDevelopmentRun[]>("/indicator-center/scorecard-development-runs"),
@@ -423,7 +503,8 @@ export const api = {
   updateValidationPolicy: (id: string, rowVersion: number, policy: Omit<ScorecardValidationPolicy, "id" | "version" | "status" | "is_active" | "config_hash" | "change_reason" | "created_by" | "created_by_name" | "reviewed_by_name" | "review_comment" | "row_version" | "created_at" | "submitted_at" | "published_at">, changeReason: string) => request<ScorecardValidationPolicy>(`/indicator-center/validation-policies/${id}`, { method: "PUT", body: JSON.stringify({ expected_row_version: rowVersion, policy, change_reason: changeReason }) }),
   submitValidationPolicy: (id: string, rowVersion: number) => request<ScorecardValidationPolicy>(`/indicator-center/validation-policies/${id}/submit`, { method: "POST", body: JSON.stringify({ expected_row_version: rowVersion }) }),
   reviewValidationPolicy: (id: string, rowVersion: number, decision: "publish" | "reject", comment: string) => request<ScorecardValidationPolicy>(`/indicator-center/validation-policies/${id}/review`, { method: "POST", body: JSON.stringify({ expected_row_version: rowVersion, decision, comment }) }),
-  createScorecardDevelopmentRun: (payload: { scorecard_asset_id: string; validation_policy_id?: string; dataset_snapshot_id: string; validation_snapshot_id?: string; oot_snapshot_id?: string; subject_id_field: string; predicted_probability_field?: string; segment_fields: string[]; sensitive_attribute_fields: string[]; min_segment_sample_count: number; classification_threshold: number; validation_thresholds: ScorecardValidationThresholds; positive_labels: string[]; observation_start?: string; observation_end?: string; performance_window_days: number; maturity_days: number; min_sample_count: number; min_event_count: number; min_non_event_count: number; exclusion_rules: ScorecardDevelopmentExclusionRule[] }) => request<ScorecardDevelopmentRun>("/indicator-center/scorecard-development-runs", { method: "POST", body: JSON.stringify(payload) }),
+  preflightScorecardDevelopmentRun: (payload: ScorecardDevelopmentRequest) => request<ScorecardDevelopmentPreflight>("/indicator-center/scorecard-development-preflight", { method: "POST", body: JSON.stringify(payload) }),
+  createScorecardDevelopmentRun: (payload: ScorecardDevelopmentRequest) => request<ScorecardDevelopmentRun>("/indicator-center/scorecard-development-runs", { method: "POST", body: JSON.stringify(payload) }),
   reviewScorecardDevelopmentRun: (id: string, rowVersion: number, decision: "approve" | "reject", comment: string) => request<ScorecardDevelopmentRun>(`/indicator-center/scorecard-development-runs/${id}/review`, { method: "POST", body: JSON.stringify({ expected_row_version: rowVersion, decision, comment }) }),
   createScorecardChange: (definition: ScorecardDefinitionPayload, changeReason: string) => request<ScorecardChange>("/indicator-center/scorecard-changes", { method: "POST", body: JSON.stringify({ definition, change_reason: changeReason }) }),
   updateScorecardChange: (id: string, rowVersion: number, definition: ScorecardDefinitionPayload, changeReason: string) => request<ScorecardChange>(`/indicator-center/scorecard-changes/${id}`, { method: "PUT", body: JSON.stringify({ expected_row_version: rowVersion, definition, change_reason: changeReason }) }),
@@ -439,10 +520,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ counterparty_id: counterpartyId, template_key: templateKey }),
     }),
-  modelImpact: (counterpartyId: string, templateKey: string, fieldPath: string, newValue: number) =>
+  modelImpact: (counterpartyId: string, templateKey: string, fieldPath: string, newValue: number, baseline?:ModelImpactBaseline) =>
     request<ModelImpact>("/models/impact", {
       method: "POST",
-      body: JSON.stringify({ counterparty_id: counterpartyId, template_key: templateKey, field_path: fieldPath, new_value: newValue }),
+      body: JSON.stringify({ counterparty_id: counterpartyId, template_key: templateKey, field_path: fieldPath, new_value: newValue, baseline }),
     }),
   modelChanges: (templateKey: string) => request<ModelChangeRecord[]>(`/model-governance/changes?template_key=${encodeURIComponent(templateKey)}`),
   modelRiskCatalog: () => request<ModelRiskCatalogResponse>("/model-governance/risk-catalog"),
@@ -538,23 +619,24 @@ export const api = {
   reviewOutcomeLabelDefinition: (id: string, rowVersion: number, decision: "approve" | "reject", comment: string) =>
     request<TenantOutcomeLabelDefinition>(`/model-governance/outcome-label-definitions/${id}/review`, { method: "POST", body: JSON.stringify({ expected_row_version: rowVersion, decision, comment }) }),
   tenantRolloutOutcomes: (id: string) => request<TenantOutcomeLabel[]>(`/model-governance/rollouts/${id}/outcomes`),
-  createTenantRolloutOutcome: (id: string, payload: { source: string; external_label_id: string; routing_decision_id: string; counterparty_id: string; label_definition_id: string; observed_event: boolean; observation_end: string; loss_amount?: number; exposure_amount?: number; evidence_reference: string }) =>
+  createTenantRolloutOutcome: (id: string, payload: { source: string; external_label_id: string; routing_decision_id: string; counterparty_id: string; label_definition_id: string; observed_event: boolean; observation_end: string; loss_amount?: number; exposure_amount?: number; evidence_reference: string; label_evidence?: RuleCenterReplayLabelEvidence }) =>
     request<TenantOutcomeLabel>(`/model-governance/rollouts/${id}/outcomes`, { method: "POST", body: JSON.stringify(payload) }),
   tenantRolloutOutcomeImports: (id: string) => request<TenantOutcomeImport[]>(`/model-governance/rollouts/${id}/outcome-imports`),
-  createTenantRolloutOutcomeImport: (id: string, payload: { import_key: string; source: string; label_definition_id: string; expected_count: number; outcomes: Array<{ external_label_id: string; routing_decision_id: string; counterparty_id: string; observed_event: boolean; observation_end: string; loss_amount?: number; exposure_amount?: number; evidence_reference: string }> }) =>
+  createTenantRolloutOutcomeImport: (id: string, payload: { import_key: string; source: string; label_definition_id: string; expected_count: number; label_evidence?: RuleCenterReplayLabelEvidence; outcomes: Array<{ external_label_id: string; routing_decision_id: string; counterparty_id: string; observed_event: boolean; observation_end: string; loss_amount?: number; exposure_amount?: number; evidence_reference: string; label_evidence?: RuleCenterReplayLabelEvidence }> }) =>
     request<TenantOutcomeImport>(`/model-governance/rollouts/${id}/outcome-imports`, { method: "POST", body: JSON.stringify(payload) }),
-  uploadTenantRolloutOutcomeCsv: (id: string, payload: { file: File; importKey: string; source: string; labelDefinitionId: string; expectedCount: number }) => {
+  uploadTenantRolloutOutcomeCsv: (id: string, payload: { file: File; importKey: string; source: string; labelDefinitionId: string; expectedCount: number; labelEvidence?: RuleCenterReplayLabelEvidence }) => {
     const form = new FormData();
     form.append("file", payload.file);
     form.append("import_key", payload.importKey);
     form.append("source", payload.source);
     form.append("label_definition_id", payload.labelDefinitionId);
     form.append("expected_count", String(payload.expectedCount));
+    if (payload.labelEvidence) form.append("label_evidence", JSON.stringify(payload.labelEvidence));
     return request<TenantOutcomeImport & { file: { filename: string; sha256: string; byte_count: number; row_count: number } }>(`/model-governance/rollouts/${id}/outcome-imports/csv`, { method: "POST", body: form });
   },
   verifyTenantRolloutOutcome: (policyId: string, labelId: string, rowVersion: number, decision: "verify" | "reject", note: string) =>
     request<TenantOutcomeLabel>(`/model-governance/rollouts/${policyId}/outcomes/${labelId}/verify`, { method: "POST", body: JSON.stringify({ expected_row_version: rowVersion, decision, note }) }),
-  correctTenantRolloutOutcome: (policyId: string, labelId: string, payload: { expected_row_version: number; external_label_id: string; observed_event: boolean; observation_end: string; loss_amount?: number; exposure_amount?: number; evidence_reference: string; reason: string }) =>
+  correctTenantRolloutOutcome: (policyId: string, labelId: string, payload: { expected_row_version: number; external_label_id: string; observed_event: boolean; observation_end: string; loss_amount?: number; exposure_amount?: number; evidence_reference: string; label_evidence?: RuleCenterReplayLabelEvidence; reason: string }) =>
     request<TenantOutcomeLabel>(`/model-governance/rollouts/${policyId}/outcomes/${labelId}/correct`, { method: "POST", body: JSON.stringify(payload) }),
   tenantSupervisedEvaluations: (id: string) => request<TenantSupervisedEvaluation[]>(`/model-governance/rollouts/${id}/supervised-evaluations`),
   tenantMonitoringRuns: (id: string) => request<TenantMonitoringRun[]>(`/model-governance/rollouts/${id}/tenant-monitoring-runs`),
@@ -633,6 +715,7 @@ export const api = {
   facilitySummary: () => request<FacilitySummary>("/credit-facilities/summary"),
   facilityAlerts: () => request<FacilityAlert[]>("/credit-facilities/alerts"),
   riskEvents: () => request<RiskEvent[]>("/credit-facilities/risk-events"),
+  sharedRiskEventAlerts: (after?: string) => request<{ items: { alert_id: string; event_count: number }[]; limit: number; truncated: boolean; next_cursor: string | null }>(`/credit-facilities/risk-events/shared-alerts${after ? `?after=${encodeURIComponent(after)}` : ""}`),
   transactFacility: (id: string, payload: { transaction_ref: string; transaction_type: "drawdown" | "repayment"; amount: number; expected_row_version: number; reason: string }) =>
     request<{ facility: CreditFacility; idempotent: boolean }>(`/credit-facilities/${id}/transactions`, { method: "POST", body: JSON.stringify(payload) }),
   reviewFacility: (id: string, payload: { expected_row_version: number; rating: string; next_review_days: number; conclusion: string }) =>
@@ -657,6 +740,7 @@ export const api = {
     if (caseId) query.set("case_id", caseId);
     return request<DocumentRecord[]>(`/documents${query.size ? `?${query}` : ""}`);
   },
+  approvalDocumentGate: (caseId: string, templateKey: string) => request<DocumentChecklist>(`/approval-cases/${encodeURIComponent(caseId)}/document-gate?template_key=${encodeURIComponent(templateKey)}`),
   documentChecklist: (counterpartyId: string, templateKey: string, caseId?: string) => {
     const query = new URLSearchParams({ counterparty_id: counterpartyId, template_key: templateKey });
     if (caseId) query.set("case_id", caseId);
@@ -694,9 +778,7 @@ export const api = {
   linkDocumentToCase: (documentId: string, caseId: string, expectedRowVersion: number) =>
     request<DocumentRecord>(`/documents/${documentId}/case`, { method: "POST", body: JSON.stringify({ case_id: caseId, expected_row_version: expectedRowVersion }) }),
   downloadDocument: async (document: DocumentRecord) => {
-    const response = await fetchApi(`/documents/${document.id}/download`, {
-      headers: { Authorization: `Bearer ${getToken()}` },
-    });
+    const response = await authenticatedFetch(`/documents/${document.id}/download`);
     if (!response.ok) throw new Error(`下载失败（${response.status}）`);
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
@@ -726,6 +808,7 @@ export const api = {
   remindTeamTask: (taskType: "approval" | "correction" | "facility_control" | "control_extension", taskId: string, expectedRowVersion: number, reason: string) =>
     request<NotificationRecord>(`/operations/team-tasks/${taskType}/${taskId}/remind`, { method: "POST", body: JSON.stringify({ expected_row_version: expectedRowVersion, reason }) }),
   operationsSummary: () => request<OperationsSummary>("/operations/sla/summary"),
+  releaseReadiness: () => request<ReleaseReadiness>("/operations/release-readiness"),
   slaScanHistory: (limit = 10) => request<SlaScanHistory>(`/operations/sla/scans?limit=${limit}`),
   runSlaScan: () => request<SlaScanResult>("/operations/sla/scan", { method: "POST" }),
   retrySlaScan: (runKey: string, reason: string) =>

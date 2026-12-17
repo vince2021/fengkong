@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from uuid import uuid4
+
+from rating.credit_inputs import credit_amount, credit_days
+from rating.credit_policy import validate_final_strategy_values
 
 
 WORKFLOW_STAGES = [
@@ -52,8 +55,10 @@ def create_facility_renewal_case(
     actor: str,
     risk_baseline: dict | None = None,
 ) -> dict:
+    credit_amount(requested_limit, "续授信申请额度")
+    credit_days(requested_term_days, "续授信申请账期")
     case = create_approval_case(counterparty)
-    occurred_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    occurred_at = datetime.now(timezone.utc).isoformat()
     case.update(
         {
             "application_type": "renewal",
@@ -127,7 +132,7 @@ def advance_approval_case(case: dict, payload: dict, actor: str, occurred_at: st
         {
             "环节": stage_label(stage),
             "处理人": actor,
-            "处理时间": occurred_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "处理时间": occurred_at or datetime.now(timezone.utc).isoformat(),
             "处理结果": _stage_result(stage, payload),
         }
     )
@@ -176,33 +181,28 @@ def validate_stage_payload(stage: str, payload: dict) -> str:
         return "至少需要上传营业执照和一项业务/财务资料"
     if stage == "supplement" and payload["supplement_status"] != "已补齐":
         return "资料缺口尚未补齐，不能进入审批"
-    if stage == "final_strategy" and "facility_validity_days" in payload:
-        try:
-            validity_days = int(payload["facility_validity_days"])
-        except (TypeError, ValueError):
-            return "授信有效期必须是整数天数"
-        if not 30 <= validity_days <= 1825:
-            return "授信有效期必须介于 30 至 1825 天"
+    try:
+        if stage == "approval_submit":
+            credit_amount(payload["requested_limit"], "申请额度")
+            credit_days(payload["requested_term_days"], "申请账期")
+        if stage == "credit_proposal":
+            credit_amount(payload["suggested_limit"], "建议额度", allow_zero=True)
+            credit_days(payload["suggested_payment_term_days"], "建议账期")
+        if stage == "final_strategy":
+            validate_final_strategy_values(payload)
+            if "facility_validity_days" in payload:
+                credit_days(payload["facility_validity_days"], "授信有效期", minimum=30, maximum=1825)
+            if "approved_limit" in payload:
+                credit_amount(payload["approved_limit"], "最终批准额度", allow_zero=payload.get("decision") == "拒绝")
+            if "approved_payment_term_days" in payload:
+                credit_days(payload["approved_payment_term_days"], "最终批准账期")
+    except ValueError as exc:
+        return str(exc)
     if stage == "final_strategy":
         rejected = payload.get("decision") == "拒绝"
         prohibited = payload.get("access_strategy") in {"禁入", "不建议准入"}
         if rejected != prohibited:
             return "审批结论与准入策略不一致：拒绝必须对应禁入，通过类结论不能选择禁入"
-    if stage == "final_strategy" and payload.get("decision") != "拒绝":
-        if "approved_limit" in payload:
-            try:
-                approved_limit = float(payload["approved_limit"])
-            except (TypeError, ValueError):
-                return "最终批准额度必须是有效数字"
-            if approved_limit <= 0:
-                return "最终批准额度必须大于 0"
-        if "approved_payment_term_days" in payload:
-            try:
-                payment_term_days = int(payload["approved_payment_term_days"])
-            except (TypeError, ValueError):
-                return "最终批准账期必须是整数天数"
-            if not 0 <= payment_term_days <= 365:
-                return "最终批准账期必须介于 0 至 365 天"
     return ""
 
 

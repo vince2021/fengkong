@@ -71,6 +71,29 @@ class TenantAdminApiTest(unittest.TestCase):
         self.assertEqual(missing.status_code, 404, missing.text)
         self.assertEqual(missing.json()["detail"]["code"], "TENANT_NOT_FOUND")
 
+    def test_decision_input_policy_is_versioned_permissioned_and_audited(self) -> None:
+        tenant = self.create_tenant("tenant-test-quality-policy")
+        self.assertEqual(tenant["decision_input_policy"]["default_mode"], "observe")
+        payload = {
+            "default_mode": "observe", "scenario_modes": {"credit_limit": "required"},
+            "expected_row_version": tenant["row_version"], "reason": "客户额度接入质量验收完成",
+        }
+        path = f"/api/v1/tenant-admin/tenants/{tenant['id']}/decision-input-policy"
+        forbidden = self.client.patch(path, json=payload, headers={"Authorization": "Bearer dev-integration"})
+        self.assertEqual(forbidden.status_code, 403, forbidden.text)
+        updated = self.client.patch(path, json=payload, headers=self.headers)
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["decision_input_policy_version"], 2)
+        self.assertEqual(updated.json()["row_version"], tenant["row_version"] + 1)
+        self.assertNotEqual(updated.json()["decision_input_policy_hash"], tenant["decision_input_policy_hash"])
+        stale = self.client.patch(path, json=payload, headers=self.headers)
+        self.assertEqual(stale.status_code, 409, stale.text)
+        invalid = {**payload, "scenario_modes": {"unknown": "required"}, "expected_row_version": updated.json()["row_version"]}
+        self.assertEqual(self.client.patch(path, json=invalid, headers=self.headers).status_code, 422)
+        events = self.client.get(f"/api/v1/audit-events?aggregate_id={tenant['id']}", headers=self.headers).json()
+        self.assertEqual(events[-1]["event_type"], "tenant_decision_input_quality_policy_updated")
+        self.assertEqual(events[-1]["payload"]["after"]["decision_input_policy_version"], 2)
+
     def test_tenant_lifecycle_requires_version_reason_and_writes_audit(self) -> None:
         tenant = self.create_tenant("tenant-test-lifecycle")
         self.assertEqual(tenant["status"], "active")

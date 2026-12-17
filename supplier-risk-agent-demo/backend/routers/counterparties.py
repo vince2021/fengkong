@@ -5,12 +5,18 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from backend.counterparty_import_repository import CounterpartyImportError, CounterpartyImportRepository
+from backend.counterparty_import_repository import MAX_IMPORT_BYTES, MAX_IMPORT_ROWS
+from backend.counterparty_data_contract import contract_catalog
+from backend.counterparty_decision_draft import prepare_import_decision_draft
+from backend.counterparty_schemas import CounterpartyImportDecisionDraft
 from backend.counterparty_mapping_repository import CounterpartyImportMappingRepository, CounterpartyMappingError
 from backend.counterparty_repository import CounterpartyError, CounterpartyRepository
-from backend.counterparty_schemas import CounterpartyArchive, CounterpartyCreate, CounterpartyHistoryEvent, CounterpartyImportCommit, CounterpartyImportCorrectionDraft, CounterpartyImportMappingTemplateArchive, CounterpartyImportMappingTemplateCreate, CounterpartyImportMappingTemplateUpdate, CounterpartyImportMappingTemplateView, CounterpartyImportPage, CounterpartyImportPrecheck, CounterpartyImportView, CounterpartyPage, CounterpartyUpdate, CounterpartyView
+from backend.counterparty_supplement import SupplementRequest, prepare_supplement
+from backend.counterparty_schemas import CounterpartyArchive, CounterpartyCreate, CounterpartyHistoryEvent, CounterpartyImportCommit, CounterpartyImportContractView, CounterpartyImportCorrectionDraft, CounterpartyImportMappingTemplateArchive, CounterpartyImportMappingTemplateCreate, CounterpartyImportMappingTemplateUpdate, CounterpartyImportMappingTemplateView, CounterpartyImportPage, CounterpartyImportPrecheck, CounterpartyImportView, CounterpartyPage, CounterpartyUpdate, CounterpartyView
 from backend.dependencies import get_counterparty_import_repository, get_counterparty_mapping_repository, get_counterparty_repository, get_demo_repository
 from backend.repository import DemoRepository
 from backend.security import Principal, require_permissions
+from backend.decision_api import DecisionApiError
 
 
 router = APIRouter(prefix="/counterparties", tags=["counterparties"])
@@ -61,6 +67,13 @@ def list_counterparty_imports(
     principal: Principal = Depends(require_permissions("counterparties:imports:view")),
 ) -> dict:
     return repository.list(principal.tenant_id, status=status, limit=limit, offset=offset)
+
+
+@router.get("/import-contract", response_model=CounterpartyImportContractView)
+def get_counterparty_import_contract(
+    _principal: Principal = Depends(require_permissions("counterparties:imports:view")),
+) -> dict:
+    return contract_catalog(max_rows=MAX_IMPORT_ROWS, max_bytes=MAX_IMPORT_BYTES)
 
 
 @router.get("/import-mapping-templates", response_model=list[CounterpartyImportMappingTemplateView])
@@ -146,6 +159,22 @@ def get_counterparty_import_correction_draft(
         _raise_import(exc)
 
 
+@router.get("/imports/{batch_id}/decision-draft", response_model=CounterpartyImportDecisionDraft)
+def get_counterparty_import_decision_draft(
+    batch_id: str,
+    response: Response,
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    repository: CounterpartyImportRepository = Depends(get_counterparty_import_repository),
+    principal: Principal = Depends(require_permissions("counterparties:imports:view", "counterparties:view", "decision_api:execute")),
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return prepare_import_decision_draft(repository, principal.tenant_id, batch_id, limit=limit, offset=offset)
+    except CounterpartyImportError as exc:
+        _raise_import(exc)
+
+
 @router.get("/imports/{batch_id}/receipt.csv")
 def download_counterparty_import_receipt(
     batch_id: str,
@@ -174,6 +203,24 @@ def commit_counterparty_import(
         return repository.commit(batch_id, request.model_dump(), principal)
     except CounterpartyImportError as exc:
         _raise_import(exc)
+
+
+@router.post("/{counterparty_id}/supplement-draft")
+def prepare_counterparty_supplement(
+    counterparty_id: str,
+    request: SupplementRequest,
+    response: Response,
+    repository: CounterpartyRepository = Depends(get_counterparty_repository),
+    demo_repository: DemoRepository = Depends(get_demo_repository),
+    principal: Principal = Depends(require_permissions("counterparties:manage", "counterparties:view", "counterparties:imports:view", "decision_api:view", "decision_api:execute")),
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return prepare_supplement(repository, demo_repository, principal, counterparty_id, request)
+    except CounterpartyError as exc:
+        _raise(exc)
+    except DecisionApiError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
 
 
 @router.get("/{counterparty_id}", response_model=CounterpartyView)

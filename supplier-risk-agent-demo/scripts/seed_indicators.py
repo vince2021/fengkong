@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from backend.db_models import IndicatorDefinition
 from backend.repository import IndicatorDefinitionRepository
+from rating.indicator_definition_validation import validate_screening_indicator
 
 
 POOL_JSON_PATH = (
@@ -61,9 +62,7 @@ def pool_indicator_to_definition(indicator: dict) -> dict:
     }
 
 
-def dry_run_pool_json() -> dict:
-    """Validate and map the source pool without writing to the database."""
-    source = _load_pool_json()
+def _validated_pool_definitions(source: dict) -> list[dict]:
     definitions = [
         pool_indicator_to_definition(indicator)
         for indicator in source.get("indicators", [])
@@ -71,6 +70,17 @@ def dry_run_pool_json() -> dict:
     codes = [definition["code"] for definition in definitions]
     if len(codes) != len(set(codes)):
         raise ValueError("指标种子包含重复编码")
+    for definition in definitions:
+        validation = validate_screening_indicator(definition)
+        if not validation["valid"]:
+            raise ValueError(f"指标种子 {definition['code']} 无效：" + "；".join(validation["errors"]))
+    return definitions
+
+
+def dry_run_pool_json() -> dict:
+    """Validate the whole source pool before the first possible database write."""
+    source = _load_pool_json()
+    definitions = _validated_pool_definitions(source)
     return {
         "pool_version": source.get("version"),
         "count": len(definitions),
@@ -85,13 +95,13 @@ def seed_from_pool_json(
 ) -> int:
     """Idempotently publish all absent JSON-pool definitions."""
     source = _load_pool_json()
+    definitions = _validated_pool_definitions(source)
     repository = IndicatorDefinitionRepository(session)
 
     existing_codes = set(
         session.scalars(select(IndicatorDefinition.code)).all()
     )
-    for source_indicator in source.get("indicators", []):
-        definition = pool_indicator_to_definition(source_indicator)
+    for definition in definitions:
         if definition["code"] in existing_codes:
             continue
         repository.publish_indicator(
@@ -184,8 +194,9 @@ def main() -> None:
         print(json.dumps(dry_run_pool_json(), ensure_ascii=False, indent=2))
         return
 
-    from backend.database import SessionLocal
+    from backend.database import SessionLocal, validate_development_seed_configuration
 
+    validate_development_seed_configuration()
     with SessionLocal() as session:
         pool_count = seed_from_pool_json(session)
         tech_count = seed_tech_health_placeholders(session)

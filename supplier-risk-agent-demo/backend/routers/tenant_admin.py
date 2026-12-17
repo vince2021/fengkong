@@ -4,6 +4,9 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+from backend.database import get_db_session
+from backend.decision_input_policy_governance import DecisionInputPolicyGovernance
 
 from backend.dependencies import get_tenant_admin_repository
 from backend.security import Principal, require_permissions
@@ -12,6 +15,9 @@ from backend.tenant_schemas import (
     ApiClientCreate,
     ApiClientUpdate,
     ApiClientView,
+    DecisionInputQualityPolicyUpdate,
+    DecisionInputPolicyChangeReview,
+    DecisionInputPolicyChangeCancel,
     TenantCreate,
     TenantMembershipCreate,
     TenantMembershipUpdate,
@@ -69,6 +75,68 @@ def update_tenant_status(
 ) -> dict:
     try:
         return repository.update_tenant_status(tenant_id, request.model_dump(), principal)
+    except TenantAdminError as exc:
+        _raise(exc)
+
+
+@router.patch("/{tenant_id}/decision-input-policy", response_model=TenantView)
+def update_decision_input_policy(
+    tenant_id: str,
+    request: DecisionInputQualityPolicyUpdate,
+    repository: TenantAdminRepository = Depends(get_tenant_admin_repository),
+    principal: Principal = Depends(require_permissions("tenant_admin:manage")),
+) -> dict:
+    try:
+        return repository.update_decision_input_policy(tenant_id, request.model_dump(), principal)
+    except TenantAdminError as exc:
+        _raise(exc)
+
+
+@router.get("/{tenant_id}/decision-input-policy/changes")
+def list_input_policy_changes(
+    tenant_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    session: Session = Depends(get_db_session),
+    _: Principal = Depends(require_permissions("tenant_admin:view")),
+) -> list[dict]:
+    try:
+        return DecisionInputPolicyGovernance(session).list_changes(tenant_id, limit)
+    except TenantAdminError as exc:
+        _raise(exc)
+
+
+@router.post("/{tenant_id}/decision-input-policy/changes", status_code=201)
+def propose_input_policy_change(
+    tenant_id: str, request: DecisionInputQualityPolicyUpdate,
+    session: Session = Depends(get_db_session),
+    principal: Principal = Depends(require_permissions("tenant_admin:manage")),
+) -> dict:
+    try:
+        return DecisionInputPolicyGovernance(session).propose(tenant_id, request.model_dump(), principal)
+    except TenantAdminError as exc:
+        _raise(exc)
+
+
+@router.post("/{tenant_id}/decision-input-policy/changes/{change_id}/review")
+def review_input_policy_change(
+    tenant_id: str, change_id: str, request: DecisionInputPolicyChangeReview,
+    session: Session = Depends(get_db_session),
+    principal: Principal = Depends(require_permissions("tenant_admin:review")),
+) -> dict:
+    try:
+        return DecisionInputPolicyGovernance(session).review(tenant_id, change_id, request.model_dump(), principal)
+    except TenantAdminError as exc:
+        _raise(exc)
+
+
+@router.post("/{tenant_id}/decision-input-policy/changes/{change_id}/cancel")
+def cancel_input_policy_change(
+    tenant_id: str, change_id: str, request: DecisionInputPolicyChangeCancel,
+    session: Session = Depends(get_db_session),
+    principal: Principal = Depends(require_permissions("tenant_admin:manage")),
+) -> dict:
+    try:
+        return DecisionInputPolicyGovernance(session).cancel(tenant_id, change_id, request.model_dump(), principal)
     except TenantAdminError as exc:
         _raise(exc)
 

@@ -44,7 +44,7 @@ class TestScorecardDevelopment(unittest.TestCase):
     def tearDown(self):
         self.session.close()
 
-    def _snapshot(self, labeled: bool = True, code: str = "SC_DEV", id_prefix: str = "sample", shift: bool = False) -> dict:
+    def _snapshot(self, labeled: bool = True, code: str = "SC_DEV", id_prefix: str = "sample", shift: bool = False, cohort_date: str = "2025-10-01") -> dict:
         repository = RuleCenterReplayDatasetRepository(self.session)
         dataset = repository.create_dataset(TENANT_ID, code, "评分卡开发样本", "脱敏历史表现样本", "maker", "模型管理员")
         records = []
@@ -54,7 +54,7 @@ class TestScorecardDevelopment(unittest.TestCase):
                 "id": f"{id_prefix}-{index}", "name": f"样本 {index}", "counterparty_type": "supplier",
                 "enterprise_risk": {"shareholder_change": 2 if event or shift and index >= 2 else 0},
                 "region": "east" if index in {0, 1, 4, 5} else "west",
-                "observed_at": f"2026-01-{index + 1:02d}",
+                "observed_at": f"2026-01-{index + 1:02d}", "cohort_date": cohort_date,
                 "predicted_pd": 0.8 if event else 0.2,
             }
             if labeled:
@@ -73,7 +73,7 @@ class TestScorecardDevelopment(unittest.TestCase):
             "positive_labels": ["bad"], "observation_start": date(2026, 1, 1),
             "observation_end": date(2026, 3, 31), "performance_window_days": 90, "maturity_days": 30,
             "min_sample_count": 8, "min_event_count": 4, "min_non_event_count": 4,
-            "exclusion_rules": [],
+            "exclusion_rules": [], "cohort_date_field": "cohort_date",
         }
 
     def _policy(self, code: str = "INSTITUTION_STANDARD", *, is_default: bool = True, applicable: list[str] | None = None) -> dict:
@@ -114,7 +114,7 @@ class TestScorecardDevelopment(unittest.TestCase):
                 "subject_id_field": "id", "predicted_probability_field": "predicted_pd", "segment_fields": ["region"],
                 "sensitive_attribute_fields": [], "min_segment_sample_count": 2, "classification_threshold": 0.5,
                 "positive_labels": ["bad"], "performance_window_days": 90, "maturity_days": 30,
-                "min_sample_count": 8, "min_event_count": 4, "min_non_event_count": 4, "exclusion_rules": [],
+                "min_sample_count": 8, "min_event_count": 4, "min_non_event_count": 4, "exclusion_rules": [], "cohort_date_field": "cohort_date",
             },
             "cadence": "monthly", "timezone_name": "Asia/Shanghai", "enabled": True,
             "next_run_at": next_run_at or datetime(2026, 9, 30, tzinfo=timezone.utc), "owner": "model-risk-owner",
@@ -133,8 +133,8 @@ class TestScorecardDevelopment(unittest.TestCase):
         repository = ScorecardRepository(self.session)
         policy = self._publish_policy()
         training = self._snapshot(code="MON_TRAIN", id_prefix="mon-train")
-        validation = self._snapshot(code="MON_VALID", id_prefix="mon-valid")
-        oot = self._snapshot(code="MON_OOT", id_prefix="mon-oot")
+        validation = self._snapshot(code="MON_VALID", id_prefix="mon-valid", cohort_date="2025-11-01")
+        oot = self._snapshot(code="MON_OOT", id_prefix="mon-oot", cohort_date="2025-12-01")
         plan = repository.create_monitoring_plan(self._monitoring_plan(policy, training, validation, oot, next_run_at=datetime(2026, 8, 31, tzinfo=timezone.utc)), "maker")
         self.assertTrue(plan["next_run_at"].endswith("+00:00"))
 
@@ -155,8 +155,8 @@ class TestScorecardDevelopment(unittest.TestCase):
         repository = ScorecardRepository(self.session)
         policy = self._publish_policy()
         training = self._snapshot(code="SCHED_TRAIN", id_prefix="sched-train")
-        validation = self._snapshot(code="SCHED_VALID", id_prefix="sched-valid")
-        oot = self._snapshot(code="SCHED_OOT", id_prefix="sched-oot")
+        validation = self._snapshot(code="SCHED_VALID", id_prefix="sched-valid", cohort_date="2025-11-01")
+        oot = self._snapshot(code="SCHED_OOT", id_prefix="sched-oot", cohort_date="2025-12-01")
         repository.create_monitoring_plan(self._monitoring_plan(
             policy, training, validation, oot, code="SCHED_MONTHLY",
             next_run_at=datetime(2026, 8, 31, tzinfo=timezone.utc),
@@ -254,8 +254,8 @@ class TestScorecardDevelopment(unittest.TestCase):
             repository.action_monitoring_event(event["id"], event["row_version"] + 1, {"action": "acknowledge"}, "maker", "模型管理员")
         acknowledged = repository.action_monitoring_event(event["id"], event["row_version"], {"action": "acknowledge"}, "maker", "模型管理员")
         remediating = repository.action_monitoring_event(acknowledged["id"], acknowledged["row_version"], {"action": "remediate", "assignee": "maker", "remediation_plan": "补充验证集和时间外样本后重新执行"}, "maker", "模型管理员")
-        validation = self._snapshot(code="MON_BLOCK_VALID", id_prefix="mon-block-valid")
-        oot = self._snapshot(code="MON_BLOCK_OOT", id_prefix="mon-block-oot")
+        validation = self._snapshot(code="MON_BLOCK_VALID", id_prefix="mon-block-valid", cohort_date="2025-11-01")
+        oot = self._snapshot(code="MON_BLOCK_OOT", id_prefix="mon-block-oot", cohort_date="2025-12-01")
         revalidation_payload = self._payload(training)
         revalidation_payload.update({"validation_snapshot_id": validation["id"], "oot_snapshot_id": oot["id"], "validation_policy_id": policy["id"]})
         revalidation = repository.create_development_run(TENANT_ID, revalidation_payload, "maker", "模型管理员")
@@ -505,8 +505,8 @@ class TestScorecardDevelopment(unittest.TestCase):
         payload = self._payload(self._snapshot(code="TREND_TRAIN", id_prefix="train"))
         payload.update({
             "validation_policy_id": policy["id"],
-            "validation_snapshot_id": self._snapshot(code="TREND_VALIDATION", id_prefix="validation")["id"],
-            "oot_snapshot_id": self._snapshot(code="TREND_OOT", id_prefix="oot", shift=True)["id"],
+            "validation_snapshot_id": self._snapshot(code="TREND_VALIDATION", id_prefix="validation", cohort_date="2025-11-01")["id"],
+            "oot_snapshot_id": self._snapshot(code="TREND_OOT", id_prefix="oot", shift=True, cohort_date="2025-12-01")["id"],
             "predicted_probability_field": "predicted_pd", "segment_fields": ["region"],
             "min_segment_sample_count": 2,
         })
@@ -542,8 +542,8 @@ class TestScorecardDevelopment(unittest.TestCase):
 
         policy = self._publish_policy()
         training = self._snapshot(code="PORTFOLIO_TRAIN", id_prefix="portfolio-train")
-        validation = self._snapshot(code="PORTFOLIO_VALID", id_prefix="portfolio-valid")
-        oot = self._snapshot(code="PORTFOLIO_OOT", id_prefix="portfolio-oot")
+        validation = self._snapshot(code="PORTFOLIO_VALID", id_prefix="portfolio-valid", cohort_date="2025-11-01")
+        oot = self._snapshot(code="PORTFOLIO_OOT", id_prefix="portfolio-oot", cohort_date="2025-12-01")
         plan = repository.create_monitoring_plan(
             self._monitoring_plan(policy, training, validation, oot, code="PORTFOLIO_MONTHLY"),
             "maker",
@@ -636,7 +636,7 @@ class TestScorecardDevelopment(unittest.TestCase):
         self.assertEqual(run["evidence_level"], "unlabeled")
         self.assertEqual(run["report"]["summary"]["eligible_sample_count"], 0)
         self.assertIsNone(run["report"]["indicators"][0]["bins"][0]["calculated_woe"])
-        self.assertIn("没有可用标签", run["report"]["warnings"][0])
+        self.assertIn("没有可用成熟标签", run["report"]["warnings"][0])
 
     def test_tampered_report_fails_integrity_check(self):
         created = ScorecardRepository(self.session).create_development_run(TENANT_ID, self._payload(self._snapshot()), "maker", "模型管理员")
@@ -668,14 +668,14 @@ class TestScorecardDevelopment(unittest.TestCase):
 
     def test_three_way_validation_generates_performance_stability_and_calibration(self):
         training = self._snapshot(code="SC_TRAIN", id_prefix="train")
-        validation = self._snapshot(code="SC_VALID", id_prefix="valid")
-        oot = self._snapshot(code="SC_OOT", id_prefix="oot", shift=True)
+        validation = self._snapshot(code="SC_VALID", id_prefix="valid", cohort_date="2025-11-01")
+        oot = self._snapshot(code="SC_OOT", id_prefix="oot", shift=True, cohort_date="2025-12-01")
         payload = self._payload(training)
         payload.update({"validation_snapshot_id": validation["id"], "oot_snapshot_id": oot["id"], "subject_id_field": "id", "predicted_probability_field": "predicted_pd"})
 
         run = ScorecardRepository(self.session).create_development_run(TENANT_ID, payload, "maker", "模型管理员")
         performance = run["report"]["performance"]
-        self.assertEqual(run["report"]["schema_version"], "scorecard-development-report-v4")
+        self.assertEqual(run["report"]["schema_version"], "scorecard-development-report-v9")
         self.assertEqual(performance["training"]["auc"], 1.0)
         self.assertEqual(performance["validation"]["ks"], 1.0)
         self.assertAlmostEqual(performance["training"]["brier"], 0.04)
@@ -688,7 +688,7 @@ class TestScorecardDevelopment(unittest.TestCase):
 
     def test_subject_leakage_across_snapshots_is_blocked(self):
         training = self._snapshot(code="SC_TRAIN", id_prefix="shared")
-        validation = self._snapshot(code="SC_VALID", id_prefix="shared")
+        validation = self._snapshot(code="SC_VALID", id_prefix="shared", cohort_date="2025-11-01")
         payload = self._payload(training)
         payload["validation_snapshot_id"] = validation["id"]
         with self.assertRaisesRegex(ValueError, "主体泄漏"):
@@ -696,7 +696,7 @@ class TestScorecardDevelopment(unittest.TestCase):
 
     def test_segment_fairness_reports_coverage_disparities_and_missing_sensitive_attribute(self):
         training = self._snapshot(code="SC_FAIR_TRAIN", id_prefix="fair-train")
-        validation = self._snapshot(code="SC_FAIR_VALID", id_prefix="fair-valid", shift=True)
+        validation = self._snapshot(code="SC_FAIR_VALID", id_prefix="fair-valid", shift=True, cohort_date="2025-11-01")
         payload = self._payload(training)
         payload.update({
             "validation_snapshot_id": validation["id"],
@@ -710,7 +710,7 @@ class TestScorecardDevelopment(unittest.TestCase):
         run = ScorecardRepository(self.session).create_development_run(TENANT_ID, payload, "maker", "模型管理员")
         fairness = run["report"]["fairness"]
         region = fairness["splits"]["training"]["region"]
-        self.assertEqual(run["report"]["schema_version"], "scorecard-development-report-v4")
+        self.assertEqual(run["report"]["schema_version"], "scorecard-development-report-v9")
         self.assertEqual(region["coverage_rate"], 1.0)
         self.assertEqual(region["group_count"], 2)
         self.assertTrue(all(group["sample_sufficient"] for group in region["groups"]))
@@ -731,8 +731,8 @@ class TestScorecardDevelopment(unittest.TestCase):
 
     def test_validation_gate_generates_structured_violations(self):
         training = self._snapshot(code="SC_GATE_TRAIN", id_prefix="gate-train")
-        validation = self._snapshot(code="SC_GATE_VALID", id_prefix="gate-valid")
-        oot = self._snapshot(code="SC_GATE_OOT", id_prefix="gate-oot", shift=True)
+        validation = self._snapshot(code="SC_GATE_VALID", id_prefix="gate-valid", cohort_date="2025-11-01")
+        oot = self._snapshot(code="SC_GATE_OOT", id_prefix="gate-oot", shift=True, cohort_date="2025-12-01")
         payload = self._payload(training)
         payload.update({"validation_snapshot_id": validation["id"], "oot_snapshot_id": oot["id"], "predicted_probability_field": "predicted_pd"})
 
@@ -746,8 +746,8 @@ class TestScorecardDevelopment(unittest.TestCase):
 
     def test_independent_review_approves_passed_gate_and_rejects_failed_gate(self):
         training = self._snapshot(code="SC_REVIEW_TRAIN", id_prefix="review-train")
-        validation = self._snapshot(code="SC_REVIEW_VALID", id_prefix="review-valid")
-        oot = self._snapshot(code="SC_REVIEW_OOT", id_prefix="review-oot")
+        validation = self._snapshot(code="SC_REVIEW_VALID", id_prefix="review-valid", cohort_date="2025-11-01")
+        oot = self._snapshot(code="SC_REVIEW_OOT", id_prefix="review-oot", cohort_date="2025-12-01")
         payload = self._payload(training)
         payload.update({"validation_snapshot_id": validation["id"], "oot_snapshot_id": oot["id"], "predicted_probability_field": "predicted_pd"})
         repository = ScorecardRepository(self.session)

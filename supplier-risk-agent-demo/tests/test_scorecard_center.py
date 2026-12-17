@@ -87,6 +87,47 @@ class TestScorecardCenter(unittest.TestCase):
         self.assertEqual(sum(asset["is_active"] for asset in assets), 1)
         self.assertEqual([asset["version"] for asset in assets], [2, 1])
 
+    def test_published_trial_uses_fixed_version_and_does_not_write_audit(self):
+        repository = ScorecardRepository(self.session)
+        draft = repository.create_draft(scorecard(), "建立试算评分卡", "maker", "模型管理员")
+        draft = repository.submit(draft["id"], draft["row_version"], "maker", False)
+        repository.review(draft["id"], draft["row_version"], "publish", "独立复核通过", "reviewer", "风控经理")
+        asset = repository.list_assets()[0]
+        before = self.session.query(AuditEventRecord).count()
+        path = f"/api/v1/indicator-center/scorecards/{asset['id']}/trial"
+        client = TestClient(app)
+        headers = {"Authorization": "Bearer dev-model-admin"}
+        self.assertEqual(client.post(path, json={"values": [1]}).status_code, 401)
+        self.assertEqual(client.post(path, headers=headers, json={"values": []}).status_code, 422)
+        invalid = client.post(path, headers=headers, json={"values": ["1"]}).json()
+        self.assertEqual(invalid["issues"][0]["reason"], "FIELD_TYPE_INVALID")
+        for value, expected in [(0.99, "无变更"), (1, "有变更"), (None, "缺失")]:
+            response = client.post(path, headers=headers, json={"values": [value]})
+            self.assertEqual(response.status_code, 200)
+            trial = response.json()
+            self.assertEqual(trial["config_hash"], asset["config_hash"])
+            self.assertEqual(trial["details"][0]["bin_label"], expected)
+        self.assertEqual(self.session.query(AuditEventRecord).count(), before)
+        self.assertEqual(repository.list_assets(), [asset])
+
+    def test_domain_publish_gate_rejects_invalid_declared_mapping_without_http_schema(self):
+        definition = scorecard()
+        definition["indicators"][0]["input_contract"] = {
+            "source_kind": "raw", "value_scale": "absolute", "unit": "次",
+            "purpose": "控制权稳定性评分", "source_basis": "客户工商变更登记记录",
+            "import_target": "extensions.unrelated.value",
+        }
+        repository = ScorecardRepository(self.session)
+        with self.assertRaisesRegex(ValueError, "输入口径无效"):
+            repository.create_draft(definition, "验证草稿保存阻断错误映射", "maker", "模型管理员")
+        # Simulate an existing invalid draft; submit still revalidates it.
+        draft = repository.create_draft(scorecard(), "验证领域发布门禁阻断错误映射", "maker", "模型管理员")
+        record = self.session.get(ModelChangeRecord, draft["id"])
+        record.config_json = definition
+        self.session.commit()
+        with self.assertRaisesRegex(ValueError, "输入口径无效"):
+            repository.submit(draft["id"], record.row_version, "maker", False)
+
     def test_dependency_graph_traces_models_rules_and_release_packages(self):
         pipeline_change = ModelChangeRecord(
             id="pipeline-change", template_key="PIPE-SME", base_version="1", candidate_version="2",

@@ -475,6 +475,91 @@ class TenantDomainIsolationApiTest(unittest.TestCase):
             },
         )
 
+    def test_exposure_summary_keeps_mixed_balances_and_customer_scope(self) -> None:
+        now = datetime.now(timezone.utc)
+        with database.SessionLocal() as session:
+            second_customer = session.scalars(select(CounterpartyRecord.counterparty_id).where(
+                CounterpartyRecord.tenant_id == PRIMARY_TENANT,
+                CounterpartyRecord.counterparty_id != SHARED_COUNTERPARTY_ID,
+            )).first()
+        self.assertIsNotNone(second_customer)
+        # Synthetic historical anomalies exercise reporting without permitting
+        # these balances to be created through the normal business commands.
+        rows = [
+            (PRIMARY_TENANT, SHARED_COUNTERPARTY_ID, "active", 1, False),
+            (PRIMARY_TENANT, SHARED_COUNTERPARTY_ID, "frozen", 2, False),
+            (PRIMARY_TENANT, SHARED_COUNTERPARTY_ID, "expired", 3, False),
+            (PRIMARY_TENANT, SHARED_COUNTERPARTY_ID, "active", 4, True),
+            (PRIMARY_TENANT, SHARED_COUNTERPARTY_ID, "frozen", 5, True),
+            (PRIMARY_TENANT, SHARED_COUNTERPARTY_ID, "closed", 6, False),
+            (PRIMARY_TENANT, SHARED_COUNTERPARTY_ID, "legacy_unknown", 7, False),
+            (PRIMARY_TENANT, second_customer, "active", 8, False),
+            (ALTERNATE_TENANT, SHARED_COUNTERPARTY_ID, "frozen", 9, False),
+        ]
+        for tenant, customer, status, number, past in rows:
+            self._as(_principal(tenant, f"manager-{tenant}", "relationship_manager"))
+            response = self.client.post("/api/v1/approval-cases", json={"counterparty_id": customer})
+            self.assertEqual(response.status_code, 201, response.text)
+            facility_id = f"mixed-exposure-{number}"
+            self._insert_facility(tenant, response.json(), facility_id,
+                                  expires_at=now + timedelta(days=-1 if past else 30),
+                                  next_review_at=now + timedelta(days=7))
+            with database.SessionLocal() as session:
+                row = session.get(CreditFacilityRecord, facility_id)
+                row.status = status
+                row.approved_limit = Decimal(2000 * number)
+                row.used_limit = Decimal("1000.11") * number
+                session.commit()
+
+        def read_summary(principal: Principal) -> dict:
+            self._as(principal)
+            response = self.client.get("/api/v1/credit-facilities/summary")
+            self.assertEqual(response.status_code, 200, response.text)
+            result = response.json()
+            self.assertLess(abs((datetime.fromisoformat(result["as_of"]) - datetime.now(timezone.utc)).total_seconds()), 30)
+            self.assertEqual(Decimal(str(result["used_limit"])), sum(
+                (Decimal(str(result[key])) for key in ("active_used_limit", "frozen_used_limit",
+                 "expired_used_limit", "closed_used_limit", "other_used_limit")), Decimal("0")))
+            return result
+
+        primary = read_summary(_principal(PRIMARY_TENANT, "manager", "relationship_manager"))
+        for key, expected in {
+            "total_facilities": 8, "active_facilities": 2, "approved_limit": 18000,
+            "used_limit": 36003.96, "available_limit": 8999.01,
+            "active_used_limit": 9000.99, "restricted_used_limit": 27002.97,
+            "frozen_used_limit": 2000.22, "expired_used_limit": 12001.32,
+            "closed_used_limit": 6000.66, "other_used_limit": 7000.77,
+        }.items():
+            with self.subTest(scope="tenant", key=key):
+                self.assertEqual(primary[key], expected)
+
+        customer = read_summary(Principal(
+            subject="customer", name="customer", roles=("client",),
+            permissions=frozenset(ROLE_PERMISSIONS["client"]), tenant_id=PRIMARY_TENANT,
+            client_id="customer-test", counterparty_id=SHARED_COUNTERPARTY_ID,
+        ))
+        for key, expected in {
+            "total_facilities": 7, "active_facilities": 1, "approved_limit": 2000,
+            "used_limit": 28003.08, "available_limit": 999.89,
+            "active_used_limit": 1000.11, "restricted_used_limit": 27002.97,
+            "frozen_used_limit": 2000.22, "expired_used_limit": 12001.32,
+            "closed_used_limit": 6000.66, "other_used_limit": 7000.77,
+        }.items():
+            with self.subTest(scope="customer", key=key):
+                self.assertEqual(customer[key], expected)
+
+        alternate = read_summary(_principal(ALTERNATE_TENANT, "alternate-manager", "relationship_manager"))
+        self.assertEqual(alternate["total_facilities"], 1)
+        self.assertEqual(alternate["used_limit"], 9000.99)
+        self.assertEqual(alternate["frozen_used_limit"], 9000.99)
+        self.assertEqual(alternate["restricted_used_limit"], 9000.99)
+        self.assertEqual(alternate["active_facilities"], 0)
+        self.assertEqual(alternate["approved_limit"], 0)
+        self.assertEqual(alternate["available_limit"], 0)
+        self.assertEqual(alternate["expired_used_limit"], 0)
+        self.assertEqual(alternate["closed_used_limit"], 0)
+        self.assertEqual(alternate["other_used_limit"], 0)
+
     def test_credit_facility_and_post_credit_operations_are_tenant_scoped(self) -> None:
         primary_manager = _principal(PRIMARY_TENANT, "primary-manager", "relationship_manager")
         alternate_manager = _principal(ALTERNATE_TENANT, "alternate-manager", "relationship_manager")

@@ -1,0 +1,25 @@
+{
+  "reconciliation_version": "release-evidence-reconciliation-v1",
+  "target": "pilot",
+  "release_id": "<release-id-or-null>",
+  "release_batch_id": "<release-batch-id>",
+  "tenant_id": "<tenant-id-or-null>",
+  "generated_at": "<ISO-8601-with-timezone>",
+  "status": "passed",
+  "failures": [],
+  "artifacts": {
+    "bundle-verification": {
+      "provided": true,
+      "hash": "<sha256>",
+      "match": true
+    },
+    "readiness": {
+      "provided": true,
+      "hash": "<sha256>",
+      "expected_hash": "<sha256>",
+      "match": true
+    }
+  },
+  "note": "仅对账交付 artifact 的 hash、批次、租户和绑定关系，不证明客户外部依赖真实执行。",
+  "reconciliation_hash": "<sha256-of-canonical-report-without-reconciliation_hash>"
+}

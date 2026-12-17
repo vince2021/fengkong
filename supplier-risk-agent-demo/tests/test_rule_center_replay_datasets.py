@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import unittest
 
 from fastapi.testclient import TestClient
 
 import backend.database as database
 from backend.database import Base
-from backend.db_models import AuditEventRecord, RuleCenterReplayDataset, RuleCenterReplayDatasetSnapshot
+from backend.db_models import AuditEventRecord, CounterpartyImportBatchRecord, CounterpartyRecord, RuleCenterReplayDataset, RuleCenterReplayDatasetSnapshot
 from backend.main import app
 from backend.security import Principal, ROLE_PERMISSIONS, get_current_principal
 from tests.database_support import IsolatedTestDatabase
@@ -53,6 +54,8 @@ class TestRuleCenterReplayDatasets(unittest.TestCase):
         with database.SessionLocal() as session:
             session.query(RuleCenterReplayDatasetSnapshot).delete()
             session.query(RuleCenterReplayDataset).delete()
+            session.query(CounterpartyImportBatchRecord).delete()
+            session.query(CounterpartyRecord).delete()
             session.query(AuditEventRecord).delete()
             session.commit()
 
@@ -102,8 +105,49 @@ class TestRuleCenterReplayDatasets(unittest.TestCase):
             },
             "label_field": "decision",
             "observed_at_field": "observed_on",
+            "label_evidence": {
+                "provenance": "customer_system",
+                "source_reference": "customer://outcomes/2026H1",
+                "generated_at": "2026-06-20",
+                "event_definition_reference": "label-definition://approval-outcome-v1",
+            },
             "records": records or self._records(),
         }
+
+    def _committed_counterparty_import(self):
+        records = [
+            {
+                "counterparty_id": "H-001", "credit_code": "91440300REPLAY0001",
+                "name": "甲企业", "counterparty_type": "supplier",
+            },
+            {
+                "counterparty_id": "H-002", "credit_code": "91440300REPLAY0002",
+                "name": "乙企业", "counterparty_type": "customer",
+            },
+        ]
+        created = self.client.post(
+            "/api/v1/counterparties/imports/precheck",
+            headers={"Authorization": "Bearer dev-manager"},
+            json={
+                "import_key": "REPLAY-SOURCE-001", "file_name": "replay-source.json",
+                "file_format": "json", "content": json.dumps(records, ensure_ascii=False),
+                "duplicate_strategy": "reject", "field_mapping": {},
+                "reason": "建立客户回放数据质量证据来源",
+            },
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        batch = created.json()
+        committed = self.client.post(
+            f"/api/v1/counterparties/imports/{batch['id']}/commit",
+            headers={"Authorization": "Bearer dev-manager"},
+            json={
+                "expected_row_version": batch["row_version"],
+                "preview_hash": batch["preview_hash"],
+                "reason": "确认质量报告并提交客户回放来源",
+            },
+        )
+        self.assertEqual(committed.status_code, 200, committed.text)
+        return committed.json()
 
     def test_import_builds_immutable_snapshot_and_coverage_report(self):
         dataset = self._dataset()
@@ -147,6 +191,136 @@ class TestRuleCenterReplayDatasets(unittest.TestCase):
         self.assertEqual(second.json()["version"], 2)
         versions = self.client.get(url, headers=self.viewer).json()
         self.assertEqual([item["version"] for item in versions], [2, 1])
+
+    def test_customer_validation_snapshot_binds_verified_import_quality_evidence(self):
+        batch = self._committed_counterparty_import()
+        sources = self.client.get(
+            "/api/v1/rule-center/governance/replay-data-sources", headers=self.maker
+        )
+        self.assertEqual(sources.status_code, 200, sources.text)
+        self.assertEqual(sources.json()[0]["id"], batch["id"])
+        self.assertTrue(sources.json()[0]["eligible"])
+        self.assertEqual(sources.json()[0]["quality_report_hash"], batch["quality_report"]["report_hash"])
+
+        dataset = self._dataset("CUSTOMER-VALIDATION")
+        payload = self._snapshot_payload()
+        payload.update({
+            "counterparty_import_batch_id": batch["id"],
+            "validation_purpose": "customer_validation",
+            "business_definition_reference": "approval://data-owner/replay-v1",
+        })
+        response = self.client.post(
+            f"/api/v1/rule-center/governance/replay-datasets/{dataset['id']}/snapshots",
+            json=payload, headers=self.maker,
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        snapshot = response.json()
+        self.assertEqual(snapshot["source_evidence"]["status"], "verified")
+        self.assertEqual(
+            snapshot["source_evidence"]["counterparty_import"]["quality_report_hash"],
+            batch["quality_report"]["report_hash"],
+        )
+        self.assertEqual(snapshot["source_evidence"]["sample_linkage"]["matched_count"], 2)
+        readiness = snapshot["coverage"]["readiness"]
+        self.assertEqual(readiness["data_quality_evidence"], "passed")
+        self.assertEqual(readiness["evidence_level"], "supervised_candidate")
+        self.assertTrue(readiness["customer_validation_candidate"])
+
+    def test_unbound_or_mismatched_customer_snapshot_is_explicitly_downgraded_or_rejected(self):
+        dataset = self._dataset("CUSTOMER-GATE")
+        unbound = self._snapshot_payload()
+        unbound["validation_purpose"] = "customer_validation"
+        response = self.client.post(
+            f"/api/v1/rule-center/governance/replay-datasets/{dataset['id']}/snapshots",
+            json=unbound, headers=self.maker,
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        readiness = response.json()["coverage"]["readiness"]
+        self.assertEqual(readiness["evidence_level"], "non_supervised")
+        self.assertFalse(readiness["customer_validation_candidate"])
+        self.assertIn("DATA_QUALITY_EVIDENCE_MISSING", readiness["reasons"])
+        self.assertIn("BUSINESS_DEFINITION_UNCONFIRMED", readiness["reasons"])
+
+    def test_label_provenance_is_required_for_customer_validation_candidate(self):
+        batch = self._committed_counterparty_import()
+        dataset = self._dataset("LABEL-EVIDENCE")
+        payload = self._snapshot_payload()
+        payload.update({
+            "counterparty_import_batch_id": batch["id"],
+            "validation_purpose": "customer_validation",
+            "business_definition_reference": "approval://data-owner/replay-v1",
+        })
+        payload.pop("label_evidence")
+        response = self.client.post(
+            f"/api/v1/rule-center/governance/replay-datasets/{dataset['id']}/snapshots",
+            json=payload, headers=self.maker,
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        readiness = response.json()["coverage"]["readiness"]
+        self.assertFalse(readiness["customer_validation_candidate"])
+        self.assertEqual(readiness["label_provenance"], "missing")
+        self.assertIn("LABEL_EVIDENCE_MISSING", readiness["reasons"])
+
+    def test_customer_confirmed_label_requires_confirmation_and_is_hash_bound(self):
+        dataset = self._dataset("LABEL-CONFIRMED")
+        payload = self._snapshot_payload()
+        payload["label_evidence"] = {
+            "provenance": "customer_confirmed",
+            "source_reference": "customer://outcomes/2026H1",
+            "generated_at": "2026-06-20",
+            "event_definition_reference": "label-definition://approval-outcome-v1",
+        }
+        missing_confirmation = self.client.post(
+            f"/api/v1/rule-center/governance/replay-datasets/{dataset['id']}/snapshots",
+            json=payload, headers=self.maker,
+        )
+        self.assertEqual(missing_confirmation.status_code, 422, missing_confirmation.text)
+        payload["label_evidence"].update({"confirmed_at": "2026-06-25", "confirmed_by": "客户数据负责人"})
+        imported = self.client.post(
+            f"/api/v1/rule-center/governance/replay-datasets/{dataset['id']}/snapshots",
+            json=payload, headers=self.maker,
+        )
+        self.assertEqual(imported.status_code, 201, imported.text)
+        snapshot = imported.json()
+        self.assertTrue(snapshot["coverage"]["readiness"]["customer_label_confirmed"])
+        self.assertEqual(snapshot["label_evidence"]["provenance"], "customer_confirmed")
+        self.assertEqual(len(snapshot["content_hash"]), 64)
+
+        batch = self._committed_counterparty_import()
+        mismatched = self._snapshot_payload([{**self._records()[0], "source_id": "NOT-IN-BATCH"}])
+        mismatched["counterparty_import_batch_id"] = batch["id"]
+        rejected = self.client.post(
+            f"/api/v1/rule-center/governance/replay-datasets/{dataset['id']}/snapshots",
+            json=mismatched, headers=self.maker,
+        )
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+        self.assertIn("不属于绑定的客商导入批次", rejected.text)
+
+    def test_tampered_import_quality_evidence_is_not_eligible_for_replay_binding(self):
+        batch = self._committed_counterparty_import()
+        with database.SessionLocal() as session:
+            record = session.get(CounterpartyImportBatchRecord, batch["id"])
+            quality = dict(record.quality_report_json)
+            quality["status"] = "blocked"
+            record.quality_report_json = quality
+            session.commit()
+
+        sources = self.client.get(
+            "/api/v1/rule-center/governance/replay-data-sources", headers=self.maker
+        )
+        self.assertEqual(sources.status_code, 200, sources.text)
+        self.assertFalse(sources.json()[0]["eligible"])
+        self.assertIn("哈希校验失败", sources.json()[0]["ineligible_reason"])
+
+        dataset = self._dataset("TAMPERED-SOURCE")
+        payload = self._snapshot_payload()
+        payload["counterparty_import_batch_id"] = batch["id"]
+        rejected = self.client.post(
+            f"/api/v1/rule-center/governance/replay-datasets/{dataset['id']}/snapshots",
+            json=payload, headers=self.maker,
+        )
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+        self.assertIn("质量报告哈希校验失败", rejected.text)
 
     def test_sensitive_fields_and_future_observations_are_blocked(self):
         dataset = self._dataset()

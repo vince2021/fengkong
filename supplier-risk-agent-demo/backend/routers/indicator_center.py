@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -17,8 +18,13 @@ from backend.repository import DemoRepository, ModelGovernanceRepository, ModelM
 from backend.schemas import CreditCalibrationAnalyze, CreditCalibrationComparisonRequest, CreditCalibrationModelChangeCreate, CreditCalibrationPlanCreate, CreditCalibrationPlanModelChange, CreditCalibrationPlanReview, CreditCalibrationPlanRun, CreditCalibrationPlanUpdate, ScorecardChangeCreate, ScorecardChangeReview, ScorecardChangeUpdate, ScorecardDevelopmentRunCreate, ScorecardDevelopmentRunReview, ScorecardMonitoringBulkAssignRequest, ScorecardMonitoringEventAction, ScorecardMonitoringEventFilters, ScorecardMonitoringPlanCreate, ScorecardMonitoringPlanRunRequest, ScorecardMonitoringPlanUpdate, ScorecardMonitoringSavedViewPayload, ScorecardMonitoringSavedViewUpdate, ScorecardMonitoringSchedulerRetryRequest, ScorecardMonitoringSlaPolicyCreate, ScorecardMonitoringSlaPolicyUpdate, ScorecardMonitoringTickRequest, ScorecardValidationPolicyCreate, ScorecardValidationPolicyUpdate, VersionedActionRequest
 from backend.credit_calibration_repository import CreditCalibrationRepository
 from backend.scorecard_repository import ScorecardRepository
+from backend.schemas import ScorecardDevelopmentPreflightRequest
 from backend.security import Principal, get_current_principal, require_permissions
 from rating.enterprise_indicator_pool import get_indicator_pool, list_enterprise_risk_indicators
+from rating.indicator_definition_validation import NUMERIC_SCREENING_TYPES
+from rating.governed_scorecard import evaluate_scorecard_value
+from rating.scorecard_calculation import ScorecardCalculationError, calculate_scorecard_scores
+from rating.scorecard_input import ScorecardInputError
 
 router = APIRouter(prefix="/indicator-center", tags=["indicator-center"])
 
@@ -36,9 +42,10 @@ def indicator_catalog(
     items = []
     for item in list_enterprise_risk_indicators():
         versioned = governed_by_code.get(item["id"])
+        data_type = versioned.data_type if versioned else item["data_type"]
         items.append({
-            "code": item["id"], "name": item["name"], "category": item["category"],
-            "data_type": "numeric" if item["data_type"] in {"numeric", "count", "amount", "years", "ratio", "percentage", "days"} else "boolean",
+            "code": item["id"], "name": versioned.name if versioned else item["name"], "category": item["category"],
+            "data_type": "numeric" if data_type in NUMERIC_SCREENING_TYPES else "boolean",
             "version": str(versioned.version) if versioned else pool["version"],
             "version_source": "indicator_factory" if versioned else "enterprise_pool",
             "field_path": versioned.field_path if versioned else item["field_path"],
@@ -46,13 +53,65 @@ def indicator_catalog(
         })
     for code, item in governed_by_code.items():
         if not any(row["code"] == code for row in items):
-            items.append({"code": code, "name": item.name, "category": item.category, "data_type": item.data_type, "version": str(item.version), "version_source": "indicator_factory", "field_path": item.field_path, "description": item.expression or "治理指标", "default_weight": float(item.default_weight)})
+            items.append({"code": code, "name": item.name, "category": item.category, "data_type": "numeric" if item.data_type in NUMERIC_SCREENING_TYPES else "boolean", "version": str(item.version), "version_source": "indicator_factory", "field_path": item.field_path, "description": item.expression or "治理指标", "default_weight": float(item.default_weight)})
     return {"count": len(items), "items": sorted(items, key=lambda row: (row["category"], row["name"]))}
 
 
 @router.get("/scorecards")
 def list_scorecards(repository: ScorecardRepository = Depends(get_scorecard_repository), _: Principal = Depends(require_permissions("models:view"))) -> list[dict]:
     return repository.list_assets()
+
+
+class ScorecardTrialRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    values: list[StrictBool | StrictInt | StrictFloat | StrictStr | None] = Field(max_length=250)
+
+
+@router.post("/scorecards/{asset_id}/trial")
+def trial_scorecard(
+    asset_id: str,
+    body: ScorecardTrialRequest,
+    repository: ScorecardRepository = Depends(get_scorecard_repository),
+    _: Principal = Depends(require_permissions("models:view")),
+) -> dict:
+    """Calculate from caller-supplied values on an immutable published asset."""
+    try:
+        binding = repository.binding_for_asset(asset_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    definition = binding["config"]
+    if len(body.values) != len(definition["indicators"]):
+        raise HTTPException(status_code=422, detail="请为此版本的每个指标提供取值，缺失值请明确选择缺失")
+    details = []
+    errors = []
+    for index, (item, value) in enumerate(zip(definition["indicators"], body.values, strict=True)):
+        try:
+            details.append(evaluate_scorecard_value(value, item))
+        except ScorecardInputError as exc:
+            errors.append({"indicator_index": index, **exc.issue})
+    if errors:
+        return {"status": "invalid_inputs", "issues": errors}
+    try:
+        scores = calculate_scorecard_scores(definition, details)
+    except ScorecardCalculationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    weight_sum = sum(item["weight"] for item in details)
+    return {
+        "status": "calculated",
+        "code": binding["code"],
+        "version": binding["version"],
+        "config_hash": binding["config_hash"],
+        "score_scale": definition["score_scale"],
+        "score": round(scores["scaled"], 2),
+        "raw_score": round(scores["raw"], 4),
+        "details": [
+            {**item, "weight_share": item["weight"] / weight_sum,
+             "raw_contribution": round(item["score"] * (item["weight"] / weight_sum), 4)}
+            for item in details
+        ],
+    }
 
 
 @router.get("/scorecard-changes")
@@ -502,13 +561,21 @@ def review_validation_policy(policy_id: str, body: ScorecardChangeReview, reposi
         raise _error(exc) from exc
 
 
+@router.post("/scorecard-development-preflight")
+def preflight_scorecard_development_run(body: ScorecardDevelopmentPreflightRequest, repository: ScorecardRepository = Depends(get_scorecard_repository), principal: Principal = Depends(require_permissions("models:manage"))) -> dict:
+    try:
+        return repository.preflight_development_run(principal.tenant_id, body.model_dump())
+    except (LookupError, ValueError) as exc:
+        raise _error(exc) from exc
+
+
 @router.post("/scorecard-development-runs", status_code=status.HTTP_201_CREATED)
 def create_scorecard_development_run(body: ScorecardDevelopmentRunCreate, repository: ScorecardRepository = Depends(get_scorecard_repository), principal: Principal = Depends(require_permissions("models:manage"))) -> dict:
     try:
         return repository.create_development_run(
             principal.tenant_id, body.model_dump(), principal.subject, principal.name
         )
-    except (LookupError, ValueError) as exc:
+    except (LookupError, ValueError, ConcurrentUpdateError) as exc:
         raise _error(exc) from exc
 
 

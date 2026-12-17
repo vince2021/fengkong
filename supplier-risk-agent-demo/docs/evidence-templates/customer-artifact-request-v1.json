@@ -1,0 +1,9 @@
+{
+  "request_version": "customer-artifact-request-v1",
+  "run_id": 0,
+  "run_attempt": 0,
+  "artifact_id": 0,
+  "artifact_name": "customer-evidence-gha-<run_id>-<run_attempt>",
+  "archive_sha256": "<archive-sha256-from-approved-upload>",
+  "release_batch_id": "<preallocated-release-batch>"
+}

@@ -4,6 +4,7 @@ import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
+from urllib.parse import urlparse
 
 import jwt
 from fastapi import Depends, HTTPException, status
@@ -14,8 +15,8 @@ from backend.database import get_db_session
 from backend.tenant_registry import TenantAccessError, TenantRegistry
 
 
-AUTH_MODE = os.getenv("AUTH_MODE", "dev").lower()
-APP_ENV = os.getenv("APP_ENV", "development").lower()
+AUTH_MODE = os.getenv("AUTH_MODE", "oidc").strip().lower()
+APP_ENV = os.getenv("APP_ENV", "production").strip().lower()
 OIDC_ISSUER = os.getenv("OIDC_ISSUER", "")
 OIDC_AUDIENCE = os.getenv("OIDC_AUDIENCE", "risk-platform-api")
 OIDC_JWKS_URL = os.getenv("OIDC_JWKS_URL", f"{OIDC_ISSUER.rstrip('/')}/protocol/openid-connect/certs" if OIDC_ISSUER else "")
@@ -28,9 +29,9 @@ ROLE_PERMISSIONS = {
     "model_admin": {"counterparties:view", "approvals:view", "approvals:act", "ratings:run", "ratings:view", "models:view", "models:manage", "models:scan", "tenant_assets:view", "tenant_assets:manage", "notifications:view", "notifications:act", "notification_channels:view", "notification_channels:manage", "data_governance:view", "indicator_data:view", "indicator_data:manage", "authority_policy:view", "authority_policy:manage", "decision_api:view", "decision_api:execute"},
     "approver": {"counterparties:view", "governance_evidence:view", "documents:view", "documents:review", "approvals:view", "approvals:act", "ratings:view", "models:view", "tenant_assets:view", "tenant_assets:review", "notifications:view", "notifications:act", "facilities:view", "facilities:control", "facility_alerts:act", "reports:view", "reports:generate", "decisions:view", "data_governance:view", "data_governance:review", "indicator_data:view", "indicator_data:review", "authority_policy:view", "authority_policy:manage", "authority_policy:review"},
     "auditor": {"counterparties:view", "counterparties:imports:view", "governance_evidence:view", "documents:view", "approvals:view", "ratings:view", "models:view", "tenant_assets:view", "audit:view", "operations:view", "facilities:view", "reports:view", "decisions:view", "data_governance:view", "indicator_data:view", "authority_policy:view", "authority_policy:anchor", "authority_policy:anchor_revoke", "decision_api:view"},
-    "integration_admin": {"counterparties:view", "models:view", "models:scan", "notification_channels:view", "notification_channels:manage", "decision_api:view", "decision_api:execute"},
+    "integration_admin": {"counterparties:view", "models:view", "models:scan", "notification_channels:view", "notification_channels:manage", "decision_api:view", "decision_api:execute", "decision_api:recover"},
     "operations": {"approvals:view", "audit:view", "notifications:view", "notifications:act", "notification_channels:view", "notification_channels:manage", "operations:view", "sla:scan", "corrections:act", "tasks:manage", "facilities:view", "facilities:transact", "facilities:scan", "facility_alerts:act", "risk_events:create"},
-    "admin": {"*", "tenant_admin:view", "tenant_admin:manage", "tenant_assets:view", "tenant_assets:manage", "tenant_assets:review"},
+    "admin": {"*", "tenant_admin:view", "tenant_admin:manage", "tenant_admin:review", "tenant_assets:view", "tenant_assets:manage", "tenant_assets:review"},
 }
 
 APPROVAL_STAGE_ROLES = {
@@ -149,11 +150,32 @@ def validate_security_configuration(
     auth_mode: str = AUTH_MODE,
     oidc_issuer: str = OIDC_ISSUER,
     oidc_jwks_url: str = OIDC_JWKS_URL,
+    oidc_audience: str = OIDC_AUDIENCE,
 ) -> None:
-    if app_env == "production" and auth_mode == "dev":
-        raise RuntimeError("生产环境禁止使用开发令牌认证")
+    if app_env not in {"development", "test", "staging", "production"}:
+        raise RuntimeError("APP_ENV 必须为 development、test、staging 或 production")
+    if auth_mode not in {"dev", "oidc"}:
+        raise RuntimeError("AUTH_MODE 必须为 dev 或 oidc")
+    if auth_mode == "dev" and app_env != "development":
+        raise RuntimeError("开发令牌认证仅允许显式设置 APP_ENV=development")
     if auth_mode == "oidc" and (not oidc_issuer or not oidc_jwks_url):
         raise RuntimeError("OIDC 模式必须配置 issuer 和 JWKS URL")
+    if auth_mode == "oidc":
+        if not oidc_audience.strip():
+            raise RuntimeError("OIDC 模式必须配置非空 audience")
+        for value in (oidc_issuer, oidc_jwks_url):
+            try:
+                parsed = urlparse(value)
+                valid = bool(parsed.hostname) and parsed.scheme in {"http", "https"} and not (
+                    parsed.username or parsed.password or parsed.fragment
+                )
+                parsed.port
+            except ValueError:
+                valid = False
+            if not valid:
+                raise RuntimeError("OIDC issuer 和 JWKS 必须使用有效的 HTTP(S) 地址且不含账号信息或片段")
+            if app_env != "development" and parsed.scheme != "https":
+                raise RuntimeError("非开发环境的 OIDC issuer 和 JWKS 必须使用 HTTPS")
 
 
 def _decode_dev_token(token: str) -> dict:

@@ -7,6 +7,7 @@ from rating.rule_evaluator import (
     apply_rule_actions,
     evaluate_rule_conditions,
     evaluate_rule_set,
+    evaluate_rule_set_with_evidence,
     flatten_context,
 )
 
@@ -53,6 +54,42 @@ class TestFlattenContext(unittest.TestCase):
 
 
 class TestEvaluateRuleConditions(unittest.TestCase):
+    def test_runtime_evidence_distinguishes_nonhit_missing_invalid_and_arithmetic(self):
+        cases = [
+            ("a > 0", {"a": 0}, "evaluated", None),
+            ("missing > 0", {}, "missing_input", "RULE_INPUT_MISSING"),
+            ("a", {"a": None}, "missing_input", "RULE_NULL_RESULT"),
+            ("a > 0", {"a": "bad"}, "invalid_input", "RULE_INPUT_INVALID"),
+            ("a / b", {"a": 1, "b": 0}, "arithmetic_error", "RULE_ARITHMETIC_ERROR"),
+            ("a[0]", {"a": [1]}, "expression_invalid", "RULE_EXPRESSION_INVALID"),
+            ("a", {"a": float("inf")}, "invalid_input", "RULE_NON_FINITE_RESULT"),
+        ]
+        for expression, context, status, error in cases:
+            with self.subTest(expression=expression, status=status):
+                triggered, details = evaluate_rule_conditions(_make_rule("RULE", [{"expression": expression}]), context)
+                self.assertFalse(triggered)
+                self.assertEqual(details[0]["evaluation_status"], status)
+                self.assertEqual(details[0]["error_code"], error)
+                self.assertEqual(details[0]["missing_inputs"], ["missing"] if error == "RULE_INPUT_MISSING" else [])
+
+    def test_short_circuit_and_any_hit_preserve_rule_actions(self):
+        rule = _make_rule("SHORT", [{"expression": "True or missing > 0"}])
+        triggered, details = evaluate_rule_conditions(rule, {})
+        self.assertTrue(triggered)
+        self.assertEqual(details[0]["evaluation_status"], "evaluated")
+        rule = _make_rule("ANY", [{"expression": "missing > 0"}, {"expression": "a > 0"}], relation="any")
+        hits, evidence = evaluate_rule_set_with_evidence(SimpleNamespace(rule_codes=["ANY"], evaluation_strategy="all_hits"), [rule], {"a": 1})
+        self.assertEqual(len(hits), 1)
+        self.assertTrue(evidence[0]["triggered"])
+        self.assertEqual(evidence[0]["evaluation_status"], "degraded")
+
+    def test_comparison_errors_are_not_presented_as_clean_nonhits(self):
+        rule = _make_rule("COMPARE", [{"expression": "a", "operator": ">", "value": 1}])
+        triggered, details = evaluate_rule_conditions(rule, {"a": "bad"})
+        self.assertFalse(triggered)
+        self.assertEqual(details[0]["error_code"], "RULE_COMPARISON_INVALID")
+        self.assertEqual(details[0]["evaluation_status"], "comparison_invalid")
+
     def test_boolean_expression_matches(self):
         rule = _make_rule(
             "R1",
@@ -137,6 +174,21 @@ class TestEvaluateRuleConditions(unittest.TestCase):
 
 
 class TestEvaluateRuleSet(unittest.TestCase):
+    def test_first_hit_trace_keeps_disabled_and_unevaluated_rules_distinct(self):
+        rules = [
+            _make_rule("MISSING", [{"expression": "absent > 0"}], priority=1),
+            _make_rule("HIT", [{"expression": "a > 0"}], priority=2),
+            _make_rule("LATER", [{"expression": "another_absent > 0"}], priority=3),
+            _make_rule("OFF", [{"expression": "__import__('os')"}], enabled=False, priority=4),
+        ]
+        rule_set = SimpleNamespace(rule_codes=[rule.code for rule in rules], evaluation_strategy="first_hit")
+        hits, evidence = evaluate_rule_set_with_evidence(rule_set, rules, {"a": 1})
+        self.assertEqual([item["rule"].code for item in hits], ["HIT"])
+        self.assertEqual([item["evaluation_status"] for item in evidence], ["degraded", "evaluated", "skipped_first_hit", "skipped_disabled"])
+        self.assertIsNone(evidence[2]["triggered"])
+        self.assertEqual(evidence[2]["details"], [])
+        self.assertEqual(evidence[3]["details"], [])
+
     def test_only_referenced_rules_are_evaluated(self):
         included = _make_rule("INCLUDED", [{"expression": "a > 0"}])
         excluded = _make_rule("EXCLUDED", [{"expression": "a > 0"}])

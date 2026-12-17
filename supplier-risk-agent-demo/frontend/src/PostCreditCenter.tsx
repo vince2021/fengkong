@@ -1,26 +1,53 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { api } from "./api";
-import type { CreditFacility, CreditFacilityDetail, FacilityAlert, FacilitySummary, RenewalRiskBaseline, RiskEvent } from "./types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, ApiRequestError } from "./api";
+import FacilityTransactionForm, { facilityTransactionAvailability } from "./FacilityTransactionForm";
+import FacilityExposureSummary from "./FacilityExposureSummary";
+import SharedAlertDiagnostic from "./SharedAlertDiagnostic";
+import { FacilityTransactionRecovery, type PendingFacilityTransaction } from "./facilityTransactionRecovery";
+import { facilityOperationNotice } from "./facilityOperationNotice";
+import { downloadFacilityAlertReference } from "./facilityAlertReference";
+import type { CreditFacility, CreditFacilityDetail, FacilityAlert, FacilitySummary, Principal, RenewalRiskBaseline, RiskEvent } from "./types";
 
 
 type Notice = { kind: "error" | "success"; text: string };
 type FacilityQueueFilter = "all" | "attention" | "critical" | "controls" | "overdue_controls" | "review_due" | "expiring" | "high_utilization";
-const money = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY", maximumFractionDigits: 0 });
+const money = new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY", minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 
-export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusConditionId, canView, canTransact, canReview, canApproveControlExtensions, canScan, canActAlerts, canCreateRiskEvents, canControl, canCreateRenewal, onOpenApproval, onNotice }: { focusCaseId?: string | null; focusFacilityId?: string | null; focusConditionId?: string | null; canView: boolean; canTransact: boolean; canReview: boolean; canApproveControlExtensions: boolean; canScan: boolean; canActAlerts: boolean; canCreateRiskEvents: boolean; canControl: boolean; canCreateRenewal: boolean; onOpenApproval: (caseId: string) => Promise<void>; onNotice: (notice: Notice) => void }) {
+export default function PostCreditCenter({ transactionScope, focusCaseId, focusFacilityId, focusConditionId, canView, canViewApproval, canAuditLinks, canTransact, canReview, canApproveControlExtensions, canScan, canActAlerts, canCreateRiskEvents, canControl, canCreateRenewal, onOpenApproval, onNotice }: { transactionScope: Pick<Principal, "tenant_id" | "subject" | "client_id"> | null; focusCaseId?: string | null; focusFacilityId?: string | null; focusConditionId?: string | null; canView: boolean; canViewApproval: boolean; canAuditLinks: boolean; canTransact: boolean; canReview: boolean; canApproveControlExtensions: boolean; canScan: boolean; canActAlerts: boolean; canCreateRiskEvents: boolean; canControl: boolean; canCreateRenewal: boolean; onOpenApproval: (caseId: string) => Promise<void>; onNotice: (notice: Notice) => void }) {
   const [summary, setSummary] = useState<FacilitySummary | null>(null);
   const [facilities, setFacilities] = useState<CreditFacility[]>([]);
   const [alerts, setAlerts] = useState<FacilityAlert[]>([]);
   const [riskEvents, setRiskEvents] = useState<RiskEvent[]>([]);
   const [selectedId, setSelectedId] = useState("");
+  const [alertFacilityFocus, setAlertFacilityFocus] = useState("");
+  const facilityDetailRef = useRef<HTMLDivElement>(null);
   const [selected, setSelected] = useState<CreditFacilityDetail | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshRequired, setRefreshRequired] = useState(false);
   const [busy, setBusy] = useState("");
   const [transactionType, setTransactionType] = useState<"drawdown" | "repayment">("drawdown");
   const [amount, setAmount] = useState(0);
   const [transactionRef, setTransactionRef] = useState("");
   const [transactionReason, setTransactionReason] = useState("");
+  const [pendingTransaction, setPendingTransaction] = useState<PendingFacilityTransaction | null>(null);
+  const [transactionRecoveryError, setTransactionRecoveryError] = useState("");
+  const [draftFacilityId, setDraftFacilityId] = useState("");
+  const selectedFacilityRef = useRef("");
+  selectedFacilityRef.current = selectedId;
+  const mountedRef = useRef(true);
+  const reloadSequence = useRef(0);
+  const detailSequence = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; reloadSequence.current += 1; detailSequence.current += 1; };
+  }, []);
+  const recoveryScope = transactionScope ? JSON.stringify([transactionScope.tenant_id, transactionScope.subject, transactionScope.client_id]) : "";
+  const transactionRecovery = useMemo(() => new FacilityTransactionRecovery(recoveryScope, () => window.sessionStorage, api.transactFacility,
+    (error) => error instanceof ApiRequestError && [409, 422].includes(error.status)), [recoveryScope]);
+  const currentPending = pendingTransaction?.facility_id === selected?.id ? pendingTransaction : null;
+  const transactionAvailability = selected ? facilityTransactionAvailability(selected) : { drawdown: false, repayment: false };
+  const effectiveTransactionType = currentPending?.command.transaction_type ?? (transactionType === "drawdown" && !transactionAvailability.drawdown && transactionAvailability.repayment ? "repayment" : transactionType);
   const [reviewRating, setReviewRating] = useState("A");
   const [reviewDays, setReviewDays] = useState(30);
   const [reviewConclusion, setReviewConclusion] = useState("");
@@ -74,10 +101,14 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
   }, [alerts, facilities, queueFilter, queueQuery, statusFilter]);
 
   const reload = useCallback(async (focusId?: string) => {
-    if (!canView) return;
+    if (!canView || !mountedRef.current) return false;
+    const request = ++reloadSequence.current;
+    detailSequence.current += 1;
+    const initialSelection = selectedFacilityRef.current;
     setLoading(true);
     try {
       const [summaryRow, facilityRows, alertRows, eventRows] = await Promise.all([api.facilitySummary(), api.creditFacilities(), api.facilityAlerts(), api.riskEvents()]);
+      if (!mountedRef.current || request !== reloadSequence.current) return false;
       setSummary(summaryRow);
       setFacilities(facilityRows);
       setAlerts(alertRows);
@@ -85,19 +116,52 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
       const focusedFacilityId = focusFacilityId && facilityRows.some((item) => item.id === focusFacilityId)
         ? focusFacilityId
         : focusCaseId ? facilityRows.find((item) => item.case_id === focusCaseId)?.id : undefined;
-      const existingFacilityId = facilityRows.some((item) => item.id === selectedId) ? selectedId : undefined;
-      const target = focusId || focusedFacilityId || existingFacilityId || sortFacilitiesByRisk(facilityRows, alertRows)[0]?.id || "";
+      const currentSelection = selectedFacilityRef.current;
+      const existingFacilityId = facilityRows.some((item) => item.id === currentSelection) ? currentSelection : undefined;
+      const selectionChanged = currentSelection !== initialSelection;
+      const target = (selectionChanged ? existingFacilityId : undefined) || focusId || focusedFacilityId || existingFacilityId || sortFacilitiesByRisk(facilityRows, alertRows)[0]?.id || "";
+      selectedFacilityRef.current = target;
       setSelectedId(target);
-      setSelected(target ? await api.creditFacility(target) : null);
-    } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "贷后工作台加载失败" }); }
-    finally { setLoading(false); }
-  }, [canView, focusCaseId, focusFacilityId, onNotice, selectedId]);
+      const detailRequest = ++detailSequence.current;
+      const detail = target ? await api.creditFacility(target) : null;
+      if (mountedRef.current && request === reloadSequence.current && detailRequest === detailSequence.current && selectedFacilityRef.current === target) {
+        setSelected(detail);
+        if (detail) setReviewRating(detail.rating);
+      }
+      if (mountedRef.current && request === reloadSequence.current) setRefreshRequired(false);
+      return true;
+    } catch (error) { if (mountedRef.current && request === reloadSequence.current) { setRefreshRequired(true); onNotice({ kind: "error", text: error instanceof Error ? error.message : "贷后工作台加载失败" }); } return false; }
+    finally { if (mountedRef.current && request === reloadSequence.current) setLoading(false); }
+  }, [canView, focusCaseId, focusFacilityId, onNotice]);
 
   useEffect(() => { void reload(); }, [canView, focusCaseId]);
   useEffect(() => {
+    if (!alertFacilityFocus || selected?.id !== alertFacilityFocus || selectedId !== alertFacilityFocus) return;
+    facilityDetailRef.current?.scrollIntoView({ block: "start" });
+    facilityDetailRef.current?.focus({ preventScroll: true });
+    setAlertFacilityFocus("");
+  }, [alertFacilityFocus, selected?.id, selectedId]);
+  useEffect(() => {
     if (!selectedId || !canView) return;
-    void api.creditFacility(selectedId).then((row) => { setSelected(row); setReviewRating(row.rating); }).catch((error: Error) => onNotice({ kind: "error", text: error.message }));
+    let active = true;
+    const request = ++detailSequence.current;
+    void api.creditFacility(selectedId).then((row) => { if (active && request === detailSequence.current && selectedFacilityRef.current === selectedId) { setSelected(row); setReviewRating(row.rating); } }).catch((error: Error) => { if (active && request === detailSequence.current && selectedFacilityRef.current === selectedId) onNotice({ kind: "error", text: error.message }); });
+    return () => { active = false; };
   }, [selectedId, canView, onNotice]);
+  useEffect(() => {
+    setPendingTransaction(null); setTransactionRecoveryError("");
+    setAmount(0); setTransactionRef(""); setTransactionReason("");
+    setDraftFacilityId(selected?.id ?? "");
+    if (!selected || !canTransact) return;
+    try {
+      const pending = transactionRecovery.pending(selected.id);
+      setPendingTransaction(pending);
+      if (pending) {
+        setTransactionType(pending.command.transaction_type); setAmount(pending.command.amount);
+        setTransactionRef(pending.command.transaction_ref); setTransactionReason(pending.command.reason);
+      }
+    } catch (error) { setTransactionRecoveryError(error instanceof Error ? error.message : "待核对交易读取失败"); }
+  }, [transactionRecovery, selected?.id, canTransact]);
   useEffect(() => {
     if (!selected) return;
     setShowRenewalForm(false);
@@ -112,15 +176,52 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
   }, [focusConditionId, selected]);
 
   async function transact() {
-    if (!selected) return;
+    if (!selected || selectedId !== selected.id || draftFacilityId !== selected.id || busy || transactionRecoveryError) return;
+    const facilityId = selected.id;
     setBusy("transaction");
     try {
-      const result = await api.transactFacility(selected.id, { transaction_ref: transactionRef || `TX-${Date.now()}`, transaction_type: transactionType, amount, expected_row_version: selected.row_version, reason: transactionReason });
-      await reload(selected.id);
-      setAmount(0); setTransactionRef(""); setTransactionReason("");
-      onNotice({ kind: "success", text: result.idempotent ? "重复请求已按幂等规则返回原交易" : transactionType === "drawdown" ? "额度占用成功" : "额度归还成功" });
-    } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "额度交易失败" }); }
-    finally { setBusy(""); }
+      const pending = transactionRecovery.pending(facilityId);
+      if (!pending) {
+        const availability = facilityTransactionAvailability(selected);
+        const maximum = effectiveTransactionType === "repayment" ? selected.used_limit : selected.available_limit;
+        if (!availability[effectiveTransactionType] || !Number.isFinite(amount) || amount < 0.01 || amount > maximum || transactionReason.trim().length < 2) throw new Error("请核对授信状态、交易金额和原因后再提交");
+      }
+      const flight = transactionRecovery.submit(facilityId, () => ({
+        transaction_ref: transactionRef.trim() || `TX-${crypto.randomUUID()}`, transaction_type: effectiveTransactionType,
+        amount, expected_row_version: selected.row_version, reason: transactionReason.trim(),
+      }));
+      try {
+        const prepared = transactionRecovery.pending(facilityId);
+        setPendingTransaction(prepared);
+        if (prepared) { setTransactionRef(prepared.command.transaction_ref); setAmount(prepared.command.amount); setTransactionReason(prepared.command.reason); }
+      } catch { setTransactionRecoveryError("交易已发送，待核对记录读取失败；请先核对台账流水"); }
+      const result = await flight;
+      if (!mountedRef.current) return;
+      if (selectedFacilityRef.current === facilityId) {
+        setPendingTransaction(null); setTransactionRecoveryError(""); setAmount(0); setTransactionRef(""); setTransactionReason("");
+        setSelected((current) => current?.id === facilityId ? { ...current, ...result.facility } : current);
+      }
+      const refreshed = await reload(selectedFacilityRef.current);
+      if (!mountedRef.current) return;
+      if (!refreshed && selectedFacilityRef.current === facilityId) setTransactionRecoveryError("交易已确认，台账刷新失败；请刷新页面后再提交新交易");
+      onNotice({ kind: refreshed ? "success" : "error", text: !refreshed ? "交易已确认，请刷新页面核对最新台账" : result.idempotent ? "原交易已确认，未重复记账" : effectiveTransactionType === "drawdown" ? "额度占用成功" : "额度归还成功" });
+    } catch (error) {
+      if (mountedRef.current) {
+        if (error instanceof ApiRequestError && [409, 422].includes(error.status)) {
+          const refreshed = await reload(selectedFacilityRef.current);
+          if (!mountedRef.current) return;
+          if (!refreshed && selectedFacilityRef.current === facilityId) setTransactionRecoveryError("交易已拒绝，台账刷新失败；请刷新页面核对后再提交");
+        }
+        if (mountedRef.current) onNotice({ kind: "error", text: error instanceof Error ? error.message : "额度交易失败" });
+      }
+    }
+    finally {
+      if (mountedRef.current && selectedFacilityRef.current === facilityId) {
+        try { setPendingTransaction(transactionRecovery.pending(facilityId)); }
+        catch (error) { setTransactionRecoveryError(error instanceof Error ? error.message : "待核对交易读取失败"); }
+      }
+      if (mountedRef.current) setBusy("");
+    }
   }
 
   async function review() {
@@ -128,22 +229,26 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
     setBusy("review");
     try {
       await api.reviewFacility(selected.id, { expected_row_version: selected.row_version, rating: reviewRating, next_review_days: reviewDays, conclusion: reviewConclusion });
-      await reload(selected.id); setReviewConclusion("");
-      onNotice({ kind: "success", text: "贷后复评已完成" });
+      const refreshed = await reload(selected.id); setReviewConclusion("");
+      onNotice(facilityOperationNotice(refreshed, "贷后复评已完成"));
     } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "贷后复评失败" }); }
     finally { setBusy(""); }
   }
 
   async function scan() {
     setBusy("scan");
-    try { const result = await api.scanFacilities(); await reload(selectedId); onNotice({ kind: "success", text: `扫描 ${result.active_facilities_scanned} 笔授信和 ${result.control_conditions_scanned} 项逾期条件，新增 ${result.alerts_opened} 条预警、升级 ${result.control_conditions_escalated} 项任务并发送 ${result.control_notifications_created} 条通知` }); }
+    try { const result = await api.scanFacilities(); const refreshed = await reload(selectedId); onNotice(facilityOperationNotice(refreshed, `扫描 ${result.active_facilities_scanned} 笔授信和 ${result.control_conditions_scanned} 项逾期条件，新增 ${result.alerts_opened} 条预警、升级 ${result.control_conditions_escalated} 项任务并发送 ${result.control_notifications_created} 条通知`)); }
     catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "贷后扫描失败" }); }
     finally { setBusy(""); }
   }
 
   async function acknowledge(alert: FacilityAlert) {
     setBusy(alert.id);
-    try { await api.acknowledgeFacilityAlert(alert.id); await reload(selectedId); onNotice({ kind: "success", text: "预警已确认接收" }); }
+    try {
+      const current = await api.acknowledgeFacilityAlert(alert.id);
+      const refreshed = await reload(selectedId);
+      onNotice(facilityOperationNotice(refreshed, current.status === "resolved" ? "预警已由其他操作闭环" : "预警已确认接收"));
+    }
     catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "预警处理失败" }); }
     finally { setBusy(""); }
   }
@@ -153,8 +258,8 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
     setBusy("risk-event");
     try {
       const result = await api.createRiskEvent(selected.id, { external_event_id: `MANUAL-${Date.now()}`, event_type: eventType, source: eventSource, severity: eventSeverity, occurred_at: new Date().toISOString(), title: eventTitle, description: eventDescription, payload: {} });
-      await reload(selected.id); setEventTitle(""); setEventDescription("");
-      onNotice({ kind: "success", text: result.idempotent ? "风险事件已存在，返回原记录" : "风险事件已归档并生成预警" });
+      const refreshed = await reload(selected.id); setEventTitle(""); setEventDescription("");
+      onNotice(facilityOperationNotice(refreshed, result.idempotent ? "风险事件已存在，返回原记录" : "风险事件已归档并生成预警"));
     } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "风险事件登记失败" }); }
     finally { setBusy(""); }
   }
@@ -164,8 +269,8 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
     setBusy("control");
     try {
       await api.controlFacility(selected.id, { expected_row_version: selected.row_version, action: controlAction, ...(controlAction === "reduce_limit" ? { target_limit: controlTarget } : {}), reason: controlReason });
-      await reload(selected.id); setControlReason(""); setControlTarget(0);
-      onNotice({ kind: "success", text: "授信控制已执行并写入审计链" });
+      const refreshed = await reload(selected.id); setControlReason(""); setControlTarget(0);
+      onNotice(facilityOperationNotice(refreshed, "授信控制已执行并写入审计链"));
     } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "授信控制失败" }); }
     finally { setBusy(""); }
   }
@@ -177,8 +282,8 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
     setBusy("disposition");
     try {
       await api.disposeFacilityAlert(alert.id, { expected_alert_version: alert.row_version, expected_facility_version: facility.row_version, action: dispositionAction, ...(dispositionAction === "reduce_limit" ? { target_limit: dispositionTarget } : {}), conclusion: dispositionConclusion });
-      await reload(facility.id); setDispositionAlertId(""); setDispositionConclusion(""); setDispositionTarget(0);
-      onNotice({ kind: "success", text: "预警已完成处置闭环" });
+      const refreshed = await reload(facility.id); setDispositionAlertId(""); setDispositionConclusion(""); setDispositionTarget(0);
+      onNotice(facilityOperationNotice(refreshed, "预警已完成处置闭环"));
     } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "预警处置失败" }); }
     finally { setBusy(""); }
   }
@@ -191,8 +296,8 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
     try {
       await api.completeFacilityControlCondition(selected.id, conditionId, { expected_row_version: rowVersion, conclusion });
       setConditionNotes((current) => ({ ...current, [conditionId]: "" }));
-      await reload(selected.id);
-      onNotice({ kind: "success", text: "控制条件已完成并写入贷后审计轨迹" });
+      const refreshed = await reload(selected.id);
+      onNotice(facilityOperationNotice(refreshed, "控制条件已完成并写入贷后审计轨迹"));
     } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "控制条件闭环失败" }); }
     finally { setBusy(""); }
   }
@@ -206,8 +311,8 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
     try {
       await api.requestFacilityControlExtension(selected.id, conditionId, { expected_condition_version: rowVersion, extension_days: days, reason });
       setExtensionReasons((current) => ({ ...current, [conditionId]: "" }));
-      await reload(selected.id);
-      onNotice({ kind: "success", text: "延期申请已提交授信审批人独立审批" });
+      const refreshed = await reload(selected.id);
+      onNotice(facilityOperationNotice(refreshed, "延期申请已提交授信审批人独立审批"));
     } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "延期申请提交失败" }); }
     finally { setBusy(""); }
   }
@@ -220,8 +325,8 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
     try {
       await api.reviewFacilityControlExtension(selected.id, conditionId, extensionId, { expected_extension_version: extensionVersion, expected_condition_version: conditionVersion, decision, comment });
       setExtensionReviewComments((current) => ({ ...current, [extensionId]: "" }));
-      await reload(selected.id);
-      onNotice({ kind: "success", text: decision === "approve" ? "延期已批准，新截止日及预警状态已同步更新" : "延期申请已驳回并通知申请人" });
+      const refreshed = await reload(selected.id);
+      onNotice(facilityOperationNotice(refreshed, decision === "approve" ? "延期已批准，新截止日及预警状态已同步更新" : "延期申请已驳回并通知申请人"));
     } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "延期审批失败" }); }
     finally { setBusy(""); }
   }
@@ -236,9 +341,12 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
         requested_term_days: renewalTermDays,
         renewal_reason: renewalReason,
       });
-      await reload(selected.id);
-      onNotice({ kind: "success", text: result.idempotent ? `已打开在途续授信 ${result.case_id}` : `续授信 ${result.case_id} 已创建，请更新并核验资料` });
-      await onOpenApproval(result.case_id);
+      const refreshed = await reload(selected.id);
+      onNotice(facilityOperationNotice(refreshed, result.idempotent ? `在途续授信 ${result.case_id} 已存在` : `续授信 ${result.case_id} 已创建`));
+      if (refreshed) {
+        try { await onOpenApproval(result.case_id); }
+        catch { onNotice({ kind: "error", text: `续授信 ${result.case_id} 已创建或已存在，但打开审批失败，请从审批列表查看。` }); }
+      }
     } catch (error) { onNotice({ kind: "error", text: error instanceof Error ? error.message : "续授信发起失败" }); }
     finally { setBusy(""); }
   }
@@ -253,6 +361,11 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
   const canStartRenewal = Boolean(selected && canCreateRenewal && selected.status !== "closed" && (!selected.renewal_case || renewalTerminal));
   const renewalSnapshot = selected?.renewal_case?.request_snapshot;
   const renewalBelowBalance = Boolean(selected && renewalLimit < selected.used_limit);
+  function openApprovalLink(caseId: string) {
+    void onOpenApproval(caseId).catch(() => {
+      if (mountedRef.current) onNotice({ kind: "error", text: "暂时无法打开这笔审批，请检查权限或稍后重试。" });
+    });
+  }
   const currentCapabilities = [
     canTransact ? "额度交易" : "",
     canReview ? "贷后复评" : "",
@@ -264,8 +377,11 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
   ].filter(Boolean);
 
   return <div className="post-credit-center">
+    {refreshRequired && <div role="alert" className="notice error">台账刷新失败，当前数据可能不是最新。业务操作已暂停，请重新加载后核对。 <button type="button" disabled={loading} onClick={() => void reload(selectedId)}>重新加载</button></div>}
+    <fieldset className="post-credit-workspace" aria-label="贷后业务操作" disabled={refreshRequired || loading}>
     <section className="post-credit-hero"><div><span>POST-CREDIT CONTROL</span><h2>授信台账与贷后风险控制</h2><p>最终审批自动形成可执行额度账户，所有占用、归还、复评和预警均可追溯。</p></div>{canScan && <button className="primary-button" disabled={busy === "scan"} onClick={() => void scan()}>{busy === "scan" ? "正在扫描…" : "运行贷后扫描"}</button>}</section>
-    {summary && <section className="facility-metric-grid"><Metric label="生效授信" value={String(summary.active_facilities)} suffix="笔" /><Metric label="批准额度" value={formatWan(summary.approved_limit)} suffix="万元" /><Metric label="已用额度" value={formatWan(summary.used_limit)} suffix="万元" tone="amber" /><Metric label="可用额度" value={formatWan(summary.available_limit)} suffix="万元" tone="teal" /><Metric label="未闭环预警" value={String(summary.unresolved_alerts)} suffix="条" tone={summary.critical_alerts ? "red" : "blue"} /></section>}
+    {summary && <FacilityExposureSummary summary={summary} />}
+    <p className="muted">额度压降后使用率达到90%会立即触发严重预警。人工处置记录会保留；生效台账仍满足触发条件时，扫描会重新打开原预警，不会重复建单。</p>
 
     <section className="panel facility-task-radar">
       <div className="post-section-head"><div><span>POST-CREDIT TASK RADAR</span><h2>贷后任务雷达</h2><p>优先处理严重预警、逾期控制条件、状态异常、复评与到期任务，再关注高额度使用率。</p></div><small>{visibleFacilities.length} / {facilities.length} 笔</small></div>
@@ -291,14 +407,15 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
     <section className="facility-work-grid">
       <div className="panel facility-list-panel"><div className="post-section-head"><div><span>PRIORITY FACILITY QUEUE</span><h2>贷后优先队列</h2></div><small>{visibleFacilities.length} 笔</small></div>{visibleFacilities.length ? <div className="facility-list">{visibleFacilities.map((item) => {
         const signals = facilityRiskSignals(item, alerts);
-        return <button className={`facility-row ${selectedId === item.id ? "selected" : ""}`} key={item.id} onClick={() => setSelectedId(item.id)}><div><strong>{item.counterparty_name}</strong><span className={`facility-status ${item.status}`}>{statusLabel(item.status)}</span></div><p>{item.rating} · {item.access_strategy} · 账期 {item.payment_term_days} 天</p><div className="facility-row-signals">{signals.length ? signals.slice(0, 2).map((signal) => <span className={signal.tone} key={signal.key}>{signal.label}</span>) : <span className="healthy">当前无待办风险</span>}</div><div className="utilization-line"><i style={{ width: `${Math.min(item.utilization_rate * 100, 100)}%` }} /><span>{(item.utilization_rate * 100).toFixed(1)}%</span></div><footer><span>可用 {money.format(item.available_limit)}</span><small>{formatDate(item.next_review_at)} 复评</small></footer></button>;
+        return <button className={`facility-row ${selectedId === item.id ? "selected" : ""}`} key={item.id} onClick={() => { setAlertFacilityFocus(""); selectedFacilityRef.current = item.id; setSelectedId(item.id); }}><div><strong>{item.counterparty_name}</strong><span className={`facility-status ${item.status}`}>{statusLabel(item.status)}</span></div><p>{item.rating} · {item.access_strategy} · 账期 {item.payment_term_days} 天</p><div className="facility-row-signals">{signals.length ? signals.slice(0, 2).map((signal) => <span className={signal.tone} key={signal.key}>{signal.label}</span>) : <span className="healthy">当前无待办风险</span>}</div><div className="utilization-line"><i style={{ width: `${Math.min(item.utilization_rate * 100, 100)}%` }} /><span>{(item.utilization_rate * 100).toFixed(1)}%</span></div><footer><span>可用 {money.format(item.available_limit)}</span><small>{formatDate(item.next_review_at)} 复评</small></footer></button>;
       })}</div> : <div className="post-credit-empty compact"><strong>{facilities.length ? "没有符合条件的授信" : "暂无已生效授信"}</strong><p>{facilities.length ? "调整任务范围、状态或搜索条件后重试。" : "通过最终审批后会自动生成授信台账。"}</p>{facilities.length > 0 && <button onClick={() => { setQueueQuery(""); setStatusFilter(""); setQueueFilter("all"); }}>清除筛选</button>}</div>}</div>
 
-      <div className="panel facility-detail-panel">{selected ? <><div className="post-section-head"><div><span>FACILITY DETAIL</span><h2>{selected.counterparty_name}</h2></div><span className={`facility-status ${selected.status}`}>{statusLabel(selected.status)}</span></div><div className="facility-balance"><div><span>批准额度</span><strong>{money.format(selected.approved_limit)}</strong></div><div><span>已用额度</span><strong>{money.format(selected.used_limit)}</strong></div><div><span>可用额度</span><strong>{money.format(selected.available_limit)}</strong></div></div><div className="facility-meta"><span>评级 <b>{selected.rating}</b></span><span>监控频率 <b>{selected.monitoring_frequency}</b></span><span>下次复评 <b>{formatDate(selected.next_review_at)}</b></span><span>授信到期 <b>{formatDate(selected.expires_at)}</b></span>{selected.supersedes_facility_id && <span>承接自 <b>{selected.supersedes_facility_id.slice(0, 8)}</b></span>}{selected.opening_balance > 0 && <span>期初承接余额 <b>{money.format(selected.opening_balance)}</b></span>}</div>
+      <div className="panel facility-detail-panel" ref={facilityDetailRef} tabIndex={-1}>{selected ? <><div className="post-section-head"><div><span>FACILITY DETAIL</span><h2>{selected.counterparty_name}</h2></div><span className={`facility-status ${selected.status}`}>{statusLabel(selected.status)}</span></div><div className="facility-balance"><div><span>批准额度</span><strong>{money.format(selected.approved_limit)}</strong></div><div><span>已用额度</span><strong>{money.format(selected.used_limit)}</strong></div><div><span>可用额度</span><strong>{money.format(selected.available_limit)}</strong></div></div><div className="facility-meta"><span>评级 <b>{selected.rating}</b></span><span>监控频率 <b>{selected.monitoring_frequency}</b></span><span>下次复评 <b>{formatDate(selected.next_review_at)}</b></span><span>授信到期 <b>{formatDate(selected.expires_at)}</b></span>{selected.supersedes_facility_id && <span>承接自 <b>{selected.supersedes_facility_id.slice(0, 8)}</b></span>}{selected.opening_balance > 0 && <span>期初承接余额 <b>{money.format(selected.opening_balance)}</b></span>}</div>
+        <div className="facility-source-case"><div><span>来源授信审批</span><strong>{selected.case_id}</strong></div>{canViewApproval && <button type="button" onClick={() => openApprovalLink(selected.case_id)}>查看来源审批</button>}</div>
         {selectedGuide && <section className={`facility-operation-guide ${selectedGuide.tone}`}><header><div><span>NEXT BEST ACTION</span><strong>{selectedGuide.title}</strong></div><i>{selectedGuide.priority}</i></header><div><p><span>当前风险</span><strong>{selectedGuide.risk}</strong></p><p><span>责任角色</span><strong>{selectedGuide.owner}</strong></p><p><span>应该怎么做</span><strong>{selectedGuide.action}</strong></p><p><span>完成条件</span><strong>{selectedGuide.completion}</strong></p></div><footer><span>当前身份权限范围（具体动作仍受授信状态与字段门禁控制）</span><strong>{currentCapabilities.length ? currentCapabilities.join(" · ") : "仅可查看，无处置权限"}</strong></footer></section>}
         {(selected.renewal_case || canStartRenewal) && <section className="facility-renewal-panel">
           <header><div><span>FACILITY RENEWAL</span><strong>续授信与额度承接</strong></div>{selected.renewal_case && <i className={renewalTerminal ? "terminal" : "active"}>{selected.renewal_case.status}</i>}</header>
-          {selected.renewal_case && <><div className="renewal-linked-case"><div><span>最近续授信审批</span><strong>{selected.renewal_case.case_id}</strong><small>{stageName(selected.renewal_case.current_stage)} · {formatDateTime(selected.renewal_case.created_at)}</small></div><button onClick={() => void onOpenApproval(selected.renewal_case!.case_id)}>查看审批流程</button></div>{renewalSnapshot && <><div className="renewal-request-comparison"><div><span>原批准额度</span><strong>{money.format(renewalSnapshot.current_approved_limit)}</strong><i>→</i><b>{money.format(renewalSnapshot.requested_limit)}</b><small className={deltaTone(renewalSnapshot.limit_delta)}>{signedMoney(renewalSnapshot.limit_delta)}</small></div><div><span>原账期</span><strong>{renewalSnapshot.current_payment_term_days} 天</strong><i>→</i><b>{renewalSnapshot.requested_term_days} 天</b><small className={deltaTone(renewalSnapshot.term_delta_days)}>{signedDays(renewalSnapshot.term_delta_days)}</small></div><div><span>基线风险条件</span><strong>{renewalSnapshot.current_rating ?? "—"} · {renewalSnapshot.current_access_strategy ?? "—"}</strong><i>→</i><b>待重新评级</b><small>{renewalSnapshot.baseline_status === "frozen" ? "发起时冻结" : "历史台账兼容补齐"} · {renewalSnapshot.current_monitoring_frequency ?? "—"}</small></div><p>{renewalSnapshot.renewal_reason}</p></div><RenewalRiskBaselineCard baseline={renewalSnapshot.risk_baseline} /></>}</>}
+          {selected.renewal_case && <><div className="renewal-linked-case"><div><span>最近续授信审批</span><strong>{selected.renewal_case.case_id}</strong><small>{stageName(selected.renewal_case.current_stage)} · {formatDateTime(selected.renewal_case.created_at)}</small></div>{canViewApproval && <button type="button" onClick={() => openApprovalLink(selected.renewal_case!.case_id)}>查看审批流程</button>}</div>{renewalSnapshot && <><div className="renewal-request-comparison"><div><span>原批准额度</span><strong>{money.format(renewalSnapshot.current_approved_limit)}</strong><i>→</i><b>{money.format(renewalSnapshot.requested_limit)}</b><small className={deltaTone(renewalSnapshot.limit_delta)}>{signedMoney(renewalSnapshot.limit_delta)}</small></div><div><span>原账期</span><strong>{renewalSnapshot.current_payment_term_days} 天</strong><i>→</i><b>{renewalSnapshot.requested_term_days} 天</b><small className={deltaTone(renewalSnapshot.term_delta_days)}>{signedDays(renewalSnapshot.term_delta_days)}</small></div><div><span>基线风险条件</span><strong>{renewalSnapshot.current_rating ?? "—"} · {renewalSnapshot.current_access_strategy ?? "—"}</strong><i>→</i><b>待重新评级</b><small>{renewalSnapshot.baseline_status === "frozen" ? "发起时冻结" : "历史台账兼容补齐"} · {renewalSnapshot.current_monitoring_frequency ?? "—"}</small></div><p>{renewalSnapshot.renewal_reason}</p></div><RenewalRiskBaselineCard baseline={renewalSnapshot.risk_baseline} /></>}</>}
           {canStartRenewal && <><p>{renewalTerminal ? "最近一次续授信已结束，可基于最新经营与风险资料重新发起。" : "复用已核验企业主体，但更新后的业务、财务与授权资料必须重新上传并由独立风控核验。审批通过时，旧台账已用余额将原子承接到新台账。"}</p>
             {!showRenewalForm ? <button className="renewal-start" onClick={() => setShowRenewalForm(true)}>{renewalTerminal ? "重新发起续授信" : "发起续授信"}</button> : <div className="renewal-form"><div className="renewal-live-diff"><span>当前额度 <b>{money.format(selected.approved_limit)}</b></span><i>→</i><span>申请额度 <b>{money.format(renewalLimit)}</b></span><em className={deltaTone(renewalLimit - selected.approved_limit)}>{signedMoney(renewalLimit - selected.approved_limit)}</em></div><label><span>申请额度（元）</span><input type="number" min={selected.used_limit} step="0.01" value={renewalLimit} onChange={(event) => setRenewalLimit(Number(event.target.value))} /></label><label><span>申请账期（天）</span><input type="number" min="0" max="365" value={renewalTermDays} onChange={(event) => setRenewalTermDays(Number(event.target.value))} /></label><div className={`renewal-balance-gate wide ${renewalBelowBalance ? "blocked" : "pass"}`}><span>{renewalBelowBalance ? "申请被阻断" : "余额承接门禁通过"}</span><strong>当前已用余额 {money.format(selected.used_limit)}，申请额度不得低于该金额</strong></div><label className="wide"><span>续授信原因与业务依据</span><textarea value={renewalReason} maxLength={1000} onChange={(event) => setRenewalReason(event.target.value)} placeholder="说明续期原因、预计业务规模及风险变化…" /></label><div className="renewal-form-actions"><button className="secondary" onClick={() => setShowRenewalForm(false)}>取消</button><button disabled={busy === "renewal" || renewalLimit <= 0 || renewalBelowBalance || renewalTermDays < 0 || renewalTermDays > 365 || renewalReason.trim().length < 2} onClick={() => void createRenewal()}>{busy === "renewal" ? "正在创建…" : "创建续授信审批"}</button></div></div>}
           </>}
@@ -323,7 +440,7 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
         {(canTransact || canReview || canCreateRiskEvents || canControl) && <section className="facility-action-workbench">
           <header><div><span>ACTION WORKBENCH</span><h3>授信业务与风险操作</h3><p>每类操作独立分区；提交前请确认当前授信状态、业务依据和风险影响。</p></div><small>{currentCapabilities.length} 类可用操作</small></header>
           <div className="facility-actions">
-          {canTransact && <div className="facility-action-module transaction"><header><i>01</i><div><h3>额度交易</h3><p>处理额度占用与归还</p></div></header><div className="action-form-grid"><select aria-label="额度交易类型" value={transactionType} onChange={(event) => setTransactionType(event.target.value as "drawdown" | "repayment")}><option value="drawdown">额度占用</option><option value="repayment">额度归还</option></select><input aria-label="额度交易金额" type="number" min="0.01" step="0.01" value={amount} onChange={(event) => setAmount(Number(event.target.value))} placeholder="金额" /><input aria-label="业务交易号" value={transactionRef} onChange={(event) => setTransactionRef(event.target.value)} placeholder="业务交易号（留空自动生成）" /><input aria-label="额度交易原因" value={transactionReason} onChange={(event) => setTransactionReason(event.target.value)} placeholder="交易原因" /></div><button disabled={busy === "transaction" || selected.status !== "active" || amount <= 0 || transactionReason.trim().length < 2} onClick={() => void transact()}>{busy === "transaction" ? "处理中…" : "提交额度交易"}</button></div>}
+          {canTransact && <FacilityTransactionForm facility={selected} transactionType={effectiveTransactionType} amount={amount} transactionRef={transactionRef} reason={transactionReason} busy={Boolean(busy)} pendingConfirmation={Boolean(currentPending)} recoveryError={selectedId !== selected.id || draftFacilityId !== selected.id ? "正在恢复本台账的交易记录…" : transactionRecoveryError} onTypeChange={setTransactionType} onAmountChange={setAmount} onRefChange={setTransactionRef} onReasonChange={setTransactionReason} onSubmit={() => void transact()} />}
           {canReview && <div className="facility-action-module review"><header><i>02</i><div><h3>贷后复评</h3><p>更新评级与下次复评周期</p></div></header><div className="action-form-grid"><select aria-label="复评评级" value={reviewRating} onChange={(event) => setReviewRating(event.target.value)}>{["AAA", "AA", "A", "BBB", "BB", "B", "D"].map((item) => <option key={item}>{item}</option>)}</select><input aria-label="下次复评间隔天数" type="number" min="1" max="365" value={reviewDays} onChange={(event) => setReviewDays(Number(event.target.value))} /><input aria-label="复评结论" className="wide" value={reviewConclusion} onChange={(event) => setReviewConclusion(event.target.value)} placeholder="复评结论与风险变化" /></div><button disabled={busy === "review" || selected.status !== "active" || reviewConclusion.trim().length < 2} onClick={() => void review()}>{busy === "review" ? "提交中…" : "完成贷后复评"}</button></div>}
           {canCreateRiskEvents && <div className="facility-action-module risk-event"><header><i>03</i><div><h3>登记风险事件</h3><p>形成可处置的预警线索</p></div></header><div className="action-form-grid"><select aria-label="风险事件类型" value={eventType} onChange={(event) => setEventType(event.target.value)}><option value="payment_overdue">回款逾期</option><option value="litigation">诉讼风险</option><option value="business_abnormal">经营异常</option><option value="negative_public_opinion">负面舆情</option><option value="financial_deterioration">财务恶化</option><option value="ownership_change">股权变更</option><option value="other">其他风险</option></select><select aria-label="风险事件等级" value={eventSeverity} onChange={(event) => setEventSeverity(event.target.value as "warning" | "critical")}><option value="warning">一般预警</option><option value="critical">严重预警</option></select><input aria-label="风险事件来源" value={eventSource} onChange={(event) => setEventSource(event.target.value)} placeholder="事件来源" /><input aria-label="风险事件标题" value={eventTitle} onChange={(event) => setEventTitle(event.target.value)} placeholder="事件标题" /><input aria-label="风险事实与影响" className="wide" value={eventDescription} onChange={(event) => setEventDescription(event.target.value)} placeholder="风险事实与影响" /></div><button disabled={busy === "risk-event" || eventSource.trim().length < 2 || eventTitle.trim().length < 2 || eventDescription.trim().length < 2} onClick={() => void createRiskEvent()}>{busy === "risk-event" ? "登记中…" : "登记并生成预警"}</button></div>}
           {canControl && <div className="facility-action-module control"><header><i>04</i><div><h3>授信控制</h3><p>冻结、压降或关闭授信</p></div></header><div className="action-form-grid"><select aria-label="授信控制动作" value={controlAction} onChange={(event) => setControlAction(event.target.value as "freeze" | "unfreeze" | "reduce_limit" | "close")}><option value="freeze">冻结授信</option><option value="unfreeze">解除冻结</option><option value="reduce_limit">压降额度</option><option value="close">关闭授信</option></select>{controlAction === "reduce_limit" && <input aria-label="压降后目标额度" type="number" min="0" step="0.01" value={controlTarget} onChange={(event) => setControlTarget(Number(event.target.value))} placeholder="目标额度" />}<input aria-label="授信控制原因" className="wide" value={controlReason} onChange={(event) => setControlReason(event.target.value)} placeholder="控制原因与审批依据" /></div><button disabled={busy === "control" || controlReason.trim().length < 2 || (controlAction === "reduce_limit" && controlTarget <= 0)} onClick={() => void controlFacility()}>{busy === "control" ? "执行中…" : "执行授信控制"}</button></div>}
@@ -334,9 +451,25 @@ export default function PostCreditCenter({ focusCaseId, focusFacilityId, focusCo
 
     <section className="panel risk-event-panel"><div className="post-section-head"><div><span>RISK EVENT HUB</span><h2>风险事件台账</h2></div><small>{riskEvents.filter((item) => item.status === "active").length} 条活跃事件</small></div>{riskEvents.length ? <div className="risk-event-list">{riskEvents.map((item) => <article className={`${item.severity} ${item.status}`} key={item.id}><span>{eventTypeLabel(item.event_type)}</span><div><strong>{item.title}</strong><p>{item.counterparty_name} · {item.description}</p><small>{item.source} · {formatDateTime(item.occurred_at)} · {item.external_event_id}</small></div><i>{item.status === "resolved" ? "已解决" : item.severity === "critical" ? "严重" : "关注"}</i></article>)}</div> : <div className="post-credit-empty compact"><strong>暂无风险事件</strong><p>业务监控或外部数据源发现风险后，可在授信详情中登记。</p></div>}</section>
 
-    <section className="panel facility-alert-panel"><div className="post-section-head"><div><span>EARLY WARNING</span><h2>贷后风险预警</h2></div><small>{alerts.filter((item) => item.status !== "resolved").length} 条未闭环</small></div>{alerts.length ? <div className="facility-alert-list">{alerts.map((item) => <div className={`facility-alert ${item.severity} ${item.status}`} key={item.id}><span>{item.severity === "critical" ? "!!" : "!"}</span><div><strong>{item.title}</strong><p>{item.counterparty_name} · {item.message}</p><small>{formatDateTime(item.created_at)}{item.disposition_note ? ` · ${item.disposition_note}` : ""}</small></div><div className="alert-command">{canActAlerts && item.status === "open" && <button disabled={busy === item.id} onClick={() => void acknowledge(item)}>确认接收</button>}{canActAlerts && item.status !== "resolved" && item.alert_type !== "control_condition_overdue" && <button className="secondary" onClick={() => { setDispositionAlertId(item.id); setDispositionAction("monitor"); }}>处置预警</button>}{item.status !== "resolved" && item.alert_type === "control_condition_overdue" && <i>完成控制条件后自动闭环</i>}{item.status === "resolved" && <i>{alertStatus(item.status)}</i>}</div></div>)}</div> : <div className="post-credit-empty compact"><strong>暂无贷后预警</strong></div>}
+    {canAuditLinks && <SharedAlertDiagnostic alerts={alerts} />}
+
+    <section className="panel facility-alert-panel"><div className="post-section-head"><div><span>EARLY WARNING</span><h2>贷后风险预警</h2></div><small>{alerts.filter((item) => item.status !== "resolved").length} 条未闭环</small></div>{alerts.length ? <div className="facility-alert-list">{alerts.map((item) => {
+      const linked = facilities.find((facility) => facility.id === item.facility_id);
+      return <div className={`facility-alert ${item.severity} ${item.status}`} key={item.id}><span>{item.severity === "critical" ? "!!" : "!"}</span><div><strong>{item.title}</strong><p>{item.counterparty_name} · {item.message}</p><small>{formatDateTime(item.created_at)} · {alertStatus(item.status)}</small>
+        <details className="facility-alert-evidence">
+          <summary>查看预警与处置记录</summary>
+          <p>预警编号：{item.id}</p>
+          <p>关联台账：{item.facility_id}{linked ? ` · 申请 ${linked.case_id}` : ""}</p>
+          {item.acknowledged_at && <p>确认接收：{item.acknowledged_by ?? "未记录人员"} · {formatDateTime(item.acknowledged_at)}</p>}
+          {item.resolved_at && <p>闭环：{item.resolved_by ?? "未记录人员"} · {formatDateTime(item.resolved_at)} · {alertDispositionLabel(item.disposition_action)}</p>}
+          {item.disposition_note && <p>处置结论：{item.disposition_note}</p>}
+          <p>{item.alert_type === "control_condition_overdue" ? "由风控经理跟进控制条件，截止时间以关联台账的控制条件为准。" : "由运营值班或风控跟进；处置人员以实际记录为准。"}</p>
+          {canAuditLinks && <><p>下载件只记录当前预警状态和关联编号；处置结论或重开历史请查原记录。</p>
+            <button type="button" className="secondary" onClick={() => downloadFacilityAlertReference(item, linked)}>下载预警引用</button></>}
+        </details></div><div className="alert-command">{linked && <button type="button" className="secondary" onClick={() => { selectedFacilityRef.current = linked.id; setSelectedId(linked.id); setAlertFacilityFocus(linked.id); }}>查看关联台账</button>}{canActAlerts && item.status === "open" && <button disabled={busy === item.id} onClick={() => void acknowledge(item)}>确认接收</button>}{canActAlerts && item.status !== "resolved" && item.alert_type !== "control_condition_overdue" && <button className="secondary" onClick={() => { setDispositionAlertId(item.id); setDispositionAction("monitor"); }}>处置预警</button>}{item.status !== "resolved" && item.alert_type === "control_condition_overdue" && <i>完成控制条件后自动闭环</i>}{item.status === "resolved" && <i>{alertStatus(item.status)}</i>}</div></div>; })}</div> : <div className="post-credit-empty compact"><strong>暂无贷后预警</strong></div>}
       {dispositionAlert && <div className="alert-disposition-form"><header><div><span>DISPOSITION</span><strong>处置：{dispositionAlert.title}</strong></div><button onClick={() => setDispositionAlertId("")}>取消</button></header><div className="action-form-grid"><select value={dispositionAction} onChange={(event) => setDispositionAction(event.target.value as "monitor" | "freeze" | "reduce_limit" | "close")}><option value="monitor">持续监控并闭环</option>{canControl && <option value="freeze">冻结授信</option>}{canControl && <option value="reduce_limit">压降额度</option>}{canControl && <option value="close">关闭授信</option>}</select>{dispositionAction === "reduce_limit" && <input type="number" min="0" step="0.01" value={dispositionTarget} onChange={(event) => setDispositionTarget(Number(event.target.value))} placeholder="目标额度" />}<input className="wide" value={dispositionConclusion} onChange={(event) => setDispositionConclusion(event.target.value)} placeholder="核查结论、控制依据与后续安排" /></div><button disabled={busy === "disposition" || dispositionConclusion.trim().length < 2 || (dispositionAction === "reduce_limit" && dispositionTarget <= 0)} onClick={() => void disposeAlert()}>{busy === "disposition" ? "处置中…" : "提交处置结论"}</button></div>}
     </section>
+    </fieldset>
   </div>;
 }
 
@@ -352,8 +485,6 @@ function RenewalRiskBaselineCard({ baseline }: { baseline: RenewalRiskBaseline }
   </section>;
 }
 
-function Metric({ label, value, suffix, tone = "blue" }: { label: string; value: string; suffix: string; tone?: string }) { return <div className={`facility-metric ${tone}`}><span>{label}</span><strong>{value}<small>{suffix}</small></strong><i /></div>; }
-function formatWan(value: number): string { return (value / 10000).toFixed(value >= 1000000 ? 0 : 1); }
 function signedMoney(value: number): string { return `${value > 0 ? "+" : ""}${money.format(value)}`; }
 function signedDays(value: number): string { return value === 0 ? "不变" : `${value > 0 ? "+" : ""}${value} 天`; }
 function deltaTone(value: number): string { return value > 0 ? "increase" : value < 0 ? "decrease" : "unchanged"; }
@@ -361,6 +492,10 @@ function formatDate(value: string | null): string { return value ? new Intl.Date
 function formatDateTime(value: string | null): string { return value ? new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(value)) : "—"; }
 function statusLabel(status: string): string { return ({ active: "生效中", expired: "已到期", frozen: "已冻结", closed: "已关闭" } as Record<string, string>)[status] ?? status; }
 function stageName(stage: string): string { return ({ registration: "客户注册", document_upload: "上传资料", supplement: "补充资料", approval_submit: "发起审批", model_selection: "选择模型", scoring: "形成评分", credit_proposal: "额度与授信期", final_strategy: "最终策略" } as Record<string, string>)[stage] ?? stage; }
+function alertDispositionLabel(action: string | null): string {
+  return ({ monitor: "持续监控", freeze: "冻结授信", reduce_limit: "压降额度", close: "关闭授信", extension_approved: "批准延期", condition_completed: "完成控制条件", auto_resolved: "系统自动闭环" } as Record<string, string>)[action ?? ""] ?? "其他或未记录动作";
+}
+
 function alertStatus(status: string): string { return status === "resolved" ? "已闭环" : status === "acknowledged" ? "已确认" : "待处理"; }
 function eventTypeLabel(type: string): string { return ({ payment_overdue: "回款逾期", litigation: "诉讼风险", business_abnormal: "经营异常", negative_public_opinion: "负面舆情", financial_deterioration: "财务恶化", ownership_change: "股权变更", other: "其他风险" } as Record<string, string>)[type] ?? type; }
 

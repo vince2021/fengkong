@@ -508,6 +508,16 @@ def list_replay_datasets(
     return repository.list_datasets(principal.tenant_id)
 
 
+@router.get("/governance/replay-data-sources")
+def list_replay_data_sources(
+    repository: RuleCenterReplayDatasetRepository = Depends(
+        get_rule_center_replay_dataset_repository
+    ),
+    principal: Principal = Depends(require_permissions("models:view")),
+) -> list[dict]:
+    return repository.list_quality_sources(principal.tenant_id)
+
+
 @router.post("/governance/replay-datasets", status_code=status.HTTP_201_CREATED)
 def create_replay_dataset(
     body: RuleCenterReplayDatasetCreate,

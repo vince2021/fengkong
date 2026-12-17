@@ -39,6 +39,14 @@ class ExpressionSecurityError(Exception):
     """表达式含非白名单节点。"""
 
 
+class MissingExpressionFieldError(ExpressionSecurityError):
+    """A valid expression accessed an input absent from its namespace."""
+
+    def __init__(self, field_name: str):
+        self.field_name = field_name
+        super().__init__(f"未定义字段: {field_name}")
+
+
 class ExpressionSyntaxError(Exception):
     """表达式语法错误。"""
 
@@ -78,7 +86,7 @@ def _eval_node(node: ast.AST, context: dict) -> object:
             return SAFE_FUNCTIONS[node.id]
         if node.id in context:
             return context[node.id]
-        raise ExpressionSecurityError(f"未定义字段: {node.id}")
+        raise MissingExpressionFieldError(node.id)
     if isinstance(node, ast.BinOp):
         return _BIN_OPS[type(node.op)](
             _eval_node(node.left, context), _eval_node(node.right, context)
@@ -105,8 +113,8 @@ def _eval_node(node: ast.AST, context: dict) -> object:
     raise ExpressionSecurityError(f"不可求值节点: {type(node).__name__}")
 
 
-def evaluate_expression(expr: str, context: dict) -> object:
-    """解析白名单 AST 并在受限命名空间求值。"""
+def _parse_expression(expr: str) -> ast.Expression:
+    """Parse and validate once for both evaluation and static diagnostics."""
     try:
         tree = ast.parse(expr, mode="eval")
     except SyntaxError as exc:
@@ -124,4 +132,16 @@ def evaluate_expression(expr: str, context: dict) -> object:
             raise ExpressionSecurityError("禁止导入模块") from exc
         raise ExpressionSyntaxError(str(exc)) from exc
     _validate_node(tree)
+    return tree
+
+
+def expression_dependencies(expr: str) -> list[str]:
+    """Return statically referenced input names without evaluating the expression."""
+    tree = _parse_expression(expr)
+    return sorted({node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id not in SAFE_FUNCTIONS})
+
+
+def evaluate_expression(expr: str, context: dict) -> object:
+    """解析白名单 AST 并在受限命名空间求值。"""
+    tree = _parse_expression(expr)
     return _eval_node(tree, context)

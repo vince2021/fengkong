@@ -6,6 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from rating.rules import get_field_value
+from rating.screening_input_validation import ScreeningInputError, validate_screening_value
 
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -209,8 +210,18 @@ def _evaluate_indicator(counterparty: dict, indicator: dict) -> dict:
     ):
         actual = None
     data_status = "已取得"
-    if scoring["type"] == "composite_boolean":
-        values = [get_field_value(counterparty, field) for field in scoring["input_fields"]]
+    values = [get_field_value(counterparty, field) for field in scoring["input_fields"]] if scoring["type"] == "composite_boolean" else actual
+    input_error = None
+    try:
+        validate_screening_value(values, scoring["type"])
+    except ScreeningInputError as exc:
+        input_error = exc.code
+    if input_error:
+        score = float(scoring["missing_score"])
+        actual = None
+        actual_display = "待修正输入类型或数值"
+        data_status = "待补充"
+    elif scoring["type"] == "composite_boolean":
         if any(value is None for value in values):
             score = float(scoring["missing_score"])
             actual_display = "待补充联合变更字段"
@@ -256,6 +267,7 @@ def _evaluate_indicator(counterparty: dict, indicator: dict) -> dict:
         "evidence_reference": observation.get("evidence_reference") if observation else None,
         "observed_at": observation.get("observed_at") if observation else None,
         "reviewed_by_name": observation.get("reviewed_by_name") if observation else None,
+        **({"evaluation_status": "value_or_scoring_invalid", "error_code": input_error, "missing_inputs": []} if input_error else {}),
     }
 
 

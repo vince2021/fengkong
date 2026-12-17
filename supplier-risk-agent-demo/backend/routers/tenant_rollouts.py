@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import json
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -253,6 +254,7 @@ async def create_rollout_outcome_csv_import(
     source: str = Form(...),
     label_definition_id: str = Form(...),
     expected_count: int = Form(...),
+    label_evidence: str | None = Form(default=None),
     repository: TenantOutcomeRepository = Depends(get_tenant_outcome_repository),
     principal: Principal = Depends(require_permissions("models:manage")),
 ):
@@ -310,6 +312,14 @@ async def create_rollout_outcome_csv_import(
         "expected_count": expected_count,
         "outcomes": rows,
     }
+    if label_evidence not in (None, ""):
+        try:
+            parsed_label_evidence = json.loads(label_evidence)
+        except json.JSONDecodeError as exc:
+            raise _csv_error("OUTCOME_CSV_LABEL_EVIDENCE_INVALID", "CSV 标签证据元数据必须是有效 JSON", 422) from exc
+        if not isinstance(parsed_label_evidence, dict):
+            raise _csv_error("OUTCOME_CSV_LABEL_EVIDENCE_INVALID", "CSV 标签证据元数据必须是 JSON 对象", 422)
+        payload["label_evidence"] = parsed_label_evidence
     result = _run(repository.create_import, principal.tenant_id, policy_id, payload, principal)
     result["file"] = {
         "filename": file.filename or "outcomes.csv",

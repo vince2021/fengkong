@@ -1,0 +1,13 @@
+{
+  "schema_version": "deployment-identity-evidence-v1",
+  "passed": false,
+  "image_digest": "sha256:<64-lowercase-hex>",
+  "commit_sha": "<tested-commit>",
+  "migration_head": "<alembic-migration-head>",
+  "checks": {
+    "image_built": "not_run",
+    "commit_bound": "not_run",
+    "migration_head_bound": "not_run"
+  },
+  "note": "由受保护 CI 生成；不包含镜像仓库凭据、连接串或运行时 secret。"
+}

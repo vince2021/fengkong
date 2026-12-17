@@ -1,0 +1,647 @@
+{
+  "schema_version": "database-schema-gate-v1",
+  "dialect": "sqlite",
+  "read_only": true,
+  "expected_heads": [
+    "20260927_0114"
+  ],
+  "current_heads": [
+    "20260927_0114"
+  ],
+  "single_head": true,
+  "at_head": true,
+  "difference_count": 70,
+  "differences": [
+    {
+      "operation": "modify_nullable",
+      "table": "model_changes",
+      "column": "supervised_validation_evidence_json",
+      "before": "True",
+      "after": "False"
+    },
+    {
+      "operation": "add_index",
+      "table": "model_risk_review_assignments",
+      "name": "ix_model_risk_review_assignments_created_at",
+      "columns": [
+        "created_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_risk_review_delegations",
+      "name": "ix_model_risk_review_delegations_created_at",
+      "columns": [
+        "created_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_risk_review_saved_views",
+      "name": "ix_model_risk_review_saved_views_created_at",
+      "columns": [
+        "created_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "modify_type",
+      "table": "model_validation_report_issuances",
+      "column": "signature",
+      "before": "VARCHAR(64)",
+      "after": "TEXT"
+    },
+    {
+      "operation": "remove_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_issuance_evidence_binding_hash",
+      "columns": [
+        "evidence_binding_hash"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_issuance_issued_at",
+      "columns": [
+        "issued_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_issuance_issued_by",
+      "columns": [
+        "issued_by"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_issuance_package_hash",
+      "columns": [
+        "package_hash"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_issuance_report_hash",
+      "columns": [
+        "report_hash"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_issuance_revoked_at",
+      "columns": [
+        "revoked_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_issuance_revoked_by",
+      "columns": [
+        "revoked_by"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_issuance_signing_key_id",
+      "columns": [
+        "signing_key_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_issuance_supersedes",
+      "columns": [
+        "supersedes_issuance_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_issuance_tenant_id",
+      "columns": [
+        "tenant_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_evidence_binding_hash",
+      "columns": [
+        "evidence_binding_hash"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_issued_at",
+      "columns": [
+        "issued_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_issued_by",
+      "columns": [
+        "issued_by"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_model_change_id",
+      "columns": [
+        "model_change_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_package_hash",
+      "columns": [
+        "package_hash"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_report_hash",
+      "columns": [
+        "report_hash"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_revoked_at",
+      "columns": [
+        "revoked_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_revoked_by",
+      "columns": [
+        "revoked_by"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_signing_key_id",
+      "columns": [
+        "signing_key_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_supersedes_issuance_id",
+      "columns": [
+        "supersedes_issuance_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "model_validation_report_issuances",
+      "name": "ix_model_validation_report_issuances_tenant_id",
+      "columns": [
+        "tenant_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_fk",
+      "table": "notifications",
+      "name": null,
+      "columns": [
+        "case_id"
+      ],
+      "targets": [
+        "approval_cases.case_id"
+      ],
+      "ondelete": null
+    },
+    {
+      "operation": "remove_constraint",
+      "table": "rule_center_replay_dataset_snapshots",
+      "name": "uq_rule_center_replay_snapshot_content_hash",
+      "columns": [
+        "content_hash"
+      ]
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_development_runs",
+      "name": "ix_scorecard_development_runs_review_hash",
+      "columns": [
+        "review_hash"
+      ],
+      "unique": true
+    },
+    {
+      "operation": "add_index",
+      "table": "scorecard_development_runs",
+      "name": "ix_scorecard_development_runs_review_hash",
+      "columns": [
+        "review_hash"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_run_actor",
+      "columns": [
+        "actor"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_run_as_of",
+      "columns": [
+        "as_of"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_run_created_at",
+      "columns": [
+        "created_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_run_recovery_of_run_id",
+      "columns": [
+        "recovery_of_run_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_run_run_key",
+      "columns": [
+        "run_key"
+      ],
+      "unique": true
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_run_started_at",
+      "columns": [
+        "started_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_run_status",
+      "columns": [
+        "status"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_run_trigger_type",
+      "columns": [
+        "trigger_type"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_runs_actor",
+      "columns": [
+        "actor"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_runs_as_of",
+      "columns": [
+        "as_of"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_runs_created_at",
+      "columns": [
+        "created_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_runs_recovery_of_run_id",
+      "columns": [
+        "recovery_of_run_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_runs_run_key",
+      "columns": [
+        "run_key"
+      ],
+      "unique": true
+    },
+    {
+      "operation": "add_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_runs_started_at",
+      "columns": [
+        "started_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_runs_status",
+      "columns": [
+        "status"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "scorecard_monitoring_scheduler_runs",
+      "name": "ix_scorecard_monitoring_scheduler_runs_trigger_type",
+      "columns": [
+        "trigger_type"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_validation_monitoring_events",
+      "name": "ix_scorecard_validation_monitoring_event_sla_queue",
+      "columns": [
+        "status",
+        "sla_due_at",
+        "escalation_level"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "scorecard_validation_monitoring_plans",
+      "name": "ix_scorecard_validation_monitoring_plans_code",
+      "columns": [
+        "code"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "scorecard_validation_monitoring_plans",
+      "name": "ix_scorecard_validation_monitoring_plans_code",
+      "columns": [
+        "code"
+      ],
+      "unique": true
+    },
+    {
+      "operation": "remove_index",
+      "table": "supervised_validation_attachments",
+      "name": "ix_supervised_validation_attachment_scan_completed_at",
+      "columns": [
+        "scan_completed_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "supervised_validation_attachments",
+      "name": "ix_supervised_validation_attachment_scan_engine",
+      "columns": [
+        "scan_engine"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "supervised_validation_attachments",
+      "name": "ix_supervised_validation_attachment_sha256",
+      "columns": [
+        "sha256"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "supervised_validation_attachments",
+      "name": "ix_supervised_validation_attachment_tenant_id",
+      "columns": [
+        "tenant_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "supervised_validation_attachments",
+      "name": "ix_supervised_validation_attachments_model_change_id",
+      "columns": [
+        "model_change_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "supervised_validation_attachments",
+      "name": "ix_supervised_validation_attachments_scan_status",
+      "columns": [
+        "scan_status"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "supervised_validation_attachments",
+      "name": "ix_supervised_validation_attachments_sha256",
+      "columns": [
+        "sha256"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "supervised_validation_attachments",
+      "name": "ix_supervised_validation_attachments_status",
+      "columns": [
+        "status"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "supervised_validation_attachments",
+      "name": "ix_supervised_validation_attachments_tenant_id",
+      "columns": [
+        "tenant_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policy_config_hash",
+      "columns": [
+        "config_hash"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policy_created_at",
+      "columns": [
+        "created_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policy_created_by",
+      "columns": [
+        "created_by"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policy_is_active",
+      "columns": [
+        "is_active"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policy_status",
+      "columns": [
+        "status"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "remove_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policy_tenant_id",
+      "columns": [
+        "tenant_id"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policies_config_hash",
+      "columns": [
+        "config_hash"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policies_created_at",
+      "columns": [
+        "created_at"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policies_created_by",
+      "columns": [
+        "created_by"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policies_is_active",
+      "columns": [
+        "is_active"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policies_status",
+      "columns": [
+        "status"
+      ],
+      "unique": false
+    },
+    {
+      "operation": "add_index",
+      "table": "tenant_model_risk_policies",
+      "name": "ix_tenant_model_risk_policies_tenant_id",
+      "columns": [
+        "tenant_id"
+      ],
+      "unique": false
+    }
+  ],
+  "passed": false
+}

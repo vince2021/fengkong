@@ -13,7 +13,7 @@ from backend.db_models import (
     RuleDefinition,
     RuleSetDefinition,
 )
-from rating.rule_evaluator import apply_rule_actions, evaluate_rule_set
+from rating.rule_evaluator import apply_rule_actions, evaluate_rule_set_with_evidence
 
 
 _SUPPORTED_STAGE_TYPES = {
@@ -244,10 +244,14 @@ def _run_stage(
         from rating.indicator_evaluator import evaluate_indicator_pool_v2
 
         screening = evaluate_indicator_pool_v2(
-            context.get("counterparty", {}), context.get("config", {})
+            context.get("counterparty", {}), context.get("config", {}),
+            indicator_definitions=context.get("indicator_definitions"),
+            frozen_selection=context.get("indicator_selection"),
         )
         if screening is None:
             return None
+        screening["definition_source"] = "frozen_snapshot" if context.get("indicator_definitions") is not None else "active_catalog"
+        screening["snapshot_hash"] = context.get("screening_snapshot_hash")
         screening["critical_indicator_count"] = sum(
             detail.get("data_status") == "已取得"
             and float(detail.get("score", 0)) <= 1
@@ -305,7 +309,7 @@ def _run_rule_stage(stage: dict, context: dict, rule_set_loader, rule_loader) ->
     } != set(expected_codes):
         return None
 
-    triggered = evaluate_rule_set(rule_set, rules, _build_rule_context(context))
+    triggered, evaluations = evaluate_rule_set_with_evidence(rule_set, rules, _build_rule_context(context))
     adjusted = apply_rule_actions(triggered, context)
     context["current_result"] = adjusted
     return {
@@ -315,6 +319,22 @@ def _run_rule_stage(stage: dict, context: dict, rule_set_loader, rule_loader) ->
             "evaluation_strategy": rule_set.evaluation_strategy,
         },
         "triggered_rules": [_serialize_rule_hit(item) for item in triggered],
+        "evaluation_evidence": {
+            "schema_version": "rule-runtime-evaluation-v1",
+            "referenced_count": len(expected_codes),
+            "evaluated_count": sum(item["evaluation_status"] in {"evaluated", "degraded"} for item in evaluations),
+            "degraded_count": sum(item["evaluation_status"] == "degraded" for item in evaluations),
+            "triggered_count": len(triggered),
+            "skipped_disabled_count": sum(item["evaluation_status"] == "skipped_disabled" for item in evaluations),
+            "skipped_first_hit_count": sum(item["evaluation_status"] == "skipped_first_hit" for item in evaluations),
+            "skipped_invalid_strategy_count": sum(item["evaluation_status"] == "skipped_invalid_strategy" for item in evaluations),
+            "rules": [{
+                "code": item["rule"].code, "name": item["rule"].name,
+                "version": item["rule"].version,
+                "evaluation_status": item["evaluation_status"], "triggered": item["triggered"],
+                "conditions": deepcopy(item["details"]),
+            } for item in evaluations],
+        },
         "result": deepcopy(adjusted),
     }
 
@@ -335,6 +355,7 @@ def _serialize_rule_hit(item: dict) -> dict:
     return {
         "code": rule.code,
         "name": rule.name,
+        "version": rule.version,
         "priority": rule.priority,
         "condition_relation": rule.condition_relation,
         "actions": deepcopy(rule.actions_json or []),
@@ -371,50 +392,9 @@ def _run_scoring_stage(context: dict) -> dict:
 
 
 def _run_generic_scoring(counterparty: dict, config: dict) -> dict:
-    from rating.explanations import split_explanations
-    from rating.scorecard import (
-        calculate_dimension_scores,
-        calculate_total_score,
-        map_rating,
-        validate_weights,
-    )
-    from rating.strategies import apply_strategy_mapping
+    from rating.scorecard import score_generic_counterparty
 
-    is_valid, error = validate_weights(config["weights"])
-    if not is_valid:
-        return {
-            "ok": False,
-            "error": error,
-            "counterparty_id": counterparty.get("id"),
-        }
-
-    dimension_result = calculate_dimension_scores(counterparty, config)
-    dimension_scores = dimension_result["scores"]
-    total_score = calculate_total_score(dimension_scores, config["weights"])
-    rating = map_rating(total_score, config["strategy_mapping"])
-    strategy = apply_strategy_mapping(counterparty, rating, config)
-    explanations = split_explanations(dimension_result["explanations"])
-    return {
-        "ok": True,
-        "counterparty_id": counterparty["id"],
-        "counterparty_name": counterparty["name"],
-        "counterparty_type": counterparty["counterparty_type"],
-        "model_version": config["version"],
-        "total_score": total_score,
-        "rating": strategy["rating"],
-        "raw_rating": rating,
-        "risk_segment": strategy["risk_segment"],
-        "access_strategy": strategy["access_strategy"],
-        "suggested_limit": strategy["suggested_limit"],
-        "suggested_payment_term_days": strategy["payment_term_days"],
-        "monitoring_frequency": strategy["monitoring_frequency"],
-        "dimension_scores": dimension_scores,
-        "indicator_explanations": dimension_result["explanations"],
-        "strong_rule_hits": [],
-        "review_required": bool(strategy["review_required"]),
-        "main_deductions": explanations["main_deductions"],
-        "main_positive_factors": explanations["main_positive_factors"],
-    }
+    return score_generic_counterparty(counterparty, config)
 
 
 def _run_strategy_mapping_stage(context: dict) -> dict:

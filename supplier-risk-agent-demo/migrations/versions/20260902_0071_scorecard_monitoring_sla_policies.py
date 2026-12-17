@@ -124,11 +124,11 @@ def upgrade() -> None:
         sla_policy_snapshot_hash=_hash(snapshot),
     ))
     op.create_index("ix_scorecard_validation_monitoring_events_sla_policy_id", "scorecard_validation_monitoring_events", ["sla_policy_id"])
-    op.create_index("ix_scorecard_validation_monitoring_events_sla_policy_snapshot_hash", "scorecard_validation_monitoring_events", ["sla_policy_snapshot_hash"])
+    op.create_index(op.f("ix_scorecard_validation_monitoring_events_sla_policy_snapshot_hash"), "scorecard_validation_monitoring_events", ["sla_policy_snapshot_hash"])
 
 
 def downgrade() -> None:
-    op.drop_index("ix_scorecard_validation_monitoring_events_sla_policy_snapshot_hash", table_name="scorecard_validation_monitoring_events")
+    op.drop_index(op.f("ix_scorecard_validation_monitoring_events_sla_policy_snapshot_hash"), table_name="scorecard_validation_monitoring_events")
     op.drop_index("ix_scorecard_validation_monitoring_events_sla_policy_id", table_name="scorecard_validation_monitoring_events")
     with op.batch_alter_table("scorecard_validation_monitoring_events") as batch:
         batch.drop_constraint("fk_scorecard_monitoring_event_sla_policy", type_="foreignkey")

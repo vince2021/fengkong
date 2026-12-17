@@ -3,21 +3,27 @@ from __future__ import annotations
 
 import json
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from backend.database import SessionLocal
-from backend.db_models import TenantNotificationChannelRecord, TenantRecord
-from backend.notification_delivery_repository import NotificationDeliveryRepository
+from backend.db_models import TenantNotificationChannelRecord, TenantNotificationDeliveryRecord, TenantRecord
+from backend.notification_delivery_repository import NotificationDeliveryRepository, SENDABLE_STATUSES
 
 
 def run_notification_delivery_dispatch(session, tenant_id: str | None = None, limit: int = 200) -> dict:
-    statement = select(TenantRecord.id).join(
-        TenantNotificationChannelRecord,
-        TenantNotificationChannelRecord.tenant_id == TenantRecord.id,
-    ).where(
+    statement = select(TenantRecord.id).where(
         TenantRecord.status == "active",
-        TenantNotificationChannelRecord.status == "active",
-    ).distinct()
+        or_(
+            select(TenantNotificationChannelRecord.id).where(
+                TenantNotificationChannelRecord.tenant_id == TenantRecord.id,
+                TenantNotificationChannelRecord.status == "active",
+            ).exists(),
+            select(TenantNotificationDeliveryRecord.id).where(
+                TenantNotificationDeliveryRecord.tenant_id == TenantRecord.id,
+                TenantNotificationDeliveryRecord.status.in_(SENDABLE_STATUSES),
+            ).exists(),
+        ),
+    )
     if tenant_id:
         statement = statement.where(TenantRecord.id == tenant_id)
     tenant_ids = sorted(session.scalars(statement).all())

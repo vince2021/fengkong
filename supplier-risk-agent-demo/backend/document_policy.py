@@ -203,3 +203,32 @@ def _document_age_days(document: dict | None, now: datetime) -> int | None:
     if occurred_at.tzinfo is None:
         occurred_at = occurred_at.replace(tzinfo=timezone.utc)
     return max(0, (now - occurred_at.astimezone(timezone.utc)).days)
+
+
+def approval_document_diagnosis(stage: str, case_data: dict, documents: list[dict]) -> dict:
+    """Metadata preview shared by approval display and submission. No object IO or authorization."""
+    if stage not in {"document_upload", "supplement"}:
+        raise ValueError("当前环节不是资料门禁环节")
+    groups = [(name, {name}) for name in sorted(INITIAL_DOCUMENT_TYPES)]
+    if stage == "document_upload":
+        groups.append(("财务报表/业务合同/征信授权书（至少一项）", INITIAL_SUPPORTING_TYPES))
+    else:
+        requested = set(case_data.get("_workflow", {}).get("required_supplement_types", []))
+        groups = [(name, DOCUMENT_TYPE_EQUIVALENTS.get(name, {name})) for name in sorted(SUPPLEMENT_REQUIRED_TYPES | requested)]
+    missing, pending, exceptions, unmet = [], [], [], []
+    for name, alternatives in groups:
+        statuses = {item.get("review_status") for item in documents if item["document_type"] in alternatives}
+        if "verified" in statuses:
+            continue
+        unmet.append(name)
+        if "pending_review" in statuses:
+            pending.append(name)
+        elif statuses & {"rejected", "needs_supplement"}:
+            exceptions.append(name)
+        else:
+            missing.append(name)
+    # A previously verified version cannot bypass an outstanding correction.
+    if case_data.get("_workflow", {}).get("active_document_correction_ids"):
+        exceptions.append("未完成的补件任务")
+        unmet.append("未完成的补件任务")
+    return {"ready": not unmet, "missing": missing, "pending": pending, "exceptions": exceptions, "required_missing": unmet}

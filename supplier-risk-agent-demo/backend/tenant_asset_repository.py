@@ -23,7 +23,7 @@ from backend.db_models import (
     TenantAssetOverrideRecord,
     TenantEntitlementRecord,
 )
-from backend.repository import AuditRepository, content_hash
+from backend.repository import AuditRepository, content_hash, replace_asset_config
 
 if TYPE_CHECKING:
     from backend.security import Principal
@@ -324,7 +324,7 @@ class TenantAssetRepository:
                     {"tenant_id": tenant_id, "compatibility_mode": False},
                 )
             return
-        runtime_environment = "production" if os.getenv("APP_ENV", "development").lower() == "production" else "sandbox"
+        runtime_environment = "production" if os.getenv("APP_ENV", "production").strip().lower() == "production" else "sandbox"
         if runtime_environment not in active.package_snapshot_json.get("environment_scopes", []):
             raise TenantAssetError(
                 "TENANT_ENVIRONMENT_NOT_ENTITLED",
@@ -495,7 +495,7 @@ class TenantAssetRepository:
             raise TenantAssetError("TENANT_OVERRIDE_IMMUTABLE", "只有草稿或已驳回版本可以修改", 422)
         before = self._override_snapshot(record)
         config = self._validate_override_config(record.asset_type, record.asset_code, payload["config"])
-        record.config_json = config
+        replace_asset_config(record, config)
         record.config_hash = content_hash(config)
         record.status = "draft"
         record.change_reason = payload["reason"]
@@ -522,6 +522,7 @@ class TenantAssetRepository:
             raise TenantAssetError("TENANT_OVERRIDE_NOT_DRAFT", "只有草稿版本可以提交复核", 422)
         if record.created_by != principal.subject:
             raise TenantAssetError("TENANT_OVERRIDE_SUBMITTER_INVALID", "只能由草稿创建人提交复核", 403)
+        self._validate_override_config(record.asset_type, record.asset_code, record.config_json)
         before = self._override_snapshot(record)
         record.status = "pending_review"
         record.submitted_at = datetime.now(timezone.utc)
@@ -554,12 +555,11 @@ class TenantAssetRepository:
         if content_hash(record.config_json) != record.config_hash:
             raise TenantAssetError("ASSET_INTEGRITY_FAILED", "租户覆盖版本配置哈希不一致", 409)
 
+        if payload["decision"] == "approve":
+            self._validate_override_config(record.asset_type, record.asset_code, record.config_json)
+
         before = self._override_snapshot(record)
         now = datetime.now(timezone.utc)
-        record.reviewed_by = principal.subject
-        record.reviewed_by_name = principal.name
-        record.reviewed_at = now
-        record.review_comment = payload["comment"]
         if payload["decision"] == "reject":
             record.status = "rejected"
             event_type = "tenant_asset_override_rejected"
@@ -576,11 +576,19 @@ class TenantAssetRepository:
                 if active.id != record.id:
                     active.is_active = False
                     active.status = "retired"
+            # SQLAlchemy orders updates by primary key, not business lifecycle.
+            # Retire incumbents inside this same transaction before activating
+            # the successor, so the partial unique index never sees two actives.
+            self._flush_override_transition()
             record.status = "published"
             record.is_active = True
             record.published_at = now
             event_type = "tenant_asset_override_published"
-        self.session.flush()
+        record.reviewed_by = principal.subject
+        record.reviewed_by_name = principal.name
+        record.reviewed_at = now
+        record.review_comment = payload["comment"]
+        self._flush_override_transition()
         self._refresh_binding_snapshot(binding)
         self._commit(
             "tenant_asset_override",
@@ -720,6 +728,28 @@ class TenantAssetRepository:
             configured_code = copied.get("key") or copied.get("template_key")
         if configured_code is not None and TenantAssetRepository._normalize_code(asset_type, str(configured_code)) != asset_code:
             raise TenantAssetError("TENANT_OVERRIDE_IDENTITY_MISMATCH", "覆盖配置中的资产编码不能改变", 422)
+        if asset_type == "model":
+            from rating.model_weight_validation import validate_model_weights
+            from rating.model_threshold_validation import validate_model_thresholds
+            for validator in (validate_model_weights, validate_model_thresholds):
+                valid, error = validator(copied)
+                if not valid:
+                    raise TenantAssetError("TENANT_OVERRIDE_CONFIG_INVALID", error, 422)
+        if asset_type == "indicator":
+            from rating.indicator_definition_validation import validate_screening_indicator
+            validation = validate_screening_indicator(copied)
+            if not validation["valid"]:
+                raise TenantAssetError("TENANT_OVERRIDE_CONFIG_INVALID", "；".join(validation["errors"]), 422, {"validation": validation})
+        binding = copied.get("scorecard_binding") if asset_type == "model" else None
+        if binding is not None and (not isinstance(binding, dict) or
+                "config" in binding and not isinstance(binding["config"], dict)):
+            raise TenantAssetError("TENANT_OVERRIDE_CONFIG_INVALID", "评分卡绑定及其配置必须是JSON对象", 422)
+        definition = copied if asset_type == "scorecard" else binding.get("config") if isinstance(binding, dict) else None
+        if isinstance(definition, dict):
+            from rating.scorecard_validation import validate_scorecard
+            validation = validate_scorecard(definition)
+            if not validation["valid"]:
+                raise TenantAssetError("TENANT_OVERRIDE_CONFIG_INVALID", "；".join(validation["errors"]), 422, {"validation": validation})
         return copied
 
     @staticmethod
@@ -873,6 +903,13 @@ class TenantAssetRepository:
     def _check_version(current: int, expected: int, subject: str) -> None:
         if current != expected:
             raise TenantAssetError("ROW_VERSION_CONFLICT", f"{subject}版本已变化，当前版本为 {current}", 409)
+
+    def _flush_override_transition(self) -> None:
+        try:
+            self.session.flush()
+        except (StaleDataError, IntegrityError) as exc:
+            self.session.rollback()
+            raise TenantAssetError("TENANT_OVERRIDE_VERSION_CONFLICT", "覆盖活动版本发生并发冲突，请刷新后重新复核", 409) from exc
 
     @staticmethod
     def _ensure_type(asset_type: str) -> str:

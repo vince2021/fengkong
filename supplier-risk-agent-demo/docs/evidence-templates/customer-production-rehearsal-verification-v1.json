@@ -1,0 +1,36 @@
+{
+  "report_version": "customer-production-rehearsal-verification-v1",
+  "target": "production",
+  "release_batch_id": "<release-batch-id>",
+  "trusted_signature_required": true,
+  "trusted_directory_id": "<trusted-directory-id>",
+  "trusted_directory_hash": "<trusted-directory-sha256>",
+  "generated_at": "<ISO-8601-with-timezone>",
+  "status": "blocked",
+  "tenant_count": 2,
+  "tenants": [
+    {
+      "tenant_id": "<tenant-a>",
+      "status": "blocked",
+      "required_checks": ["backup_restore", "database", "oidc", "workspace_smoke"],
+      "attempt_count": 0,
+      "latest_execution_id": "",
+      "chain_hash": "<tenant-a-chain-sha256>",
+      "scope_hash": "<tenant-a-scope-sha256>",
+      "signatures_verified": false
+    },
+    {
+      "tenant_id": "<tenant-b>",
+      "status": "blocked",
+      "required_checks": ["backup_restore", "database", "oidc", "workspace_smoke"],
+      "attempt_count": 0,
+      "latest_execution_id": "",
+      "chain_hash": "<tenant-b-chain-sha256>",
+      "scope_hash": "<tenant-b-scope-sha256>",
+      "signatures_verified": false
+    }
+  ],
+  "failures": ["模板不是客户执行证据；必须由 verify_customer_rehearsal 生成真实报告"],
+  "note": "只保留双租户 chain 的 hash-only 摘要，不包含客户原始 payload。",
+  "report_hash": "<sha256-of-canonical-report-without-report_hash>"
+}

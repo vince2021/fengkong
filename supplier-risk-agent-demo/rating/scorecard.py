@@ -7,13 +7,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from rating.explanations import make_deduction, split_explanations
 from rating.models import TAX_CREDIT_SCORES, VALID_REGISTRATION_STATUSES
 from rating.strategies import apply_strategy_mapping, get_mapping_for_score
-
-
-def validate_weights(weights: dict) -> tuple[bool, str]:
-    total = sum(float(value) for value in weights.values())
-    if abs(total - 1.0) > 0.0001:
-        return False, f"权重合计必须等于 100%，当前为 {total:.2%}"
-    return True, ""
+from rating.generic_input_validation import generic_input_failure
+from rating.model_weight_validation import model_weight_failure, validate_weights
+from rating.model_threshold_validation import model_threshold_failure
 
 
 def calculate_dimension_scores(counterparty: dict, config: dict) -> dict:
@@ -47,7 +43,55 @@ def map_rating(total_score: float, strategy_mapping: list[dict]) -> str:
     return get_mapping_for_score(total_score, strategy_mapping)["rating"]
 
 
+def score_generic_counterparty(counterparty: dict, config: dict) -> dict:
+    """Compute generic scoring and its base strategy, without rules or screening.
+
+    Native rating and the pipeline scoring stage use this same calculation.
+    Their respective downstream rule and screening policies remain separate.
+    """
+    is_valid, error = validate_weights(config.get("weights"))
+    if not is_valid:
+        return {"ok": False, "error_code": "MODEL_WEIGHTS_INVALID", "error": error, "counterparty_id": counterparty.get("id")}
+
+    invalid = model_threshold_failure(counterparty, config, generic_scoring=True, check_rule_references=False)
+    if invalid:
+        return invalid
+    invalid = generic_input_failure(counterparty)
+    if invalid:
+        return invalid
+    dimension_result = calculate_dimension_scores(counterparty, config)
+    dimension_scores = dimension_result["scores"]
+    total_score = calculate_total_score(dimension_scores, config["weights"])
+    rating = map_rating(total_score, config["strategy_mapping"])
+    strategy = apply_strategy_mapping(counterparty, rating, config)
+    explanations = split_explanations(dimension_result["explanations"])
+    return {
+        "ok": True,
+        "counterparty_id": counterparty["id"],
+        "counterparty_name": counterparty["name"],
+        "counterparty_type": counterparty["counterparty_type"],
+        "model_version": config["version"],
+        "total_score": total_score,
+        "rating": strategy["rating"],
+        "raw_rating": rating,
+        "risk_segment": strategy["risk_segment"],
+        "access_strategy": strategy["access_strategy"],
+        "suggested_limit": strategy["suggested_limit"],
+        "suggested_payment_term_days": strategy["payment_term_days"],
+        "monitoring_frequency": strategy["monitoring_frequency"],
+        "dimension_scores": dimension_scores,
+        "indicator_explanations": dimension_result["explanations"],
+        "strong_rule_hits": [],
+        "review_required": bool(strategy["review_required"]),
+        "main_deductions": explanations["main_deductions"],
+        "main_positive_factors": explanations["main_positive_factors"],
+    }
+
+
 def rate_counterparty(counterparty: dict, config: dict) -> dict:
+    invalid = model_weight_failure(counterparty, config) or model_threshold_failure(counterparty, config)
+    if invalid:
+        return invalid
     pipeline_code = str(config.get("decision_pipeline_code") or "").strip()
     if pipeline_code:
         from rating.decision_pipeline import run_decision_pipeline
@@ -89,43 +133,25 @@ def rate_counterparty(counterparty: dict, config: dict) -> dict:
 
         return apply_risk_screening_policy(counterparty, config, result)
 
-    is_valid, error = validate_weights(config["weights"])
-    if not is_valid:
-        return {"ok": False, "error": error, "counterparty_id": counterparty["id"]}
-
-    dimension_result = calculate_dimension_scores(counterparty, config)
-    dimension_scores = dimension_result["scores"]
-    total_score = calculate_total_score(dimension_scores, config["weights"])
-    rating = map_rating(total_score, config["strategy_mapping"])
+    result = score_generic_counterparty(counterparty, config)
+    if not result.get("ok"):
+        return result
 
     from rating.rules import apply_rule_actions, evaluate_strong_rules
 
-    base_strategy = apply_strategy_mapping(counterparty, rating, config)
+    base_strategy = apply_strategy_mapping(counterparty, result["raw_rating"], config)
     strong_rule_hits = evaluate_strong_rules(counterparty, config)
     final_strategy = apply_rule_actions(base_strategy, strong_rule_hits, counterparty)
-    explanation_summary = split_explanations(dimension_result["explanations"])
-
-    result = {
-        "ok": True,
-        "counterparty_id": counterparty["id"],
-        "counterparty_name": counterparty["name"],
-        "counterparty_type": counterparty["counterparty_type"],
-        "model_version": config["version"],
-        "total_score": total_score,
+    result.update({
         "rating": final_strategy["rating"],
-        "raw_rating": rating,
         "risk_segment": final_strategy["risk_segment"],
         "access_strategy": final_strategy["access_strategy"],
         "suggested_limit": final_strategy["suggested_limit"],
         "suggested_payment_term_days": final_strategy["payment_term_days"],
         "monitoring_frequency": final_strategy["monitoring_frequency"],
-        "dimension_scores": dimension_scores,
-        "indicator_explanations": dimension_result["explanations"],
         "strong_rule_hits": strong_rule_hits,
         "review_required": final_strategy["review_required"] or bool(strong_rule_hits),
-        "main_deductions": explanation_summary["main_deductions"],
-        "main_positive_factors": explanation_summary["main_positive_factors"],
-    }
+    })
 
     from rating.risk_screening_policy import apply_risk_screening_policy
 
@@ -141,6 +167,7 @@ def _decorate_pipeline_result(result: dict, context: dict) -> dict:
     risk_hits = []
     risk_before = None
     risk_after = None
+    risk_stages = []
     previous_result = None
     for stage in trace.get("stages", []):
         output = stage.get("output") or {}
@@ -152,11 +179,20 @@ def _decorate_pipeline_result(result: dict, context: dict) -> dict:
             )
         elif stage.get("stage_type") == "risk_screening":
             risk_hits.extend(
-                _risk_policy_hit(hit)
+                _risk_policy_hit(hit, stage)
                 for hit in output.get("triggered_rules", [])
             )
-            risk_before = _strategy_snapshot(previous_result or {})
+            stage_before = _strategy_snapshot(previous_result or {})
+            if risk_before is None:
+                risk_before = stage_before
             risk_after = _strategy_snapshot(stage_result or {})
+            risk_stages.append({
+                "stage_index": stage.get("index"),
+                "rule_set": deepcopy(output.get("rule_set") or {}),
+                "before": stage_before,
+                "after": deepcopy(risk_after),
+                "changed": stage_before != risk_after,
+            })
         if isinstance(stage_result, dict):
             previous_result = stage_result
 
@@ -165,8 +201,12 @@ def _decorate_pipeline_result(result: dict, context: dict) -> dict:
     if isinstance(screening, dict):
         decorated["enterprise_risk_screening"] = screening
         decorated["risk_screening_policy"] = {
+            "schema_version": "risk-screening-runtime-result-v1",
+            "execution_source": "decision_pipeline",
+            "pipeline_code": trace.get("pipeline_code"),
+            "pipeline_version": trace.get("pipeline_version"),
             "enabled": True,
-            "aggregation": "most_restrictive",
+            "aggregation": "pipeline_stage_policies",
             "metrics": {
                 key: screening.get(key)
                 for key in (
@@ -180,6 +220,8 @@ def _decorate_pipeline_result(result: dict, context: dict) -> dict:
             "before": risk_before or {},
             "after": risk_after or {},
             "changed": bool(risk_before != risk_after),
+            "stage_effects": risk_stages,
+            "formula": "按本次固定管线的筛查规则动作执行；各阶段在当前结论上收紧，最终结论还可能受后续映射及准入阶段影响",
         }
     return decorated
 
@@ -199,7 +241,7 @@ def _legacy_rule_hit(hit: dict) -> dict:
     }
 
 
-def _risk_policy_hit(hit: dict) -> dict:
+def _risk_policy_hit(hit: dict, stage: dict) -> dict:
     conditions = hit.get("conditions") or []
     condition = conditions[0] if conditions else {}
     return {
@@ -208,6 +250,12 @@ def _risk_policy_hit(hit: dict) -> dict:
         "expression": condition.get("expression", ""),
         "actual": condition.get("actual_value"),
         "action": _action_mapping(hit.get("actions") or []),
+        "actions": deepcopy(hit.get("actions") or []),
+        "action_schema": "rule-actions-v1",
+        "rule_version": hit.get("version"),
+        "stage_index": stage.get("index"),
+        "rule_set": deepcopy((stage.get("output") or {}).get("rule_set") or {}),
+        "conditions": deepcopy(conditions),
     }
 
 
@@ -223,6 +271,7 @@ def _strategy_snapshot(result: dict) -> dict:
     return {
         key: deepcopy(result.get(key))
         for key in (
+            "total_score",
             "rating",
             "risk_segment",
             "access_strategy",

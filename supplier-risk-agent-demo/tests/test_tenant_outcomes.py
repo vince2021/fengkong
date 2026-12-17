@@ -173,6 +173,102 @@ class TenantOutcomeTest(unittest.TestCase):
         })
         self.assertEqual(cross_tenant.status_code, 404)
 
+    def test_label_provenance_is_frozen_and_customer_required_gate_is_explicit(self) -> None:
+        route_id = self._route("cp-provenance", "champion", 82)
+        base = {
+            "source": "贷后核心系统", "external_label_id": "LABEL-PROVENANCE", "routing_decision_id": route_id,
+            "counterparty_id": "cp-provenance", "label_definition_id": self.definition_id,
+            "observed_event": False, "observation_end": (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(),
+            "loss_amount": 0, "exposure_amount": 1000, "evidence_reference": "s3://outcomes/provenance.json",
+        }
+        invalid = {**base, "label_evidence": {
+            "provenance": "customer_confirmed", "source_reference": "customer://outcomes/2026Q2",
+            "generated_at": "2026-06-20", "event_definition_reference": "label-definition://90d",
+        }}
+        rejected = self.client.post(f"/api/v1/model-governance/rollouts/{self.policy_id}/outcomes", json=invalid)
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+        valid = {**base, "label_evidence": {
+            "provenance": "customer_system", "source_reference": "customer://outcomes/2026Q2",
+            "generated_at": "2026-06-20", "event_definition_reference": "label-definition://90d",
+        }}
+        created = self.client.post(f"/api/v1/model-governance/rollouts/{self.policy_id}/outcomes", json=valid)
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()["label_evidence"]["provenance"], "customer_system")
+        with database.SessionLocal() as session:
+            label = session.get(TenantOutcomeLabelRecord, created.json()["id"])
+            self.assertEqual(label.canonical_evidence_json["label_evidence"]["event_definition_reference"], "label-definition://90d")
+            label_id = label.id
+            policy = session.get(TenantRolloutPolicyRecord, self.policy_id)
+            policy.thresholds_json = {**policy.thresholds_json, "require_customer_label_evidence": True}
+            session.commit()
+            run = TenantOutcomeRepository(session).create_monitoring_run(TENANT_ID, self.policy_id, {
+                "run_key": "customer-label-gate", "model_key": policy.champion_model_key,
+                "model_version": policy.champion_model_version, "observed_from": datetime.now(timezone.utc) - timedelta(days=30),
+                "observed_to": datetime.now(timezone.utc) - timedelta(minutes=1), "dataset_id": "customer-label-gate",
+                "evidence_level": "supervised", "status": "completed", "governance_status": "published",
+                "label_watermark": {"label_ids": [label_id]}, "monitoring": {
+                    "auc": 0.8, "ks": 0.3, "coverage": {"mature_verified_count": 1, "event_count": 0, "non_event_count": 1},
+                    "label_evidence": {"customer_verified_count": 0, "missing_count": 1, "provenance_counts": {"missing": 1}, "all_customer_verified": False},
+                },
+            }, principal("monitoring-maker", "model_admin"))
+            gate = TenantOutcomeRepository(session).monitoring_gate(TENANT_ID, self.policy_id, run["id"])
+            self.assertEqual(gate["status"], "at_risk")
+            self.assertTrue(any("客户标签证据" in reason for reason in gate["reasons"]))
+
+    def test_correction_preserves_explicit_label_provenance(self) -> None:
+        route_id = self._route("cp-correction-evidence", "champion", 82)
+        created = self.client.post(f"/api/v1/model-governance/rollouts/{self.policy_id}/outcomes", json={
+            "source": "贷后核心系统", "external_label_id": "LABEL-CORRECTION-EVIDENCE",
+            "routing_decision_id": route_id, "counterparty_id": "cp-correction-evidence",
+            "label_definition_id": self.definition_id, "observed_event": False,
+            "observation_end": (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(),
+            "loss_amount": 0, "exposure_amount": 1000,
+            "evidence_reference": "s3://outcomes/correction-evidence.json",
+            "label_evidence": {
+                "provenance": "customer_system", "source_reference": "customer://q2-outcomes",
+                "generated_at": "2026-06-20", "event_definition_reference": "label-definition://90d",
+            },
+        })
+        self.assertEqual(created.status_code, 201, created.text)
+        self._as(principal("label-maker", "model_admin"))
+        corrected = self.client.post(f"/api/v1/model-governance/rollouts/{self.policy_id}/outcomes/{created.json()['id']}/correct", json={
+            "expected_row_version": created.json()["row_version"],
+            "external_label_id": "LABEL-CORRECTION-EVIDENCE-V2", "observed_event": True,
+            "observation_end": (datetime.now(timezone.utc) - timedelta(days=20)).isoformat(),
+            "loss_amount": 100, "exposure_amount": 1000,
+            "evidence_reference": "s3://outcomes/correction-evidence-v2.json",
+            "label_evidence": {
+                "provenance": "customer_confirmed", "source_reference": "customer://q2-outcomes-confirmed",
+                "generated_at": "2026-06-21", "event_definition_reference": "label-definition://90d",
+                "confirmed_at": "2026-06-22", "confirmed_by": "客户数据负责人",
+            },
+            "reason": "客户复核后修正结果事件并保留替代版本链",
+        })
+        self.assertEqual(corrected.status_code, 201, corrected.text)
+        self.assertEqual(corrected.json()["label_evidence"]["provenance"], "customer_confirmed")
+        self.assertEqual(corrected.json()["label_evidence"]["confirmed_by"], "客户数据负责人")
+
+    def test_csv_import_applies_batch_label_provenance(self) -> None:
+        route_id = self._route("cp-csv-evidence", "challenger", 76)
+        csv_body = "external_label_id,routing_decision_id,counterparty_id,observed_event,observation_end,loss_amount,exposure_amount,evidence_reference\nCSV-EVIDENCE-1,%s,cp-csv-evidence,false,%s,0,1000,s3://outcomes/csv-evidence.json\n" % (
+            route_id, (datetime.now(timezone.utc) - timedelta(days=30)).isoformat(),
+        )
+        response = self.client.post(
+            f"/api/v1/model-governance/rollouts/{self.policy_id}/outcome-imports/csv",
+            data={
+                "import_key": "CSV-EVIDENCE-IMPORT", "source": "贷后核心系统",
+                "label_definition_id": self.definition_id, "expected_count": "1",
+                "label_evidence": '{"provenance":"customer_system","source_reference":"customer://csv-q2","generated_at":"2026-06-20","event_definition_reference":"label-definition://90d"}',
+            },
+            files={"file": ("outcomes.csv", csv_body.encode("utf-8"), "text/csv")},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()["created_count"], 1)
+        labels = self.client.get(f"/api/v1/model-governance/rollouts/{self.policy_id}/outcomes")
+        self.assertEqual(labels.status_code, 200, labels.text)
+        label = next(item for item in labels.json() if item["external_label_id"] == "CSV-EVIDENCE-1")
+        self.assertEqual(label["label_evidence"]["provenance"], "customer_system")
+
     def test_normalization_audit_is_read_only_and_classifies_legacy_labels(self) -> None:
         route_id = self._route("cp-audit", "champion", 82)
         created = self._create(route_id, "cp-audit", False, external_id="LABEL-AUDIT").json()

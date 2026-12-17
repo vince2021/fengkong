@@ -1,0 +1,1278 @@
+name: Platform Quality
+
+on:
+  push:
+    paths:
+      - 'supplier-risk-agent-demo/**'
+      - '.github/workflows/platform-quality.yml'
+      - '.github/workflows/customer-evidence.yml'
+      - '.github/workflows/customer-final-delivery.yml'
+      - '.github/workflows/customer-release-resume.yml'
+  pull_request:
+    paths:
+      - 'supplier-risk-agent-demo/**'
+      - '.github/workflows/platform-quality.yml'
+      - '.github/workflows/customer-evidence.yml'
+      - '.github/workflows/customer-final-delivery.yml'
+      - '.github/workflows/customer-release-resume.yml'
+  workflow_dispatch:
+    inputs:
+      enforce_release_gate:
+        description: '执行试点/生产发布门禁；未勾选时只生成 readiness 报告'
+        required: true
+        default: false
+        type: boolean
+      release_target:
+        description: '发布目标'
+        required: true
+        default: pilot
+        type: choice
+        options:
+          - pilot
+          - production
+      trusted_signing_directory:
+        description: '可选受信 evidence signing 公钥目录路径（相对仓库根目录）'
+        required: false
+        default: ''
+        type: string
+      trusted_directory_hash:
+        description: '可选受信公钥目录 SHA-256 独立锚点'
+        required: false
+        default: ''
+        type: string
+      release_tenant_id:
+        description: '可选发布租户 ID，用于校验事件日志租户边界'
+        required: false
+        default: ''
+        type: string
+      run_customer_preflight:
+        description: '在发布门禁前执行客户环境只读 preflight'
+        required: true
+        default: false
+        type: boolean
+      preflight_probe_database:
+        description: 'preflight 执行 PostgreSQL SELECT 1 探针'
+        required: true
+        default: false
+        type: boolean
+      require_bundle_verification:
+        description: '要求 readiness、preflight、intake、信任目录和复核回执属于同一发布 bundle'
+        required: true
+        default: false
+        type: boolean
+      require_archive_manifest:
+        description: '要求生成并校验 hash-only 发布归档索引'
+        required: true
+        default: false
+        type: boolean
+      release_options:
+        description: '高级发布选项 JSON（布尔值/相对路径，见 release-workflow-options-v1.json）'
+        required: false
+        default: '{}'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  EVIDENCE_ED25519_PRIVATE_KEY: ${{ secrets.EVIDENCE_ED25519_PRIVATE_KEY }}
+  EVIDENCE_SIGNING_KEY_ID: ${{ vars.EVIDENCE_SIGNING_KEY_ID }}
+  RELEASE_WORKFLOW_OPTIONS: ${{ inputs.release_options || '{}' }}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-context:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      customer_artifact_request: ${{ steps.context.outputs.customer_artifact_request }}
+      release_batch_id: ${{ steps.context.outputs.release_batch_id }}
+      release_evidence_max_age_hours: ${{ steps.context.outputs.release_evidence_max_age_hours }}
+      trusted_workflow_id: ${{ steps.context.outputs.trusted_workflow_id }}
+      adapter_config_expectations: ${{ steps.context.outputs.adapter_config_expectations }}
+      resolved_evidence_source: ${{ steps.context.outputs.resolved_evidence_source }}
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Freeze Release Batch And Candidate Request
+        id: context
+        env:
+          LEGACY_CUSTOMER_ARTIFACT_REQUEST: ${{ vars.CUSTOMER_EVIDENCE_ARTIFACT_REQUEST }}
+          CUSTOMER_TRUSTED_WORKFLOW_ID: ${{ vars.CUSTOMER_EVIDENCE_WORKFLOW_ID }}
+          PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS: ${{ vars.PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS }}
+          CUSTOMER_EXPECTED_OIDC_CONFIG_SHA256: ${{ vars.CUSTOMER_EXPECTED_OIDC_CONFIG_SHA256 }}
+          CUSTOMER_EXPECTED_BACKUP_CONFIG_SHA256: ${{ vars.CUSTOMER_EXPECTED_BACKUP_CONFIG_SHA256 }}
+        run: python -m scripts.release_workflow_context
+
+  python-runtime-matrix:
+    name: Python ${{ matrix.python-version }} runtime contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.14']
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo
+    env:
+      APP_ENV: development
+      AUTH_MODE: dev
+      AUTO_CREATE_SCHEMA: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            supplier-risk-agent-demo/requirements.txt
+            supplier-risk-agent-demo/requirements-dev.txt
+      - name: Install Test Dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Verify Python Dependency Health
+        run: python -m pip check
+      - name: Compile Runtime Modules
+        run: python -m compileall -q backend rating rules scripts migrations services
+      - name: Evidence And Release Contract Tests
+        run: >-
+          env -u DATABASE_URL python -m pytest -q
+          tests/test_pilot_readiness.py
+          tests/test_customer_evidence_ci.py
+          tests/test_customer_pilot_preflight.py
+          tests/test_pilot_release_gate.py
+          tests/test_evidence_templates_contract.py
+
+  backend-and-schema:
+    needs: [release-context]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo
+    env:
+      RELEASE_BATCH_ID: ${{ needs.release-context.outputs.release_batch_id }}
+      APP_ENV: development
+      AUTH_MODE: dev
+      AUTO_CREATE_SCHEMA: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            supplier-risk-agent-demo/requirements.txt
+            supplier-risk-agent-demo/requirements-dev.txt
+      - name: Install Test Dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Verify Python Dependency Health
+        run: python -m pip check
+      - name: Backend Regression
+        run: env -u DATABASE_URL python -m pytest tests -q
+      - name: Fresh Database Migration
+        env:
+          DATABASE_URL: sqlite:///ci-schema.db
+        run: python -m alembic upgrade head
+      - name: Alembic Schema Check
+        env:
+          DATABASE_URL: sqlite:///ci-schema.db
+        run: python -m alembic check
+      - name: JSON Schema Gate
+        if: always()
+        env:
+          DATABASE_URL: sqlite:///ci-schema.db
+        run: python -m scripts.check_schema > schema-report.json
+      - name: Envelope SQLite Schema Evidence
+        if: always()
+        env:
+          EVIDENCE_TENANT_ID: ${{ inputs.release_tenant_id }}
+        run: >-
+          if [ -f schema-report.json ]; then
+          python -m scripts.evidence_envelope --input schema-report.json --output schema-report.json --source github-actions;
+          fi
+      - name: Upload Schema Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sqlite-schema-report
+          path: supplier-risk-agent-demo/schema-report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: supplier-risk-agent-demo/frontend/package-lock.json
+      - name: Install Locked Dependencies
+        run: npm ci
+      - name: Audit Production Dependencies
+        run: npm audit --omit=dev --audit-level=high
+      - name: Type Check
+        run: npm run typecheck
+      - name: Frontend Unit Tests
+        run: npm test
+      - name: Production Build
+        run: npm run build
+
+  container-build:
+    needs: [release-context]
+    env:
+      RELEASE_BATCH_ID: ${{ needs.release-context.outputs.release_batch_id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: supplier-risk-agent-demo/requirements.txt
+      - name: Install Runtime Dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Validate Compose Topology
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          digest=$(printf '%064d' 0)
+          PILOT_DUAL_SOURCE_EVIDENCE_DIR="$RUNNER_TEMP" \
+            PILOT_RELEASE_TRUST_DIRECTORY_HASH="$digest" \
+            PILOT_FINAL_ACCEPTANCE_TRUST_DIRECTORY_HASH="$digest" \
+            PILOT_FINAL_DELIVERY_SUMMARY_SHA256="$digest" \
+            docker compose -f compose.yaml -f deploy/compose.dual-source-evidence.yaml config --quiet
+      - name: Build API Image
+        run: docker build --file deploy/Dockerfile.api --tag risk-platform-api:ci .
+      - name: Build Frontend Image
+        run: >-
+          docker build
+          --file deploy/Dockerfile.frontend
+          --tag risk-platform-frontend:ci
+          --build-arg VITE_AUTH_MODE=oidc
+          --build-arg VITE_OIDC_AUTHORITY=https://identity.example.com/realms/risk-platform
+          --build-arg VITE_OIDC_CLIENT_ID=risk-platform-web
+          --build-arg VITE_OIDC_SCOPE="openid profile"
+          .
+      - name: Build Deployment Identity Evidence
+        env:
+          EVIDENCE_TENANT_ID: ${{ inputs.release_tenant_id }}
+        run: |
+          image_digest="$(docker image inspect --format '{{.Id}}' risk-platform-api:ci)"
+          migration_head="$(python -c 'from alembic.config import Config; from alembic.script import ScriptDirectory; c=Config("alembic.ini"); c.set_main_option("script_location", "migrations"); heads=ScriptDirectory.from_config(c).get_heads(); assert len(heads) == 1; print(heads[0])')"
+          IMAGE_DIGEST="$image_digest" MIGRATION_HEAD="$migration_head" python -c 'import json, os; payload={"schema_version":"deployment-identity-evidence-v1","passed":True,"image_digest":os.environ["IMAGE_DIGEST"],"commit_sha":os.environ["GITHUB_SHA"],"migration_head":os.environ["MIGRATION_HEAD"],"checks":{"image_built":"passed","commit_bound":"passed","migration_head_bound":"passed"}}; json.dump(payload, open("deployment-identity-payload.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2); open("deployment-identity-payload.json", "a", encoding="utf-8").write("\\n")'
+          python -m scripts.evidence_envelope --input deployment-identity-payload.json --output deployment-identity.json --source github-actions --commit-sha "$GITHUB_SHA"
+          python -m scripts.verify_release_artifact_safety --artifact deployment=deployment-identity.json --strict
+      - name: Compose Smoke Check
+        env:
+          EVIDENCE_TENANT_ID: ${{ inputs.release_tenant_id }}
+        run: |
+          cp .env.example .env
+          trap 'docker compose down --volumes --remove-orphans' EXIT
+          docker compose up --build -d
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8080/healthz >/dev/null; then break; fi
+            sleep 2
+          done
+          curl --fail --silent http://127.0.0.1:8080/healthz
+          curl --fail --silent http://127.0.0.1:8080/api/v1/health/readiness > container-readiness-payload.json
+          python -m scripts.evidence_envelope --input container-readiness-payload.json --output container-readiness.json --source github-actions
+          docker compose ps
+      - name: Upload Container Readiness Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-readiness-report
+          path: supplier-risk-agent-demo/container-readiness.json
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Upload Deployment Identity Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-identity-report
+          path: supplier-risk-agent-demo/deployment-identity.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  postgres-schema:
+    needs: [release-context]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo
+    services:
+      postgres:
+        # Match the PostgreSQL major version used by compose.yaml.
+        image: postgres:17
+        env:
+          POSTGRES_USER: platform
+          POSTGRES_PASSWORD: platform-ci-only
+          POSTGRES_DB: platform_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U platform -d platform_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      RELEASE_BATCH_ID: ${{ needs.release-context.outputs.release_batch_id }}
+      APP_ENV: development
+      AUTH_MODE: dev
+      AUTO_CREATE_SCHEMA: 'false'
+      DATABASE_URL: postgresql+psycopg://platform:platform-ci-only@127.0.0.1:5432/platform_ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            supplier-risk-agent-demo/requirements.txt
+            supplier-risk-agent-demo/requirements-dev.txt
+      - name: Install Test Dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: PostgreSQL Migration
+        run: python -m alembic upgrade head
+      - name: Allocate Empty PostgreSQL Restore Target
+        env:
+          POSTGRES_TEST_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_TEST_CONTAINER" createdb -U platform platform_restore_ci
+          docker exec "$POSTGRES_TEST_CONTAINER" createdb -U platform platform_migration_ci
+      - name: PostgreSQL Business Regression
+        env:
+          RUN_POSTGRES_TESTS: '1'
+          POSTGRES_TEST_CONTAINER: ${{ job.services.postgres.id }}
+          POSTGRES_RESTORE_DATABASE_URL: postgresql+psycopg://platform:platform-ci-only@127.0.0.1:5432/platform_restore_ci
+          POSTGRES_MIGRATION_DATABASE_URL: postgresql+psycopg://platform:platform-ci-only@127.0.0.1:5432/platform_migration_ci
+        run: |
+          python -m scripts.postgres_business_evidence --output postgres-business-payload.json
+      - name: Envelope PostgreSQL Business Evidence
+        if: always()
+        env:
+          EVIDENCE_TENANT_ID: ${{ inputs.release_tenant_id }}
+        run: >-
+          if [ -f postgres-business-payload.json ]; then
+          python -m scripts.evidence_envelope --input postgres-business-payload.json --output postgres-business-regression.json --source github-actions;
+          fi
+      - name: Upload PostgreSQL Business Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-business-regression
+          path: supplier-risk-agent-demo/postgres-business-regression.json
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: PostgreSQL Alembic Check
+        run: python -m alembic check
+      - name: PostgreSQL Read-only Schema Gate
+        run: python -m scripts.check_schema > postgres-schema-report.json
+      - name: Envelope PostgreSQL Schema Evidence
+        if: always()
+        env:
+          EVIDENCE_TENANT_ID: ${{ inputs.release_tenant_id }}
+        run: >-
+          if [ -f postgres-schema-report.json ]; then
+          python -m scripts.evidence_envelope --input postgres-schema-report.json --output postgres-schema-report.json --source github-actions;
+          fi
+      - name: Upload PostgreSQL Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-schema-report
+          path: supplier-risk-agent-demo/postgres-schema-report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  pilot-readiness:
+    if: ${{ !cancelled() && needs.release-context.result == 'success' }}
+    needs: [release-context, backend-and-schema, frontend, postgres-schema, container-build]
+    env:
+      RELEASE_BATCH_ID: ${{ needs.release-context.outputs.release_batch_id }}
+      PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS: ${{ needs.release-context.outputs.release_evidence_max_age_hours }}
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      resolved_evidence_source: ${{ needs.release-context.outputs.resolved_evidence_source }}
+      release_batch_id: ${{ needs.release-context.outputs.release_batch_id }}
+      release_evidence_max_age_hours: ${{ needs.release-context.outputs.release_evidence_max_age_hours }}
+      customer_artifact_request: ${{ steps.customer_artifact.outputs.artifact_request }}
+      customer_artifact_workflow_id: ${{ steps.customer_artifact.outputs.trusted_workflow_id }}
+      customer_adapter_config_expectations: ${{ steps.customer_artifact.outputs.adapter_config_expectations }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: supplier-risk-agent-demo/requirements.txt
+      - name: Install Runtime Dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Validate Release Workflow Options
+        id: release_options
+        env:
+          RESOLVED_EVIDENCE_SOURCE: ${{ needs.release-context.outputs.resolved_evidence_source }}
+          FROZEN_ADAPTER_CONFIG_EXPECTATIONS: ${{ needs.release-context.outputs.adapter_config_expectations }}
+          FROZEN_REQUEST: ${{ needs.release-context.outputs.customer_artifact_request }}
+          FROZEN_WORKFLOW: ${{ needs.release-context.outputs.trusted_workflow_id }}
+        run: |
+          : "${RELEASE_BATCH_ID:?Missing frozen release batch}"
+          : "${PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS:?Missing frozen evidence max age}"
+          case "$RESOLVED_EVIDENCE_SOURCE" in
+            artifact)
+              : "${FROZEN_REQUEST:?Missing frozen customer artifact request}"
+              : "${FROZEN_WORKFLOW:?Missing frozen trusted workflow ID}"
+              : "${FROZEN_ADAPTER_CONFIG_EXPECTATIONS:?Missing frozen adapter config expectations}"
+              ;;
+            files) test -z "$FROZEN_REQUEST" && test -z "$FROZEN_WORKFLOW" && test -z "$FROZEN_ADAPTER_CONFIG_EXPECTATIONS" || exit 1 ;;
+            *) echo 'Missing or invalid frozen customer evidence source' >&2; exit 1 ;;
+          esac
+          python -m scripts.release_workflow_options
+      - name: Prepare Evidence Directory
+        run: mkdir -p ci-evidence
+      - name: Download PostgreSQL Schema Evidence
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: postgres-schema-report
+          path: supplier-risk-agent-demo/ci-evidence
+      - name: Download PostgreSQL Business Evidence
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: postgres-business-regression
+          path: supplier-risk-agent-demo/ci-evidence
+      - name: Download Container Readiness Evidence
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: container-readiness-report
+          path: supplier-risk-agent-demo/ci-evidence
+      - name: Download Deployment Identity Evidence
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: deployment-identity-report
+          path: supplier-risk-agent-demo/ci-evidence
+      - name: Receive Pinned Customer Artifact
+        id: customer_artifact
+        if: ${{ needs.release-context.outputs.customer_artifact_request != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUSTOMER_ARTIFACT_REQUEST: ${{ needs.release-context.outputs.customer_artifact_request }}
+          CUSTOMER_ARTIFACT_LEGACY_INPUTS: ${{ toJSON(inputs) }}
+          CUSTOMER_TRUSTED_WORKFLOW_ID: ${{ needs.release-context.outputs.trusted_workflow_id }}
+          FROZEN_ADAPTER_CONFIG_EXPECTATIONS: ${{ needs.release-context.outputs.adapter_config_expectations }}
+          TRUSTED_SIGNING_DIRECTORY: ${{ inputs.trusted_signing_directory }}
+          TRUSTED_DIRECTORY_HASH: ${{ inputs.trusted_directory_hash }}
+          RELEASE_TENANT_ID: ${{ inputs.release_tenant_id }}
+          RELEASE_TARGET: ${{ inputs.release_target }}
+          DEPLOYMENT_EXPECTED_IMAGE_DIGEST: ${{ vars.PILOT_DEPLOYMENT_IMAGE_DIGEST }}
+          DEPLOYMENT_EXPECTED_COMMIT_SHA: ${{ vars.PILOT_DEPLOYMENT_COMMIT_SHA }}
+          DEPLOYMENT_EXPECTED_MIGRATION_HEAD: ${{ vars.PILOT_DEPLOYMENT_MIGRATION_HEAD }}
+        run: |
+          python -m scripts.receive_customer_artifact \
+            --max-age-hours="$PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS" \
+            --output-dir ../_customer-evidence \
+            --repository "$GITHUB_REPOSITORY" \
+            --trusted-workflow-id "$CUSTOMER_TRUSTED_WORKFLOW_ID" \
+            --expected-commit-sha "$GITHUB_SHA" \
+            --target "$RELEASE_TARGET" --tenant-id "$RELEASE_TENANT_ID" \
+            --release-batch-id "$RELEASE_BATCH_ID" \
+            --trust-directory "../$TRUSTED_SIGNING_DIRECTORY" \
+            --expected-trust-directory-hash "$TRUSTED_DIRECTORY_HASH" \
+            --frozen-adapter-config-expectations "$FROZEN_ADAPTER_CONFIG_EXPECTATIONS" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Retain Verified Customer Evidence
+        if: ${{ steps.customer_artifact.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-evidence-reception
+          path: _customer-evidence
+          if-no-files-found: error
+          retention-days: 30
+      - name: Build Pilot Readiness Report
+        id: readiness
+        env:
+          ENFORCE_RELEASE_GATE: ${{ github.event_name == 'workflow_dispatch' && inputs.enforce_release_gate == true }}
+          REQUIRE_CUSTOMER_INTAKE: ${{ fromJSON(inputs.release_options || '{}').require_intake_manifest == true || inputs.run_customer_preflight == true || inputs.release_target == 'production' || inputs.require_bundle_verification == true || inputs.require_archive_manifest == true || fromJSON(inputs.release_options || '{}').prepare_customer_review == true }}
+          TRUSTED_SIGNING_DIRECTORY: ${{ inputs.trusted_signing_directory }}
+          TRUSTED_DIRECTORY_HASH: ${{ inputs.trusted_directory_hash }}
+          CUSTOMER_EVIDENCE_DIR: ${{ steps.customer_artifact.outputs.customer_evidence_dir || fromJSON(inputs.release_options || '{}').customer_evidence_dir }}
+          CUSTOMER_INTAKE_MANIFEST: ${{ steps.customer_artifact.outputs.customer_intake_manifest || fromJSON(inputs.release_options || '{}').customer_intake_manifest }}
+          CUSTOMER_INTAKE_MANIFEST_HASH: ${{ steps.customer_artifact.outputs.customer_intake_manifest_hash || fromJSON(inputs.release_options || '{}').customer_intake_manifest_hash }}
+          RELEASE_TENANT_ID: ${{ inputs.release_tenant_id }}
+          RELEASE_TARGET: ${{ inputs.release_target || 'pilot' }}
+        run: |
+          args=(--evidence-dir ci-evidence --output pilot-readiness.json --intake-target "$RELEASE_TARGET")
+          if [ "$ENFORCE_RELEASE_GATE" = "true" ]; then
+            args+=(--strict)
+            if [ "$REQUIRE_CUSTOMER_INTAKE" = "true" ]; then args+=(--require-intake-manifest); fi
+          fi
+          if [ -n "$GITHUB_SHA" ]; then args+=(--expected-commit-sha "$GITHUB_SHA"); fi
+          if [ -n "$RELEASE_BATCH_ID" ]; then args+=(--release-batch-id "$RELEASE_BATCH_ID"); fi
+          if [ -n "$RELEASE_TENANT_ID" ]; then args+=(--expected-tenant-id "$RELEASE_TENANT_ID"); fi
+          if [ -n "$CUSTOMER_EVIDENCE_DIR" ]; then
+            for evidence_file in oidc-e2e.json workspace-smoke.json backup-restore.json; do
+              if [ -f "../$CUSTOMER_EVIDENCE_DIR/$evidence_file" ]; then cp -n "../$CUSTOMER_EVIDENCE_DIR/$evidence_file" ci-evidence/; fi
+            done
+          fi
+          if [ -n "$TRUSTED_SIGNING_DIRECTORY" ]; then args+=(--trusted-key-directory "../$TRUSTED_SIGNING_DIRECTORY"); fi
+          if [ -n "$TRUSTED_DIRECTORY_HASH" ]; then args+=(--expected-trust-directory-hash "$TRUSTED_DIRECTORY_HASH"); fi
+          if [ -n "$CUSTOMER_INTAKE_MANIFEST" ]; then args+=(--intake-manifest "../$CUSTOMER_INTAKE_MANIFEST"); fi
+          if [ -n "$CUSTOMER_INTAKE_MANIFEST_HASH" ]; then args+=(--expected-intake-manifest-hash "$CUSTOMER_INTAKE_MANIFEST_HASH"); fi
+          python -m scripts.pilot_readiness "${args[@]}" --max-age-hours="${PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS:?Missing frozen evidence max age}"
+      - name: Verify Readiness Artifact Safety
+        id: readiness_safety
+        if: always()
+        run: >-
+          if [ -f pilot-readiness.json ]; then
+          python -m scripts.verify_release_artifact_safety
+          --artifact readiness=pilot-readiness.json
+          --strict;
+          fi
+      - name: Upload Pilot Readiness Report
+        id: readiness_upload
+        if: ${{ always() && steps.readiness_safety.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pilot-readiness-report
+          path: supplier-risk-agent-demo/pilot-readiness.json
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Summarize Release Readiness
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.enforce_release_gate == true }}
+        env:
+          OPTIONS_OUTCOME: ${{ steps.release_options.outcome }}
+          RECEPTION_OUTCOME: ${{ steps.customer_artifact.outcome }}
+          READINESS_OUTCOME: ${{ steps.readiness.outcome }}
+          REPORT_UPLOAD_OUTCOME: ${{ steps.readiness_upload.outputs['artifact-id'] != '' && steps.readiness_upload.outcome == 'success' && 'success' || 'unavailable' }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo '## 发布就绪检查'
+            if [ "$OPTIONS_OUTCOME" = failure ]; then
+              echo '发布参数校验失败。先查看 Validate Release Workflow Options。'
+            elif [ "$RECEPTION_OUTCOME" = failure ]; then
+              echo '客户工件接收失败。先查看 Receive Pinned Customer Artifact 的固定处理建议。'
+            elif [ "$READINESS_OUTCOME" = failure ]; then
+              echo '严格就绪检查失败。请核对本批客户摄取及 CI 证据；后续发布门禁不会执行。'
+            elif [ "$READINESS_OUTCOME" = success ] && [ "$JOB_STATUS" = success ]; then
+              echo '就绪任务通过；发布或独立复核结果请查看后续任务。'
+            else
+              echo '就绪任务未通过。请从任务中第一个失败步骤开始检查。'
+            fi
+            if [ "$REPORT_UPLOAD_OUTCOME" = success ]; then
+              echo '可下载本次运行的 `pilot-readiness-report`。'
+            else
+              echo '本次未确认就绪报告已上传；请查看就绪检查与工件安全步骤。'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  pilot-release-gate:
+    name: ${{ fromJSON(inputs.release_options || '{}').prepare_customer_review == true && 'Prepare Customer Review (No Release)' || 'Customer Release Gate' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.enforce_release_gate == true && needs.pilot-readiness.result == 'success' }}
+    needs: [pilot-readiness]
+    permissions:
+      contents: read
+      actions: read
+    env:
+      # Reuse the batch checked by readiness for either evidence source.
+      RELEASE_BATCH_ID: ${{ needs.pilot-readiness.outputs.release_batch_id }}
+      PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS: ${{ needs.pilot-readiness.outputs.release_evidence_max_age_hours }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: supplier-risk-agent-demo/requirements.txt
+      - name: Install Runtime Dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Validate Release Workflow Options
+        id: release_options
+        env:
+          RESOLVED_EVIDENCE_SOURCE: ${{ needs.pilot-readiness.outputs.resolved_evidence_source }}
+          FROZEN_ADAPTER_CONFIG_EXPECTATIONS: ${{ needs.pilot-readiness.outputs.customer_adapter_config_expectations }}
+          FROZEN_REQUEST: ${{ needs.pilot-readiness.outputs.customer_artifact_request }}
+          FROZEN_WORKFLOW: ${{ needs.pilot-readiness.outputs.customer_artifact_workflow_id }}
+          RELEASE_DISPATCH_TARGET: ${{ inputs.release_target }}
+          RELEASE_DISPATCH_PROBE_DATABASE: ${{ inputs.preflight_probe_database }}
+        run: |
+          : "${RELEASE_BATCH_ID:?Missing frozen release batch}"
+          : "${PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS:?Missing frozen evidence max age}"
+          case "$RESOLVED_EVIDENCE_SOURCE" in
+            artifact)
+              : "${FROZEN_REQUEST:?Missing frozen customer artifact request}"
+              : "${FROZEN_WORKFLOW:?Missing frozen trusted workflow ID}"
+              : "${FROZEN_ADAPTER_CONFIG_EXPECTATIONS:?Missing frozen adapter config expectations}"
+              ;;
+            files) test -z "$FROZEN_REQUEST" && test -z "$FROZEN_WORKFLOW" && test -z "$FROZEN_ADAPTER_CONFIG_EXPECTATIONS" || exit 1 ;;
+            *) echo 'Missing or invalid frozen customer evidence source' >&2; exit 1 ;;
+          esac
+          python -m scripts.release_workflow_options
+      - name: Download Pilot Readiness Report
+        uses: actions/download-artifact@v4
+        with:
+          name: pilot-readiness-report
+          path: supplier-risk-agent-demo/release-evidence
+      - name: Download Original PostgreSQL Release Evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: postgres-business-regression
+          path: supplier-risk-agent-demo/release-evidence
+      - name: Receive Pinned Customer Artifact
+        id: customer_artifact
+        if: ${{ needs.pilot-readiness.outputs.customer_artifact_request != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUSTOMER_ARTIFACT_REQUEST: ${{ needs.pilot-readiness.outputs.customer_artifact_request }}
+          CUSTOMER_ARTIFACT_LEGACY_INPUTS: ${{ toJSON(inputs) }}
+          CUSTOMER_TRUSTED_WORKFLOW_ID: ${{ needs.pilot-readiness.outputs.customer_artifact_workflow_id }}
+          FROZEN_ADAPTER_CONFIG_EXPECTATIONS: ${{ needs.pilot-readiness.outputs.customer_adapter_config_expectations }}
+          TRUSTED_SIGNING_DIRECTORY: ${{ inputs.trusted_signing_directory }}
+          TRUSTED_DIRECTORY_HASH: ${{ inputs.trusted_directory_hash }}
+          RELEASE_TENANT_ID: ${{ inputs.release_tenant_id }}
+          RELEASE_TARGET: ${{ inputs.release_target }}
+          DEPLOYMENT_EXPECTED_IMAGE_DIGEST: ${{ vars.PILOT_DEPLOYMENT_IMAGE_DIGEST }}
+          DEPLOYMENT_EXPECTED_COMMIT_SHA: ${{ vars.PILOT_DEPLOYMENT_COMMIT_SHA }}
+          DEPLOYMENT_EXPECTED_MIGRATION_HEAD: ${{ vars.PILOT_DEPLOYMENT_MIGRATION_HEAD }}
+        run: |
+          python -m scripts.receive_customer_artifact \
+            --max-age-hours="$PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS" \
+            --output-dir ../_customer-evidence \
+            --frozen-adapter-config-expectations "$FROZEN_ADAPTER_CONFIG_EXPECTATIONS" \
+            --repository "$GITHUB_REPOSITORY" \
+            --trusted-workflow-id "$CUSTOMER_TRUSTED_WORKFLOW_ID" \
+            --expected-commit-sha "$GITHUB_SHA" \
+            --target "$RELEASE_TARGET" --tenant-id "$RELEASE_TENANT_ID" \
+            --release-batch-id "$RELEASE_BATCH_ID" \
+            --trust-directory "../$TRUSTED_SIGNING_DIRECTORY" \
+            --expected-trust-directory-hash "$TRUSTED_DIRECTORY_HASH" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Customer Pilot Preflight
+        id: customer_preflight
+        if: ${{ inputs.run_customer_preflight == true || inputs.release_target == 'production' || inputs.require_bundle_verification == true || inputs.require_archive_manifest == true || fromJSON(inputs.release_options || '{}').prepare_customer_review == true }}
+        env:
+          APP_ENV: ${{ vars.PILOT_APP_ENV }}
+          AUTH_MODE: oidc
+          VITE_AUTH_MODE: oidc
+          AUTO_CREATE_SCHEMA: 'false'
+          OIDC_ISSUER: ${{ vars.PILOT_OIDC_ISSUER }}
+          OIDC_AUDIENCE: ${{ vars.PILOT_OIDC_AUDIENCE }}
+          OIDC_JWKS_URL: ${{ vars.PILOT_OIDC_JWKS_URL }}
+          DATABASE_URL: ${{ secrets.PILOT_DATABASE_URL }}
+          DATABASE_EXPECTED_HOST: ${{ vars.PILOT_DATABASE_HOST }}
+          DATABASE_EXPECTED_NAME: ${{ vars.PILOT_DATABASE_NAME }}
+          DATABASE_EXPECTED_SCHEMA: ${{ vars.PILOT_DATABASE_SCHEMA }}
+          DATABASE_EXPECTED_MIGRATION_HEAD: ${{ vars.PILOT_DATABASE_MIGRATION_HEAD }}
+          DATABASE_EXPECTED_ROLE: ${{ vars.PILOT_DATABASE_ROLE }}
+          DATABASE_EXPECTED_TENANT_SETTING: ${{ vars.PILOT_DATABASE_TENANT_SETTING }}
+          DEPLOYMENT_EXPECTED_IMAGE_DIGEST: ${{ vars.PILOT_DEPLOYMENT_IMAGE_DIGEST }}
+          DEPLOYMENT_EXPECTED_COMMIT_SHA: ${{ vars.PILOT_DEPLOYMENT_COMMIT_SHA }}
+          DEPLOYMENT_EXPECTED_MIGRATION_HEAD: ${{ vars.PILOT_DEPLOYMENT_MIGRATION_HEAD }}
+          RUNTIME_IDENTITY_URL: ${{ vars.PILOT_RUNTIME_IDENTITY_URL }}
+          BACKUP_EXPECTED_TARGET_HOST: ${{ vars.PILOT_BACKUP_TARGET_HOST }}
+          BACKUP_EXPECTED_TARGET_NAME: ${{ vars.PILOT_BACKUP_TARGET_NAME }}
+          BACKUP_EXPECTED_TARGET_SCHEMA: ${{ vars.PILOT_BACKUP_TARGET_SCHEMA }}
+          BACKUP_EXPECTED_MIGRATION_HEAD: ${{ vars.PILOT_BACKUP_MIGRATION_HEAD }}
+          CUSTOMER_EVIDENCE_DIR: ${{ steps.customer_artifact.outputs.customer_evidence_dir || fromJSON(inputs.release_options || '{}').customer_evidence_dir }}
+          CUSTOMER_INTAKE_MANIFEST: ${{ steps.customer_artifact.outputs.customer_intake_manifest || fromJSON(inputs.release_options || '{}').customer_intake_manifest }}
+          CUSTOMER_INTAKE_MANIFEST_HASH: ${{ steps.customer_artifact.outputs.customer_intake_manifest_hash || fromJSON(inputs.release_options || '{}').customer_intake_manifest_hash }}
+          TRUSTED_SIGNING_DIRECTORY: ${{ inputs.trusted_signing_directory }}
+          TRUSTED_DIRECTORY_HASH: ${{ inputs.trusted_directory_hash }}
+          RELEASE_REVIEW_RECEIPT: ${{ fromJSON(inputs.release_options || '{}').release_review_receipt }}
+          RELEASE_TENANT_ID: ${{ inputs.release_tenant_id }}
+          CUSTOMER_EXECUTION_ID: ${{ steps.customer_artifact.outputs.customer_execution_id }}
+          PREPARE_CUSTOMER_REVIEW: ${{ fromJSON(inputs.release_options || '{}').prepare_customer_review }}
+        run: |
+          args=(--target "${{ inputs.release_target }}" --readiness-report release-evidence/pilot-readiness.json --strict)
+          if [ "$PREPARE_CUSTOMER_REVIEW" = "true" ]; then args+=(--prepare-review); fi
+          if [ -n "$CUSTOMER_EVIDENCE_DIR" ]; then args+=(--evidence-dir "../$CUSTOMER_EVIDENCE_DIR"); fi
+          if [ -n "$CUSTOMER_INTAKE_MANIFEST" ]; then args+=(--intake-manifest "../$CUSTOMER_INTAKE_MANIFEST"); fi
+          if [ -n "$CUSTOMER_INTAKE_MANIFEST_HASH" ]; then args+=(--expected-intake-manifest-hash "$CUSTOMER_INTAKE_MANIFEST_HASH"); fi
+          if [ -n "$TRUSTED_SIGNING_DIRECTORY" ]; then args+=(--trust-directory "../$TRUSTED_SIGNING_DIRECTORY"); fi
+          if [ -n "$TRUSTED_DIRECTORY_HASH" ]; then args+=(--expected-trust-directory-hash "$TRUSTED_DIRECTORY_HASH"); fi
+          if [ -n "$RELEASE_REVIEW_RECEIPT" ]; then args+=(--review-receipt "../$RELEASE_REVIEW_RECEIPT"); fi
+          if [ "${{ inputs.preflight_probe_database }}" = "true" ]; then args+=(--probe-database); fi
+          if [ "${{ fromJSON(inputs.release_options || '{}').preflight_probe_oidc }}" = "true" ]; then args+=(--probe-oidc); fi
+          if [ "${{ fromJSON(inputs.release_options || '{}').preflight_probe_runtime_identity }}" = "true" ]; then args+=(--probe-runtime-identity); fi
+          if [ -n "$RELEASE_BATCH_ID" ]; then args+=(--release-batch-id "$RELEASE_BATCH_ID"); fi
+          if [ -n "$RELEASE_TENANT_ID" ]; then args+=(--expected-tenant-id "$RELEASE_TENANT_ID"); fi
+          if [ -n "$CUSTOMER_EXECUTION_ID" ]; then args+=(--execution-id "$CUSTOMER_EXECUTION_ID"); fi
+          args+=(--output release-evidence/customer-pilot-preflight.json)
+          python -m scripts.customer_pilot_preflight "${args[@]}" --max-age-hours="$PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS"
+      - name: Verify Customer Preflight Artifact Safety
+        id: preflight_safety
+        if: ${{ always() && steps.release_options.outcome == 'success' && (steps.customer_preflight.outcome == 'success' || steps.customer_preflight.outcome == 'failure') && hashFiles('supplier-risk-agent-demo/release-evidence/customer-pilot-preflight.json') != '' }}
+        run: |
+          if ! python -m scripts.verify_release_artifact_safety \
+            --artifact preflight=release-evidence/customer-pilot-preflight.json --strict >/dev/null; then
+            echo "::error::Customer preflight report failed artifact safety checks"
+            exit 1
+          fi
+      - name: Capture Runtime Identity Evidence
+        id: runtime_identity
+        if: ${{ fromJSON(inputs.release_options || '{}').capture_runtime_identity_evidence == true }}
+        env:
+          RUNTIME_IDENTITY_URL: ${{ vars.PILOT_RUNTIME_IDENTITY_URL }}
+          DEPLOYMENT_EXPECTED_IMAGE_DIGEST: ${{ vars.PILOT_DEPLOYMENT_IMAGE_DIGEST }}
+          DEPLOYMENT_EXPECTED_COMMIT_SHA: ${{ vars.PILOT_DEPLOYMENT_COMMIT_SHA }}
+          DEPLOYMENT_EXPECTED_MIGRATION_HEAD: ${{ vars.PILOT_DEPLOYMENT_MIGRATION_HEAD }}
+          EVIDENCE_SOURCE: customer-runtime-observation
+          EVIDENCE_ED25519_PRIVATE_KEY: ${{ secrets.EVIDENCE_ED25519_PRIVATE_KEY }}
+          EVIDENCE_SIGNING_KEY_ID: ${{ vars.EVIDENCE_SIGNING_KEY_ID }}
+          EVIDENCE_TENANT_ID: ${{ inputs.release_tenant_id }}
+        run: |
+          python -m scripts.runtime_identity_evidence \
+            --output release-evidence/runtime-identity-observation.json \
+            --strict
+      - name: Verify Runtime Identity Artifact Safety
+        id: runtime_identity_safety
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && (steps.runtime_identity.outcome == 'success' || steps.runtime_identity.outcome == 'failure') }}
+        run: |
+          if ! python -m scripts.verify_release_artifact_safety \
+            --artifact runtime-identity=release-evidence/runtime-identity-observation.json --strict >/dev/null; then
+            echo "::error::Runtime identity report failed artifact safety checks"
+            exit 1
+          fi
+      - name: Prepare Independent Review Handoff (No Release Approval)
+        id: review_handoff
+        if: ${{ fromJSON(inputs.release_options || '{}').prepare_customer_review == true }}
+        env:
+          PINNED_CUSTOMER_ARTIFACT_REQUEST: ${{ needs.pilot-readiness.outputs.customer_artifact_request }}
+          FROZEN_ADAPTER_CONFIG_EXPECTATIONS: ${{ steps.customer_artifact.outputs.adapter_config_expectations }}
+          CUSTOMER_EVIDENCE_DIR: ${{ steps.customer_artifact.outputs.customer_evidence_dir || fromJSON(inputs.release_options || '{}').customer_evidence_dir }}
+          CUSTOMER_INTAKE_MANIFEST: ${{ steps.customer_artifact.outputs.customer_intake_manifest || fromJSON(inputs.release_options || '{}').customer_intake_manifest }}
+          CUSTOMER_INTAKE_MANIFEST_HASH: ${{ steps.customer_artifact.outputs.customer_intake_manifest_hash || fromJSON(inputs.release_options || '{}').customer_intake_manifest_hash }}
+          TRUSTED_SIGNING_DIRECTORY: ${{ inputs.trusted_signing_directory }}
+          TRUSTED_DIRECTORY_HASH: ${{ inputs.trusted_directory_hash }}
+          RELEASE_TENANT_ID: ${{ inputs.release_tenant_id }}
+          RELEASE_TARGET: ${{ inputs.release_target }}
+          CUSTOMER_EXECUTION_RECEIPT: ${{ steps.customer_artifact.outputs.customer_execution_receipt || fromJSON(inputs.release_options || '{}').customer_execution_receipt }}
+          CUSTOMER_RUNNER_SUMMARY: ${{ steps.customer_artifact.outputs.customer_runner_summary }}
+          CUSTOMER_EXECUTION_CHAIN: ${{ steps.customer_artifact.outputs.customer_execution_chain || fromJSON(inputs.release_options || '{}').customer_execution_chain }}
+          CUSTOMER_CUSTODY_MANIFEST: ${{ steps.customer_artifact.outputs.customer_custody_manifest || fromJSON(inputs.release_options || '{}').customer_custody_manifest }}
+          CUSTOMER_REHEARSAL_VERIFICATION: ${{ steps.customer_artifact.outputs.customer_rehearsal_verification || fromJSON(inputs.release_options || '{}').customer_rehearsal_verification }}
+          CUSTOMER_ACCEPTANCE: ${{ steps.customer_artifact.outputs.customer_acceptance || fromJSON(inputs.release_options || '{}').customer_acceptance }}
+          CUSTOMER_ACCEPTANCE_SLA_POLICY: ${{ fromJSON(inputs.release_options || '{}').customer_acceptance_sla_policy }}
+        run: |
+          args=(
+            --handoff-dir customer-review-handoff
+            --readiness-report release-evidence/pilot-readiness.json
+            --preflight-report release-evidence/customer-pilot-preflight.json
+            --postgres-evidence release-evidence/postgres-business-regression.json
+            --evidence-dir "../$CUSTOMER_EVIDENCE_DIR"
+            --trust-directory "../$TRUSTED_SIGNING_DIRECTORY"
+            --expected-trust-directory-hash "$TRUSTED_DIRECTORY_HASH"
+            --target "$RELEASE_TARGET" --tenant-id "$RELEASE_TENANT_ID"
+            --release-batch-id "$RELEASE_BATCH_ID" --expected-commit-sha "$GITHUB_SHA"
+          )
+          if [ -n "$CUSTOMER_INTAKE_MANIFEST" ] && [ "$CUSTOMER_INTAKE_MANIFEST" != "$CUSTOMER_EVIDENCE_DIR/intake-manifest.json" ]; then
+            echo 'Review preparation requires the intake manifest in its evidence directory.'
+            exit 1
+          fi
+          if [ -f release-evidence/runtime-identity-observation.json ]; then args+=(--artifact runtime_identity=release-evidence/runtime-identity-observation.json); fi
+          if [ -n "$CUSTOMER_EXECUTION_RECEIPT" ]; then args+=(--artifact "customer_execution_receipt=../$CUSTOMER_EXECUTION_RECEIPT"); fi
+          if [ -n "$CUSTOMER_EXECUTION_CHAIN" ]; then args+=(--artifact "customer_execution_chain=../$CUSTOMER_EXECUTION_CHAIN"); fi
+          if [ -n "$CUSTOMER_CUSTODY_MANIFEST" ]; then args+=(--artifact "customer_custody_manifest=../$CUSTOMER_CUSTODY_MANIFEST"); fi
+          if [ -n "$CUSTOMER_REHEARSAL_VERIFICATION" ]; then args+=(--artifact "customer_rehearsal_verification=../$CUSTOMER_REHEARSAL_VERIFICATION"); fi
+          if [ -n "$CUSTOMER_ACCEPTANCE" ]; then args+=(--artifact "customer_acceptance=../$CUSTOMER_ACCEPTANCE"); fi
+          if [ -n "$CUSTOMER_ACCEPTANCE_SLA_POLICY" ]; then args+=(--artifact "acceptance_sla_policy=../$CUSTOMER_ACCEPTANCE_SLA_POLICY"); fi
+          if [ -n "$CUSTOMER_RUNNER_SUMMARY" ]; then args+=(--artifact "customer_runner_summary=../$CUSTOMER_RUNNER_SUMMARY"); fi
+          if [ -n "$PINNED_CUSTOMER_ARTIFACT_REQUEST" ]; then
+            args+=(--frozen-adapter-config-expectations "$FROZEN_ADAPTER_CONFIG_EXPECTATIONS")
+          fi
+          if [ -n "$CUSTOMER_INTAKE_MANIFEST_HASH" ]; then args+=(--expected-intake-manifest-hash "$CUSTOMER_INTAKE_MANIFEST_HASH"); fi
+          python -m scripts.customer_review_handoff "${args[@]}" --max-age-hours="$PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS"
+      - name: Upload Independent Review Handoff
+        id: review_upload
+        if: ${{ fromJSON(inputs.release_options || '{}').prepare_customer_review == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-review-handoff
+          path: supplier-risk-agent-demo/customer-review-handoff
+          if-no-files-found: error
+          retention-days: 30
+      - name: Assemble Release Evidence Bundle and Archive
+        id: assemble_release
+        if: ${{ (inputs.release_target == 'production' || inputs.require_bundle_verification == true || inputs.require_archive_manifest == true) && fromJSON(inputs.release_options || '{}').prepare_customer_review != true }}
+        env:
+          CUSTOMER_EVIDENCE_DIR: ${{ steps.customer_artifact.outputs.customer_evidence_dir || fromJSON(inputs.release_options || '{}').customer_evidence_dir }}
+          CUSTOMER_INTAKE_MANIFEST: ${{ steps.customer_artifact.outputs.customer_intake_manifest || fromJSON(inputs.release_options || '{}').customer_intake_manifest }}
+          TRUSTED_SIGNING_DIRECTORY: ${{ inputs.trusted_signing_directory }}
+          TRUSTED_DIRECTORY_HASH: ${{ inputs.trusted_directory_hash }}
+          RELEASE_REVIEW_RECEIPT: ${{ fromJSON(inputs.release_options || '{}').release_review_receipt }}
+          CUSTOMER_CUSTODY_MANIFEST: ${{ steps.customer_artifact.outputs.customer_custody_manifest || fromJSON(inputs.release_options || '{}').customer_custody_manifest }}
+          CUSTOMER_EXECUTION_RECEIPT: ${{ steps.customer_artifact.outputs.customer_execution_receipt || fromJSON(inputs.release_options || '{}').customer_execution_receipt }}
+          CUSTOMER_RUNNER_SUMMARY: ${{ steps.customer_artifact.outputs.customer_runner_summary }}
+          CUSTOMER_EXECUTION_CHAIN: ${{ steps.customer_artifact.outputs.customer_execution_chain || fromJSON(inputs.release_options || '{}').customer_execution_chain }}
+          CUSTOMER_REHEARSAL_VERIFICATION: ${{ steps.customer_artifact.outputs.customer_rehearsal_verification || fromJSON(inputs.release_options || '{}').customer_rehearsal_verification }}
+          CUSTOMER_ACCEPTANCE_SLA_POLICY: ${{ fromJSON(inputs.release_options || '{}').customer_acceptance_sla_policy }}
+          REQUIRED_CUSTOMER_CHECKS: ${{ fromJSON(inputs.release_options || '{}').required_customer_checks }}
+          RELEASE_EVENT_LOG: ${{ fromJSON(inputs.release_options || '{}').release_event_log }}
+          RELEASE_TENANT_ID: ${{ inputs.release_tenant_id }}
+          RELEASE_RETENTION_UNTIL: ${{ fromJSON(inputs.release_options || '{}').release_retention_until }}
+          RELEASE_RETENTION_POLICY_REF: ${{ fromJSON(inputs.release_options || '{}').release_retention_policy_ref }}
+          RELEASE_ARCHIVE_ID: ${{ fromJSON(inputs.release_options || '{}').release_archive_id }}
+        run: |
+          evidence_dir="release-evidence"
+          manifest_path="release-evidence/intake-manifest.json"
+          if [ -n "$CUSTOMER_EVIDENCE_DIR" ]; then evidence_dir="../$CUSTOMER_EVIDENCE_DIR"; fi
+          if [ -n "$CUSTOMER_INTAKE_MANIFEST" ]; then manifest_path="../$CUSTOMER_INTAKE_MANIFEST"; fi
+          args=(
+            --target "${{ inputs.release_target }}"
+            --readiness-report release-evidence/pilot-readiness.json
+            --preflight-report release-evidence/customer-pilot-preflight.json
+            --evidence-dir "$evidence_dir"
+            --postgres-evidence release-evidence/postgres-business-regression.json
+            --intake-manifest "$manifest_path"
+            --bundle-output release-evidence/release-bundle-verification.json
+            --strict
+          )
+          if [ -n "$TRUSTED_SIGNING_DIRECTORY" ]; then args+=(--trust-directory "../$TRUSTED_SIGNING_DIRECTORY"); fi
+          if [ -n "$TRUSTED_DIRECTORY_HASH" ]; then args+=(--expected-trust-directory-hash "$TRUSTED_DIRECTORY_HASH"); fi
+          if [ -n "$RELEASE_REVIEW_RECEIPT" ]; then args+=(--review-receipt "../$RELEASE_REVIEW_RECEIPT"); fi
+          if [ -f release-evidence/runtime-identity-observation.json ]; then args+=(--runtime-identity-observation release-evidence/runtime-identity-observation.json); fi
+          if [ -n "$CUSTOMER_CUSTODY_MANIFEST" ]; then args+=(--custody-manifest "../$CUSTOMER_CUSTODY_MANIFEST"); fi
+          if [ -n "$CUSTOMER_EXECUTION_RECEIPT" ]; then args+=(--customer-execution-receipt "../$CUSTOMER_EXECUTION_RECEIPT"); fi
+          if [ -n "$CUSTOMER_RUNNER_SUMMARY" ]; then args+=(--customer-runner-summary "../$CUSTOMER_RUNNER_SUMMARY"); fi
+          if [ -n "$CUSTOMER_EXECUTION_CHAIN" ]; then args+=(--customer-execution-chain "../$CUSTOMER_EXECUTION_CHAIN"); fi
+          if [ -n "$CUSTOMER_REHEARSAL_VERIFICATION" ]; then args+=(--customer-rehearsal-verification "../$CUSTOMER_REHEARSAL_VERIFICATION"); fi
+          if [ -n "$CUSTOMER_ACCEPTANCE_SLA_POLICY" ]; then args+=(--customer-acceptance-sla-policy "../$CUSTOMER_ACCEPTANCE_SLA_POLICY"); fi
+          if [ -n "$REQUIRED_CUSTOMER_CHECKS" ]; then
+            IFS=',' read -r -a required_checks <<< "$REQUIRED_CUSTOMER_CHECKS"
+            for required_check in "${required_checks[@]}"; do
+              required_check="$(printf '%s' "$required_check" | tr -d '[:space:]')"
+              if [ -n "$required_check" ]; then args+=(--require-customer-check "$required_check"); fi
+            done
+          fi
+          if [ -n "$RELEASE_EVENT_LOG" ]; then args+=(--release-event-log "../$RELEASE_EVENT_LOG"); fi
+          if [ -n "$RELEASE_TENANT_ID" ]; then args+=(--tenant-id "$RELEASE_TENANT_ID"); fi
+          if [ -n "$RELEASE_RETENTION_UNTIL" ]; then args+=(--retention-until "$RELEASE_RETENTION_UNTIL"); fi
+          if [ -n "$RELEASE_RETENTION_POLICY_REF" ]; then args+=(--retention-policy-ref "$RELEASE_RETENTION_POLICY_REF"); fi
+          if [ "${{ fromJSON(inputs.release_options || '{}').require_independent_review }}" = "true" ]; then args+=(--require-independent-review); fi
+          if [ "${{ fromJSON(inputs.release_options || '{}').require_signed_preflight }}" = "true" ]; then args+=(--require-signed-preflight); fi
+          if [ "${{ fromJSON(inputs.release_options || '{}').require_intake_evidence_binding }}" = "true" ]; then args+=(--require-intake-evidence-binding); fi
+          if [ "${{ inputs.release_target == 'production' || inputs.require_archive_manifest }}" = "true" ]; then
+            archive_id="$RELEASE_ARCHIVE_ID"
+            if [ -z "$archive_id" ]; then archive_id="run-${{ github.run_id }}"; fi
+            args+=(
+              --require-archive
+              --archive-output release-evidence/release-archive-manifest.json
+              --release-id "$archive_id"
+              --archive-artifact "preflight=release-evidence/customer-pilot-preflight.json"
+            )
+            if [ -n "$CUSTOMER_INTAKE_MANIFEST" ]; then args+=(--archive-artifact "intake-manifest=../$CUSTOMER_INTAKE_MANIFEST"); fi
+            if [ -n "$RELEASE_REVIEW_RECEIPT" ]; then args+=(--archive-artifact "review-receipt=../$RELEASE_REVIEW_RECEIPT"); fi
+            if [ -n "$TRUSTED_SIGNING_DIRECTORY" ]; then args+=(--archive-artifact "trust-directory=../$TRUSTED_SIGNING_DIRECTORY"); fi
+            if [ -f release-evidence/runtime-identity-observation.json ]; then args+=(--archive-artifact "runtime-identity=release-evidence/runtime-identity-observation.json"); fi
+            if [ -n "$CUSTOMER_CUSTODY_MANIFEST" ]; then args+=(--archive-artifact "custody-manifest=../$CUSTOMER_CUSTODY_MANIFEST"); fi
+            if [ -n "$CUSTOMER_EXECUTION_RECEIPT" ]; then args+=(--archive-artifact "customer-execution-receipt=../$CUSTOMER_EXECUTION_RECEIPT"); fi
+            if [ -n "$CUSTOMER_EXECUTION_CHAIN" ]; then args+=(--archive-artifact "customer-execution-chain=../$CUSTOMER_EXECUTION_CHAIN"); fi
+            if [ -n "$CUSTOMER_REHEARSAL_VERIFICATION" ]; then args+=(--archive-artifact "customer-rehearsal-verification=../$CUSTOMER_REHEARSAL_VERIFICATION"); fi
+            if [ -n "$RELEASE_EVENT_LOG" ]; then args+=(--archive-artifact "release-event-log=../$RELEASE_EVENT_LOG"); fi
+          fi
+          python -m scripts.customer_pilot_release "${args[@]}" --max-age-hours="${PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS:?Missing frozen evidence max age}"
+      - name: Verify Customer Artifact Upload Safety
+        id: customer_upload_safety
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' }}
+        env:
+          CUSTOMER_CUSTODY_MANIFEST: ${{ steps.customer_artifact.outputs.customer_custody_manifest || fromJSON(inputs.release_options || '{}').customer_custody_manifest }}
+          CUSTOMER_EXECUTION_RECEIPT: ${{ steps.customer_artifact.outputs.customer_execution_receipt || fromJSON(inputs.release_options || '{}').customer_execution_receipt }}
+          CUSTOMER_RUNNER_SUMMARY: ${{ steps.customer_artifact.outputs.customer_runner_summary }}
+          CUSTOMER_EXECUTION_CHAIN: ${{ steps.customer_artifact.outputs.customer_execution_chain || fromJSON(inputs.release_options || '{}').customer_execution_chain }}
+          CUSTOMER_REHEARSAL_VERIFICATION: ${{ steps.customer_artifact.outputs.customer_rehearsal_verification || fromJSON(inputs.release_options || '{}').customer_rehearsal_verification }}
+          CUSTOMER_ACCEPTANCE: ${{ steps.customer_artifact.outputs.customer_acceptance || fromJSON(inputs.release_options || '{}').customer_acceptance }}
+          CUSTOMER_ACCEPTANCE_SLA_POLICY: ${{ fromJSON(inputs.release_options || '{}').customer_acceptance_sla_policy }}
+          RELEASE_EVENT_LOG: ${{ fromJSON(inputs.release_options || '{}').release_event_log }}
+          RELEASE_REVIEW_RECEIPT: ${{ fromJSON(inputs.release_options || '{}').release_review_receipt }}
+          CUSTOMER_INTAKE_MANIFEST: ${{ steps.customer_artifact.outputs.customer_intake_manifest || fromJSON(inputs.release_options || '{}').customer_intake_manifest }}
+          TRUSTED_SIGNING_DIRECTORY: ${{ inputs.trusted_signing_directory }}
+        run: |
+          args=()
+          if [ -n "$CUSTOMER_CUSTODY_MANIFEST" ]; then
+            args+=(--artifact custody="../$CUSTOMER_CUSTODY_MANIFEST")
+          fi
+          if [ -n "$CUSTOMER_EXECUTION_RECEIPT" ]; then
+            args+=(--artifact customer-execution-receipt="../$CUSTOMER_EXECUTION_RECEIPT")
+          fi
+          if [ -n "$CUSTOMER_RUNNER_SUMMARY" ]; then args+=(--artifact "customer-runner-summary=../$CUSTOMER_RUNNER_SUMMARY"); fi
+          if [ -n "$CUSTOMER_EXECUTION_CHAIN" ]; then
+            args+=(--artifact customer-execution-chain="../$CUSTOMER_EXECUTION_CHAIN")
+          fi
+          if [ -n "$CUSTOMER_REHEARSAL_VERIFICATION" ]; then
+            args+=(--artifact customer-rehearsal-verification="../$CUSTOMER_REHEARSAL_VERIFICATION")
+          fi
+          if [ -n "$CUSTOMER_ACCEPTANCE" ]; then
+            args+=(--artifact customer-acceptance="../$CUSTOMER_ACCEPTANCE")
+          fi
+          if [ -n "$CUSTOMER_ACCEPTANCE_SLA_POLICY" ]; then
+            args+=(--artifact customer-acceptance-sla-policy="../$CUSTOMER_ACCEPTANCE_SLA_POLICY")
+          fi
+          if [ -n "$RELEASE_REVIEW_RECEIPT" ]; then
+            args+=(--artifact review-receipt="../$RELEASE_REVIEW_RECEIPT")
+          fi
+          if [ -n "$CUSTOMER_INTAKE_MANIFEST" ]; then
+            args+=(--artifact intake-manifest="../$CUSTOMER_INTAKE_MANIFEST")
+          fi
+          if [ -n "$TRUSTED_SIGNING_DIRECTORY" ]; then
+            args+=(--artifact trust-directory="../$TRUSTED_SIGNING_DIRECTORY")
+          fi
+          if [ -n "$RELEASE_EVENT_LOG" ]; then
+            args+=(--artifact release-event-log="../$RELEASE_EVENT_LOG")
+          fi
+          if [ "${#args[@]}" -eq 0 ]; then exit 0; fi
+          if ! python -m scripts.verify_release_artifact_safety "${args[@]}" --workspace-root .. --strict >/dev/null; then
+            echo "::error::Customer artifact uploads blocked by safety checks"
+            exit 1
+          fi
+      - name: Verify Release Artifact Safety
+        id: artifact_safety
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && (inputs.release_target == 'production' || inputs.require_bundle_verification == true || inputs.require_archive_manifest == true) && fromJSON(inputs.release_options || '{}').prepare_customer_review != true }}
+        run: |
+          args=(
+            --artifact readiness=release-evidence/pilot-readiness.json
+            --artifact preflight=release-evidence/customer-pilot-preflight.json
+            --artifact bundle=release-evidence/release-bundle-verification.json
+          )
+          if [ -f release-evidence/release-archive-manifest.json ]; then
+            args+=(--artifact archive=release-evidence/release-archive-manifest.json)
+          fi
+          if [ -f release-evidence/runtime-identity-observation.json ]; then
+            args+=(--artifact runtime-identity=release-evidence/runtime-identity-observation.json)
+          fi
+          if ! python -m scripts.verify_release_artifact_safety "${args[@]}" --strict >/dev/null; then
+            echo "::error::Release bundle or readiness artifact failed safety checks"
+            exit 1
+          fi
+      - name: Reconcile Release Evidence
+        id: reconciliation
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.artifact_safety.outcome == 'success' && (inputs.release_target == 'production' || inputs.require_bundle_verification == true || inputs.require_archive_manifest == true) && fromJSON(inputs.release_options || '{}').prepare_customer_review != true }}
+        env:
+          CUSTOMER_EXECUTION_ID: ${{ steps.customer_artifact.outputs.customer_execution_id }}
+          CUSTOMER_CUSTODY_MANIFEST: ${{ steps.customer_artifact.outputs.customer_custody_manifest || fromJSON(inputs.release_options || '{}').customer_custody_manifest }}
+          CUSTOMER_EXECUTION_RECEIPT: ${{ steps.customer_artifact.outputs.customer_execution_receipt || fromJSON(inputs.release_options || '{}').customer_execution_receipt }}
+          CUSTOMER_RUNNER_SUMMARY: ${{ steps.customer_artifact.outputs.customer_runner_summary }}
+          CUSTOMER_EXECUTION_CHAIN: ${{ steps.customer_artifact.outputs.customer_execution_chain || fromJSON(inputs.release_options || '{}').customer_execution_chain }}
+          CUSTOMER_REHEARSAL_VERIFICATION: ${{ steps.customer_artifact.outputs.customer_rehearsal_verification || fromJSON(inputs.release_options || '{}').customer_rehearsal_verification }}
+          CUSTOMER_ACCEPTANCE: ${{ steps.customer_artifact.outputs.customer_acceptance || fromJSON(inputs.release_options || '{}').customer_acceptance }}
+          CUSTOMER_ACCEPTANCE_SLA_POLICY: ${{ fromJSON(inputs.release_options || '{}').customer_acceptance_sla_policy }}
+          RELEASE_EVENT_LOG: ${{ fromJSON(inputs.release_options || '{}').release_event_log }}
+          RELEASE_REVIEW_RECEIPT: ${{ fromJSON(inputs.release_options || '{}').release_review_receipt }}
+          CUSTOMER_INTAKE_MANIFEST: ${{ steps.customer_artifact.outputs.customer_intake_manifest || fromJSON(inputs.release_options || '{}').customer_intake_manifest }}
+          TRUSTED_SIGNING_DIRECTORY: ${{ inputs.trusted_signing_directory }}
+          TRUSTED_DIRECTORY_HASH: ${{ inputs.trusted_directory_hash }}
+          CUSTOMER_EVIDENCE_DIR: ${{ steps.customer_artifact.outputs.customer_evidence_dir || fromJSON(inputs.release_options || '{}').customer_evidence_dir }}
+          RELEASE_TENANT_ID: ${{ inputs.release_tenant_id }}
+        run: |
+          args=(
+            --target "${{ inputs.release_target }}"
+            --bundle-verification release-evidence/release-bundle-verification.json
+            --readiness-report release-evidence/pilot-readiness.json
+            --preflight-report release-evidence/customer-pilot-preflight.json
+            --postgres-evidence release-evidence/postgres-business-regression.json
+            --output release-evidence/release-evidence-reconciliation.json
+            --strict
+          )
+          if [ -f release-evidence/release-archive-manifest.json ]; then args+=(--archive-manifest release-evidence/release-archive-manifest.json); fi
+          if [ -f release-evidence/runtime-identity-observation.json ]; then args+=(--runtime-identity-observation release-evidence/runtime-identity-observation.json); fi
+          if [ -n "$CUSTOMER_INTAKE_MANIFEST" ]; then
+            args+=(--intake-manifest "../$CUSTOMER_INTAKE_MANIFEST")
+          else
+            args+=(--intake-manifest release-evidence/intake-manifest.json)
+          fi
+          if [ -n "$TRUSTED_SIGNING_DIRECTORY" ]; then args+=(--trust-directory "../$TRUSTED_SIGNING_DIRECTORY"); fi
+          if [ -n "$TRUSTED_DIRECTORY_HASH" ]; then args+=(--expected-trust-directory-hash "$TRUSTED_DIRECTORY_HASH"); fi
+          if [ -n "$CUSTOMER_EVIDENCE_DIR" ]; then args+=(--evidence-dir "../$CUSTOMER_EVIDENCE_DIR"); fi
+          if [ -n "$CUSTOMER_CUSTODY_MANIFEST" ]; then args+=(--custody-manifest "../$CUSTOMER_CUSTODY_MANIFEST"); fi
+          if [ -n "$RELEASE_REVIEW_RECEIPT" ]; then args+=(--review-receipt "../$RELEASE_REVIEW_RECEIPT"); fi
+          if [ -n "$CUSTOMER_EXECUTION_RECEIPT" ]; then args+=(--customer-execution-receipt "../$CUSTOMER_EXECUTION_RECEIPT"); fi
+          if [ -n "$CUSTOMER_RUNNER_SUMMARY" ]; then args+=(--customer-runner-summary "../$CUSTOMER_RUNNER_SUMMARY"); fi
+          if [ -n "$CUSTOMER_EXECUTION_CHAIN" ]; then args+=(--customer-execution-chain "../$CUSTOMER_EXECUTION_CHAIN"); fi
+          if [ -n "$CUSTOMER_REHEARSAL_VERIFICATION" ]; then args+=(--customer-rehearsal-verification "../$CUSTOMER_REHEARSAL_VERIFICATION"); fi
+          if [ -n "$CUSTOMER_ACCEPTANCE" ]; then args+=(--customer-acceptance "../$CUSTOMER_ACCEPTANCE"); fi
+          if [ -n "$CUSTOMER_ACCEPTANCE_SLA_POLICY" ]; then args+=(--customer-acceptance-sla-policy "../$CUSTOMER_ACCEPTANCE_SLA_POLICY"); fi
+          if [ -n "$RELEASE_EVENT_LOG" ]; then args+=(--release-event-log "../$RELEASE_EVENT_LOG"); fi
+          if [ -n "$RELEASE_TENANT_ID" ]; then args+=(--tenant-id "$RELEASE_TENANT_ID"); fi
+          if [ -n "$CUSTOMER_EXECUTION_ID" ]; then args+=(--execution-id "$CUSTOMER_EXECUTION_ID"); fi
+          args+=(--release-batch-id "$RELEASE_BATCH_ID")
+          if [ "${{ fromJSON(inputs.release_options || '{}').require_signed_preflight }}" = "true" ]; then args+=(--require-signed-preflight); fi
+          if [ "${{ fromJSON(inputs.release_options || '{}').require_intake_evidence_binding }}" = "true" ]; then args+=(--require-intake-evidence-binding); fi
+          python -m scripts.reconcile_release_evidence "${args[@]}" --max-age-hours="${PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS:?Missing frozen evidence max age}"
+      - name: Verify Reconciliation Report Safety
+        id: reconciliation_safety
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && (steps.reconciliation.outcome == 'success' || steps.reconciliation.outcome == 'failure') }}
+        run: >-
+          python -m scripts.verify_release_artifact_safety
+          --artifact reconciliation=release-evidence/release-evidence-reconciliation.json
+          --strict
+      - name: Upload Release Bundle Verification
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.artifact_safety.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-verification
+          path: supplier-risk-agent-demo/release-evidence/release-bundle-verification.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Release Evidence Reconciliation
+        id: reconciliation_upload
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.reconciliation_safety.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-evidence-reconciliation
+          path: supplier-risk-agent-demo/release-evidence/release-evidence-reconciliation.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Customer Runner Summary
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && steps.customer_artifact.outputs.customer_runner_summary != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-runner-summary
+          path: ${{ steps.customer_artifact.outputs.customer_runner_summary }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Customer Pilot Acceptance
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && (steps.customer_artifact.outputs.customer_acceptance != '' || fromJSON(inputs.release_options || '{}').customer_acceptance != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-pilot-acceptance
+          path: supplier-risk-agent-demo/../${{ steps.customer_artifact.outputs.customer_acceptance || fromJSON(inputs.release_options || '{}').customer_acceptance }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Customer Acceptance SLA Policy
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && fromJSON(inputs.release_options || '{}').customer_acceptance_sla_policy != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-acceptance-sla-policy
+          path: supplier-risk-agent-demo/../${{ fromJSON(inputs.release_options || '{}').customer_acceptance_sla_policy }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Customer Pilot Preflight
+        id: preflight_upload
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.preflight_safety.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-pilot-preflight
+          path: supplier-risk-agent-demo/release-evidence/customer-pilot-preflight.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Customer Intake Manifest
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && (steps.customer_artifact.outputs.customer_intake_manifest != '' || fromJSON(inputs.release_options || '{}').customer_intake_manifest != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-intake-manifest
+          path: supplier-risk-agent-demo/../${{ steps.customer_artifact.outputs.customer_intake_manifest || fromJSON(inputs.release_options || '{}').customer_intake_manifest }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Trusted Signing Directory
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && inputs.trusted_signing_directory != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: trusted-signing-directory
+          path: supplier-risk-agent-demo/../${{ inputs.trusted_signing_directory }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Runtime Identity Evidence
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.runtime_identity_safety.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-identity-observation
+          path: supplier-risk-agent-demo/release-evidence/runtime-identity-observation.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Customer Custody Manifest
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && (steps.customer_artifact.outputs.customer_custody_manifest != '' || fromJSON(inputs.release_options || '{}').customer_custody_manifest != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-artifact-custody
+          path: supplier-risk-agent-demo/../${{ steps.customer_artifact.outputs.customer_custody_manifest || fromJSON(inputs.release_options || '{}').customer_custody_manifest }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Customer Execution Chain
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && (steps.customer_artifact.outputs.customer_execution_chain != '' || fromJSON(inputs.release_options || '{}').customer_execution_chain != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-execution-chain
+          path: supplier-risk-agent-demo/../${{ steps.customer_artifact.outputs.customer_execution_chain || fromJSON(inputs.release_options || '{}').customer_execution_chain }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Customer Rehearsal Verification
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && (steps.customer_artifact.outputs.customer_rehearsal_verification != '' || fromJSON(inputs.release_options || '{}').customer_rehearsal_verification != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-rehearsal-verification
+          path: supplier-risk-agent-demo/../${{ steps.customer_artifact.outputs.customer_rehearsal_verification || fromJSON(inputs.release_options || '{}').customer_rehearsal_verification }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Customer Execution Receipt
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && (steps.customer_artifact.outputs.customer_execution_receipt != '' || fromJSON(inputs.release_options || '{}').customer_execution_receipt != '') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-execution-receipt
+          path: supplier-risk-agent-demo/../${{ steps.customer_artifact.outputs.customer_execution_receipt || fromJSON(inputs.release_options || '{}').customer_execution_receipt }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Release Review Receipt
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && fromJSON(inputs.release_options || '{}').release_review_receipt != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-review-receipt
+          path: supplier-risk-agent-demo/../${{ fromJSON(inputs.release_options || '{}').release_review_receipt }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Release Event Log
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.customer_upload_safety.outcome == 'success' && fromJSON(inputs.release_options || '{}').release_event_log != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-event-log
+          path: supplier-risk-agent-demo/../${{ fromJSON(inputs.release_options || '{}').release_event_log }}
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Release Archive Manifest
+        if: ${{ !cancelled() && steps.release_options.outcome == 'success' && steps.artifact_safety.outcome == 'success' && (inputs.release_target == 'production' || inputs.require_archive_manifest == true) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-archive-manifest
+          path: supplier-risk-agent-demo/release-evidence/release-archive-manifest.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Enforce Release Gate
+        id: release_gate
+        if: ${{ fromJSON(inputs.release_options || '{}').prepare_customer_review != true }}
+        env:
+          CUSTOMER_EXECUTION_ID: ${{ steps.customer_artifact.outputs.customer_execution_id }}
+          TRUSTED_SIGNING_FINGERPRINT: ${{ fromJSON(inputs.release_options || '{}').trusted_signing_fingerprint }}
+          TRUSTED_SIGNING_DIRECTORY: ${{ inputs.trusted_signing_directory }}
+          TRUSTED_DIRECTORY_HASH: ${{ inputs.trusted_directory_hash }}
+          RELEASE_REVIEW_RECEIPT: ${{ fromJSON(inputs.release_options || '{}').release_review_receipt }}
+          RELEASE_BUNDLE_VERIFICATION: ${{ fromJSON(inputs.release_options || '{}').release_bundle_verification }}
+          RELEASE_TENANT_ID: ${{ inputs.release_tenant_id }}
+          CUSTOMER_ACCEPTANCE: ${{ steps.customer_artifact.outputs.customer_acceptance || fromJSON(inputs.release_options || '{}').customer_acceptance }}
+          CUSTOMER_ACCEPTANCE_SLA_POLICY: ${{ fromJSON(inputs.release_options || '{}').customer_acceptance_sla_policy }}
+        run: |
+          args=(--report release-evidence/pilot-readiness.json --target "${{ inputs.release_target }}")
+          if [ "${{ fromJSON(inputs.release_options || '{}').require_signed_evidence }}" = "true" ]; then args+=(--require-signatures); fi
+          if [ -n "$TRUSTED_SIGNING_FINGERPRINT" ]; then args+=(--trusted-signing-fingerprint "$TRUSTED_SIGNING_FINGERPRINT"); fi
+          if [ -n "$TRUSTED_SIGNING_DIRECTORY" ]; then args+=(--trusted-key-directory "../$TRUSTED_SIGNING_DIRECTORY"); fi
+          if [ -n "$TRUSTED_DIRECTORY_HASH" ]; then args+=(--expected-trust-directory-hash "$TRUSTED_DIRECTORY_HASH"); fi
+          if [ "${{ fromJSON(inputs.release_options || '{}').require_independent_review }}" = "true" ]; then args+=(--require-independent-review); fi
+          if [ -n "$RELEASE_REVIEW_RECEIPT" ]; then args+=(--review-receipt "../$RELEASE_REVIEW_RECEIPT"); fi
+          if [ "${{ fromJSON(inputs.release_options || '{}').require_intake_manifest }}" = "true" ]; then args+=(--require-intake-manifest); fi
+          if [ "${{ inputs.require_bundle_verification }}" = "true" ] || [ "${{ inputs.release_target == 'production' || inputs.require_archive_manifest }}" = "true" ]; then
+            args+=(--require-bundle-verification)
+          fi
+          if [ "${{ inputs.release_target }}" = "production" ]; then
+            args+=(--bundle-verification release-evidence/release-bundle-verification.json)
+          elif [ -n "$RELEASE_BUNDLE_VERIFICATION" ]; then
+            args+=(--bundle-verification "../$RELEASE_BUNDLE_VERIFICATION")
+          elif [ "${{ inputs.require_bundle_verification }}" = "true" ] || [ "${{ inputs.release_target == 'production' || inputs.require_archive_manifest }}" = "true" ]; then
+            args+=(--bundle-verification release-evidence/release-bundle-verification.json)
+          fi
+          if [ -n "$CUSTOMER_EXECUTION_ID" ]; then
+            if [ -n "$RELEASE_BUNDLE_VERIFICATION" ] || [ "${{ inputs.require_bundle_verification }}" = "true" ] || [ "${{ inputs.release_target == 'production' || inputs.require_archive_manifest }}" = "true" ]; then
+              args+=(--execution-id "$CUSTOMER_EXECUTION_ID")
+            fi
+          fi
+          if [ -n "$RELEASE_TENANT_ID" ]; then args+=(--tenant-id "$RELEASE_TENANT_ID"); fi
+          if [ -n "$CUSTOMER_ACCEPTANCE" ]; then args+=(--customer-acceptance "../$CUSTOMER_ACCEPTANCE"); fi
+          if [ -n "$CUSTOMER_ACCEPTANCE_SLA_POLICY" ]; then args+=(--customer-acceptance-sla-policy "../$CUSTOMER_ACCEPTANCE_SLA_POLICY"); fi
+          if [ "${{ fromJSON(inputs.release_options || '{}').require_customer_acceptance }}" = "true" ]; then args+=(--require-customer-acceptance); fi
+          if [ "${{ inputs.release_target == 'production' || inputs.require_archive_manifest }}" = "true" ]; then
+            args+=(--require-archive-manifest --archive-manifest release-evidence/release-archive-manifest.json)
+          fi
+          python -m scripts.pilot_release_gate "${args[@]}" --max-age-hours="${PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS:?Missing frozen evidence max age}"
+      - name: Summarize Release Gate
+        if: ${{ !cancelled() }}
+        env:
+          PREPARE_REVIEW: ${{ steps.release_options.outcome == 'success' && fromJSON(inputs.release_options || '{}').prepare_customer_review == true }}
+          GATE_OUTCOME: ${{ steps.release_gate.outcome }}
+          JOB_STATUS: ${{ job.status }}
+          REVIEW_UPLOAD: ${{ steps.review_upload.outcome }}
+          PREFLIGHT_UPLOAD: ${{ steps.preflight_upload.outcome }}
+          RECONCILIATION_UPLOAD: ${{ steps.reconciliation_upload.outcome }}
+          OPTIONS_OUTCOME: ${{ steps.release_options.outcome }}
+          RECEPTION_OUTCOME: ${{ steps.customer_artifact.outcome }}
+          PREFLIGHT_OUTCOME: ${{ steps.customer_preflight.outcome }}
+          PREFLIGHT_SAFETY: ${{ steps.preflight_safety.outcome }}
+          RUNTIME_OUTCOME: ${{ steps.runtime_identity.outcome }}
+          RUNTIME_SAFETY: ${{ steps.runtime_identity_safety.outcome }}
+          REVIEW_OUTCOME: ${{ steps.review_handoff.outcome }}
+          ASSEMBLY_OUTCOME: ${{ steps.assemble_release.outcome }}
+          CUSTOMER_SAFETY: ${{ steps.customer_upload_safety.outcome }}
+          ARTIFACT_SAFETY: ${{ steps.artifact_safety.outcome }}
+          RECONCILIATION_OUTCOME: ${{ steps.reconciliation.outcome }}
+          RECONCILIATION_SAFETY: ${{ steps.reconciliation_safety.outcome }}
+        run: |
+          failed() {
+            if [ "$1" = failure ]; then
+              printf -- '- %s\n' "$2"
+            fi
+          }
+          {
+            echo '## 客户发布门禁'
+            if [ "$PREPARE_REVIEW" = true ]; then
+              if [ "$REVIEW_UPLOAD" = success ] && [ "$JOB_STATUS" = success ]; then
+                echo '独立复核材料已上传。请交由独立复核人核验并签收；本次未执行发布门禁。'
+              else
+                echo '独立复核准备未成功完成；本次未执行发布门禁。'
+              fi
+            elif [ "$GATE_OUTCOME" = success ] && [ "$JOB_STATUS" = success ]; then
+              echo '本次技术发布门禁通过；工作流没有执行部署。'
+              echo '本次未核验独立后置签收。若交付要求后置签收，须先完成 Customer Final Delivery Verification。'
+            elif [ "$GATE_OUTCOME" = failure ]; then
+              echo '发布门禁未通过。请查看 Enforce Release Gate 的核验结果。'
+            elif [ "$GATE_OUTCOME" = skipped ]; then
+              echo '发布门禁未执行。请先处理上游失败步骤。'
+            else
+              echo '发布门禁未确认通过。请查看任务结果。'
+            fi
+            failed "$OPTIONS_OUTCOME" '发布参数：核对目标和强制选项。'
+            failed "$RECEPTION_OUTCOME" '工件接收：按接收步骤的处理建议核对原件。'
+            failed "$PREFLIGHT_OUTCOME" '客户预检：核对客户探针与当前批次证据。'
+            failed "$PREFLIGHT_SAFETY" '预检报告未通过安全检查。'
+            failed "$RUNTIME_OUTCOME" '运行时身份采集：核对目标环境身份和预期版本。'
+            failed "$RUNTIME_SAFETY" '运行时身份报告未通过安全检查。'
+            failed "$REVIEW_OUTCOME" '复核材料准备：核对本批材料及签名。'
+            failed "$REVIEW_UPLOAD" '复核材料上传失败。'
+            failed "$ASSEMBLY_OUTCOME" '组包：核对复核回执、签名和归档输入。'
+            failed "$CUSTOMER_SAFETY" '客户材料未通过上传安全检查。'
+            failed "$ARTIFACT_SAFETY" '发布包或关联报告未通过安全检查。'
+            failed "$RECONCILIATION_OUTCOME" '发布证据对账未通过：核对批次、版本及证据绑定。'
+            failed "$RECONCILIATION_SAFETY" '对账报告未通过安全检查。'
+            if [ "$PREFLIGHT_UPLOAD" = success ]; then echo '- 可下载 `customer-pilot-preflight`。'; fi
+            if [ "$RECONCILIATION_UPLOAD" = success ]; then echo '- 可下载 `release-evidence-reconciliation`。'; fi
+            if [ "$REVIEW_UPLOAD" = success ]; then echo '- 可下载 `customer-review-handoff`。'; fi
+          } >> "$GITHUB_STEP_SUMMARY"

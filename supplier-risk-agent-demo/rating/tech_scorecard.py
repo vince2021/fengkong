@@ -1,7 +1,11 @@
 from __future__ import annotations
+from rating.model_threshold_validation import model_threshold_failure
 
 
 def rate_tech_enterprise(counterparty: dict, config: dict) -> dict:
+    invalid = model_threshold_failure(counterparty, config)
+    if invalid:
+        return invalid
     profile = counterparty.get("tech_enterprise")
     if not profile:
         return {

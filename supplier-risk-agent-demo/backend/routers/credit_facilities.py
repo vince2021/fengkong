@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from backend.counterparty_repository import CounterpartyError, CounterpartyRepository
 from backend.dependencies import get_approval_repository, get_counterparty_repository, get_credit_facility_repository
@@ -45,13 +45,27 @@ def list_risk_events(
     return repository.list_risk_events(principal.tenant_id, counterparty_id=principal.counterparty_id if "client" in principal.roles else None)
 
 
+@router.get("/risk-events/shared-alerts")
+def shared_risk_event_alerts(
+    after: str | None = Query(default=None, min_length=1, max_length=36),
+    repository: CreditFacilityRepository = Depends(get_credit_facility_repository),
+    principal: Principal = Depends(require_permissions("audit:view")),
+) -> dict:
+    if "client" in principal.roles:
+        raise HTTPException(status_code=403, detail="客商身份不能查看租户级预警诊断")
+    return repository.shared_risk_event_alerts(principal.tenant_id, after=after)
+
+
 @router.post("/alerts/{alert_id}/acknowledge")
 def acknowledge_alert(
     alert_id: str,
     repository: CreditFacilityRepository = Depends(get_credit_facility_repository),
     principal: Principal = Depends(require_permissions("facility_alerts:act")),
 ) -> dict:
-    alert = repository.acknowledge_alert(principal.tenant_id, alert_id, principal.name)
+    try:
+        alert = repository.acknowledge_alert(principal.tenant_id, alert_id, principal.name)
+    except ConcurrentUpdateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not alert:
         raise HTTPException(status_code=404, detail="贷后预警不存在")
     return alert
@@ -81,7 +95,10 @@ def scan_facilities(
     repository: CreditFacilityRepository = Depends(get_credit_facility_repository),
     principal: Principal = Depends(require_permissions("facilities:scan")),
 ) -> dict:
-    return repository.scan(principal.tenant_id, principal.name)
+    try:
+        return repository.scan(principal.tenant_id, principal.name)
+    except ConcurrentUpdateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.get("/{facility_id}")

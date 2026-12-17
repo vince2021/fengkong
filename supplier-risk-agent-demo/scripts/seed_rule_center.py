@@ -354,6 +354,8 @@ def main() -> None:
         "--dry-run", action="store_true", help="只校验并展示计划，不写数据库"
     )
     args = parser.parse_args()
+    if not args.dry_run:
+        database.validate_development_seed_configuration()
     result = seed_all(dry_run=args.dry_run)
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

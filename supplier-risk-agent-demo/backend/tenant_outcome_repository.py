@@ -30,6 +30,7 @@ from backend.db_models import (
     TenantSupervisedUpgradeDecisionRecord,
 )
 from backend.repository import AuditRepository, NotificationRepository, _materialize_model_runtime_defaults, content_hash
+from backend.label_evidence import is_customer_label_evidence, label_evidence_provenance, normalize_label_evidence
 from backend.tenant_rollout_repository import TenantRolloutError
 from backend.tenant_rollout_repository import TenantRolloutRepository
 
@@ -99,6 +100,7 @@ class TenantOutcomeRepository:
             })
 
         coverage = monitoring.get("coverage") or {}
+        label_evidence = monitoring.get("label_evidence") or {}
         reasons = []
         if stale_reason:
             status = "evidence_stale"
@@ -119,10 +121,16 @@ class TenantOutcomeRepository:
                 and int(coverage.get("event_count") or 0) >= 5
                 and int(coverage.get("non_event_count") or 0) >= 5
             )
+            customer_label_ready = (
+                not bool(thresholds.get("require_customer_label_evidence"))
+                or int(label_evidence.get("customer_verified_count") or 0) >= int(coverage.get("mature_verified_count") or 0)
+            )
             if run.evidence_level != "supervised":
                 reasons.append("无足量已核验结果标签，仅可作为非监督稳定性诊断")
             elif not coverage_ready:
                 reasons.append("监督快照每侧至少需要 5 个事件和 5 个非事件样本，并提供成熟标签覆盖水位")
+            if not customer_label_ready:
+                reasons.append("冻结门禁要求客户标签证据，但成熟标签中仍有来源未确认或缺失")
             if monitoring.get("degraded_reason"):
                 reasons.append(str(monitoring["degraded_reason"]))
             if untestable:
@@ -131,7 +139,7 @@ class TenantOutcomeRepository:
                 reasons.append("监督证据缺少 AUC")
             if run.evidence_level == "supervised" and metrics.get("ks") is None:
                 reasons.append("监督证据缺少 KS")
-            if run.evidence_level != "supervised" or not coverage_ready or monitoring.get("degraded_reason") or untestable or metrics.get("auc") is None or metrics.get("ks") is None:
+            if run.evidence_level != "supervised" or not coverage_ready or not customer_label_ready or monitoring.get("degraded_reason") or untestable or metrics.get("auc") is None or metrics.get("ks") is None:
                 status = "at_risk"
             else:
                 status = "accepted"
@@ -143,6 +151,7 @@ class TenantOutcomeRepository:
             "governance_status": run.governance_status, "run_status": run.status,
             "evidence_level": run.evidence_level, "thresholds": thresholds,
             "metrics": metrics, "checks": checks, "coverage": coverage,
+            "label_evidence": label_evidence,
             "status": status, "reasons": reasons,
         }
         return {**payload, "gate_hash": content_hash(payload)}
@@ -154,6 +163,26 @@ class TenantOutcomeRepository:
         except (TypeError, ValueError):
             return None
         return number if math.isfinite(number) else None
+
+    @staticmethod
+    def _label_evidence_coverage(rows: list[TenantOutcomeLabelRecord]) -> dict:
+        """Summarize provenance for the exact immutable labels in a run."""
+        counts: dict[str, int] = {}
+        for row in rows:
+            provenance = label_evidence_provenance((row.canonical_evidence_json or {}).get("label_evidence"))
+            counts[provenance] = counts.get(provenance, 0) + 1
+        return {
+            "provenance_counts": counts,
+            "customer_verified_count": sum(
+                count for provenance, count in counts.items()
+                if provenance in {"customer_confirmed", "customer_system"}
+            ),
+            "missing_count": counts.get("missing", 0),
+            "all_customer_verified": bool(rows) and all(
+                is_customer_label_evidence((row.canonical_evidence_json or {}).get("label_evidence"))
+                for row in rows
+            ),
+        }
 
     @classmethod
     def _monitoring_metric_values(cls, monitoring: dict) -> dict:
@@ -320,6 +349,7 @@ class TenantOutcomeRepository:
             events = sum(bool(row.observed_event) for row in arm_labels)
             non_events = len(arm_labels) - events
             supervised = events >= 5 and non_events >= 5
+            label_evidence = self._label_evidence_coverage(arm_labels)
             arm_routes = [row for row in routes if row.selected_arm == arm]
             completed_routes = [row for row in arm_routes if row.status == "completed"]
             monitoring = {
@@ -330,6 +360,7 @@ class TenantOutcomeRepository:
                                     "evidence_hashes": sorted(row.evidence_hash for row in arm_routes)},
                 "coverage": {"route_count": len(arm_routes), "completed_count": len(completed_routes),
                              "mature_verified_count": len(arm_labels), "event_count": events, "non_event_count": non_events},
+                "label_evidence": label_evidence,
                 "score_distribution": rollout_metrics[arm]["score_distribution"],
                 "rating_distribution": TenantRolloutRepository._distribution([row.rating or "unknown" for row in completed_routes]),
                 "admission_distribution": rollout_metrics[arm]["admission_distribution"],
@@ -966,6 +997,10 @@ class TenantOutcomeRepository:
             "label_definition_version": definition.version,
             "label_definition_hash": definition.config_hash,
         }
+        try:
+            payload["label_evidence"] = normalize_label_evidence(payload.get("label_evidence"))
+        except ValueError as exc:
+            raise TenantRolloutError("OUTCOME_LABEL_EVIDENCE_INVALID", str(exc), 422) from exc
         self._assert_source_allowed(definition, payload["source"])
         canonical = self._canonical_import_payload(payload)
         payload_hash = content_hash(canonical)
@@ -1022,6 +1057,7 @@ class TenantOutcomeRepository:
                 "source": payload["source"],
                 "label_definition": payload["label_definition"],
                 "label_definition_id": definition.id,
+                "label_evidence": row.get("label_evidence") or payload.get("label_evidence"),
             }
             try:
                 with self.session.begin_nested():
@@ -1082,6 +1118,7 @@ class TenantOutcomeRepository:
             "rejected_count": rejected_count,
             "corrected_count": 0,
             "payload_hash": payload_hash,
+            "label_evidence": payload.get("label_evidence"),
             "results": results,
             "status": status,
             "completed_at": completed_at.isoformat(),
@@ -1148,6 +1185,10 @@ class TenantOutcomeRepository:
             "label_definition_version": definition.version,
             "label_definition_hash": definition.config_hash,
         }
+        try:
+            payload["label_evidence"] = normalize_label_evidence(payload.get("label_evidence"))
+        except ValueError as exc:
+            raise TenantRolloutError("OUTCOME_LABEL_EVIDENCE_INVALID", str(exc), 422) from exc
         canonical = self._canonical_label_payload(payload)
         payload_hash = content_hash(canonical)
         existing = self.session.scalar(select(TenantOutcomeLabelRecord).where(
@@ -1223,7 +1264,8 @@ class TenantOutcomeRepository:
             routing_evidence_hash=route.evidence_hash,
             execution_evidence_hash=execution.evidence_hash if execution else None,
             selected_assets_hash=route.selected_assets_hash, import_batch_id=import_batch_id,
-            supersedes_label_id=supersedes_label_id, correction_reason=correction_reason,
+            supersedes_label_id=supersedes_label_id, label_evidence=payload.get("label_evidence"),
+            correction_reason=correction_reason,
         )
         record = TenantOutcomeLabelRecord(
             id=str(uuid4()), tenant_id=tenant_id, policy_id=policy_id, routing_decision_id=route.id,
@@ -1321,6 +1363,10 @@ class TenantOutcomeRepository:
             "loss_amount": payload.get("loss_amount"),
             "exposure_amount": payload.get("exposure_amount"),
             "evidence_reference": payload["evidence_reference"],
+            # A correction is a new immutable fact.  Preserve an explicitly
+            # supplied provenance contract instead of silently dropping it
+            # when the replacement label is created.
+            "label_evidence": payload.get("label_evidence"),
         }
         now = self._now()
         record.record_status = "superseded"
@@ -1483,6 +1529,7 @@ class TenantOutcomeRepository:
             "execution_linked_count": sum(row.link_status == "decision_execution" for row in mature),
             "route_only_count": sum(row.link_status == "route_only" for row in mature),
         }
+        coverage["label_evidence"] = self._label_evidence_coverage(mature)
         supervised_ready = (
             len(mature) >= config["min_mature_samples"]
             and all(arm_metrics[arm]["auc"] is not None and arm_metrics[arm]["ks"] is not None for arm in arm_metrics)
@@ -1606,6 +1653,10 @@ class TenantOutcomeRepository:
             raise TenantRolloutError("SUPERVISED_EVIDENCE_CONFLICT", "监督评估证据哈希已变化，请刷新后重试", 409)
         if record.status != "approved" or record.governance_decision != "promote_candidate":
             raise TenantRolloutError("SUPERVISED_PROMOTION_NOT_APPROVED", "只有已批准且治理意见为建议晋级的监督评估才能生成变更草稿", 422)
+        if (policy.thresholds_json or {}).get("require_customer_label_evidence"):
+            label_evidence = (record.coverage_json or {}).get("label_evidence") or {}
+            if not label_evidence.get("all_customer_verified"):
+                raise TenantRolloutError("SUPERVISED_LABEL_EVIDENCE_INSUFFICIENT", "当前发布门禁要求客户标签证据，但监督评估中仍有未确认来源的成熟标签", 422)
         comparison = (record.metrics_json or {}).get("comparison") or {}
         if comparison.get("promotion_readiness") != "ready":
             raise TenantRolloutError("SUPERVISED_RELIABILITY_INSUFFICIENT", "监督证据仍为方向性结论，未达到升级草稿的统计可靠性门槛", 422)
@@ -1817,6 +1868,7 @@ class TenantOutcomeRepository:
                 execution_evidence_hash=record.execution_evidence_hash,
                 selected_assets_hash=record.selected_assets_hash,
                 import_batch_id=record.import_batch_id, supersedes_label_id=record.supersedes_label_id,
+                label_evidence=(record.canonical_evidence_json or {}).get("label_evidence"),
                 correction_reason=record.correction_reason,
             )
             if record.canonical_evidence_json != canonical or content_hash(record.canonical_evidence_json or {}) != record.evidence_hash:
@@ -2165,7 +2217,7 @@ class TenantOutcomeRepository:
 
     @staticmethod
     def _canonical_label_payload(payload: dict) -> dict:
-        return {
+        canonical = {
             "source": payload["source"], "external_label_id": payload["external_label_id"],
             "routing_decision_id": payload["routing_decision_id"], "counterparty_id": payload["counterparty_id"],
             "label_definition": payload["label_definition"], "observed_event": payload["observed_event"],
@@ -2177,6 +2229,9 @@ class TenantOutcomeRepository:
             "exposure_amount": TenantOutcomeRepository._decimal_text(payload.get("exposure_amount")),
             "evidence_reference": payload["evidence_reference"],
         }
+        if payload.get("label_evidence") is not None:
+            canonical["label_evidence"] = deepcopy(payload["label_evidence"])
+        return canonical
 
     @classmethod
     def _canonical_evidence_payload(cls, *, tenant_id: str, policy_id: str, routing_decision_id: str,
@@ -2189,6 +2244,7 @@ class TenantOutcomeRepository:
                                      routing_evidence_hash: str, execution_evidence_hash: str | None,
                                      selected_assets_hash: str, import_batch_id: str | None = None,
                                      supersedes_label_id: str | None = None,
+                                     label_evidence: dict | None = None,
                                      correction_reason: str | None = None) -> dict:
         payload = {
             "schema_version": "tenant-outcome-label-v4",
@@ -2211,11 +2267,13 @@ class TenantOutcomeRepository:
         if import_batch_id or supersedes_label_id:
             payload.update({"import_batch_id": import_batch_id, "supersedes_label_id": supersedes_label_id,
                             "correction_reason": correction_reason})
+        if label_evidence is not None:
+            payload["label_evidence"] = deepcopy(label_evidence)
         return payload
 
     @staticmethod
     def _canonical_import_payload(payload: dict) -> dict:
-        return {
+        canonical = {
             "import_key": payload["import_key"],
             "source": payload["source"],
             "label_definition": payload["label_definition"],
@@ -2230,8 +2288,12 @@ class TenantOutcomeRepository:
                 "label_definition_id": payload.get("label_definition_id"),
                 "label_definition_version": payload.get("label_definition_version"),
                 "label_definition_hash": payload.get("label_definition_hash"),
+                "label_evidence": row.get("label_evidence") or payload.get("label_evidence"),
             }) for row in payload["outcomes"]],
         }
+        if payload.get("label_evidence") is not None:
+            canonical["label_evidence"] = deepcopy(payload["label_evidence"])
+        return canonical
 
     @staticmethod
     def _decimal_text(value) -> str | None:
@@ -2629,6 +2691,7 @@ class TenantOutcomeRepository:
             "loss_amount": float(record.loss_amount) if record.loss_amount is not None else None,
             "exposure_amount": float(record.exposure_amount) if record.exposure_amount is not None else None,
             "evidence_reference": record.evidence_reference, "link_status": record.link_status,
+            "label_evidence": deepcopy((record.canonical_evidence_json or {}).get("label_evidence")),
             "selected_arm": record.selected_arm, "model_key": record.model_key, "model_version": record.model_version,
             "predicted_score": float(record.predicted_score), "risk_score": float(record.risk_score),
             "rating": record.rating, "admission": record.admission,

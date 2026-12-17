@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from backend.dependencies import get_notification_delivery_repository, get_notification_repository
 from backend.notification_delivery_repository import NotificationDeliveryError, NotificationDeliveryRepository
 from backend.repository import NotificationRepository
-from backend.schemas import TenantNotificationChannelCreate, TenantNotificationChannelUpdate, TenantNotificationDeliveryAction, TenantNotificationDispatchRequest
+from backend.schemas import TenantNotificationChannelCreate, TenantNotificationChannelRotateSecret, TenantNotificationChannelUpdate, TenantNotificationDeliveryAction, TenantNotificationDispatchRequest
 from backend.security import Principal, require_permissions
 
 
@@ -58,6 +58,22 @@ def test_notification_channel(
     try:
         return repository.test_channel(
             principal.tenant_id, channel_id, body.expected_row_version, principal.subject,
+        )
+    except NotificationDeliveryError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@router.post("/channels/{channel_id}/rotate-secret")
+def rotate_notification_channel_secret(
+    channel_id: str,
+    body: TenantNotificationChannelRotateSecret,
+    repository: NotificationDeliveryRepository = Depends(get_notification_delivery_repository),
+    principal: Principal = Depends(require_permissions("notification_channels:manage")),
+) -> dict:
+    try:
+        return repository.rotate_channel_secret(
+            principal.tenant_id, channel_id, body.expected_row_version,
+            body.secret_reference, body.reason, principal.subject,
         )
     except NotificationDeliveryError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

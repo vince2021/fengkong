@@ -4,11 +4,53 @@ import os
 from pathlib import Path
 from typing import Protocol
 
+from botocore.exceptions import BotoCoreError, ClientError
+
+
+class ObjectStorageUnavailableError(RuntimeError):
+    """The operation did not succeed; do not expose SDK or endpoint details."""
+
+    def __init__(self) -> None:
+        super().__init__("对象存储暂不可用，请联系管理员核查连接、权限和存储配置")
+
 
 class ObjectStorage(Protocol):
-    def put(self, key: str, content: bytes, content_type: str) -> None: ...
-    def get(self, key: str) -> bytes: ...
-    def delete(self, key: str) -> None: ...
+    def put(self, key: str, content: bytes, content_type: str) -> str | None: ...
+    def get(self, key: str, *, version_id: str | None = None) -> bytes: ...
+    def delete(self, key: str, *, version_id: str | None = None) -> None: ...
+
+
+def _version_id(value: object) -> str | None:
+    if value is None or value == "null":
+        return None
+    if not isinstance(value, str) or not 1 <= len(value) <= 1024 or any(not 33 <= ord(c) <= 126 for c in value):
+        raise ObjectStorageUnavailableError()
+    return value
+
+
+def _version_parameters(version_id: str | None) -> dict:
+    if version_id is None:
+        return {}
+    if _version_id(version_id) != version_id:
+        raise ObjectStorageUnavailableError()
+    return {"VersionId": version_id}
+
+
+def read_document_object(storage: ObjectStorage, document: dict) -> bytes:
+    """All ordinary-document consumers must honor a stored version binding."""
+    return read_stored_object(storage, document["object_key"], document.get("object_version_id"))
+
+
+def read_stored_object(storage: ObjectStorage, key: str, version_id: str | None = None) -> bytes:
+    return storage.get(key, version_id=version_id) if version_id is not None else storage.get(key)
+
+
+def delete_stored_object(storage: ObjectStorage, key: str, version_id: str | None) -> None:
+    """Compensate only the exact version returned by this upload."""
+    if version_id is None:
+        storage.delete(key)
+    else:
+        storage.delete(key, version_id=version_id)
 
 
 class LocalObjectStorage:
@@ -21,13 +63,17 @@ class LocalObjectStorage:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
 
-    def get(self, key: str) -> bytes:
+    def get(self, key: str, *, version_id: str | None = None) -> bytes:
+        if version_id is not None:
+            raise ObjectStorageUnavailableError()
         path = self._resolve(key)
         if not path.exists():
             raise FileNotFoundError(key)
         return path.read_bytes()
 
-    def delete(self, key: str) -> None:
+    def delete(self, key: str, *, version_id: str | None = None) -> None:
+        if version_id is not None:
+            raise ObjectStorageUnavailableError()
         path = self._resolve(key)
         if path.exists():
             path.unlink()
@@ -52,14 +98,39 @@ class S3ObjectStorage:
             aws_secret_access_key=os.getenv("S3_SECRET_ACCESS_KEY"),
         )
 
-    def put(self, key: str, content: bytes, content_type: str) -> None:
-        self.client.put_object(Bucket=self.bucket, Key=key, Body=content, ContentType=content_type)
+    def put(self, key: str, content: bytes, content_type: str) -> str | None:
+        try:
+            response = self.client.put_object(Bucket=self.bucket, Key=key, Body=content, ContentType=content_type)
+            return _version_id(response.get("VersionId"))
+        except (BotoCoreError, ClientError, OSError) as exc:
+            raise ObjectStorageUnavailableError() from exc
 
-    def get(self, key: str) -> bytes:
-        return self.client.get_object(Bucket=self.bucket, Key=key)["Body"].read()
+    def get(self, key: str, *, version_id: str | None = None) -> bytes:
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=key, **_version_parameters(version_id))
+            body = response["Body"]
+            try:
+                if version_id is not None and response.get("VersionId") != version_id:
+                    raise ObjectStorageUnavailableError()
+                return body.read()
+            finally:
+                body.close()
+        except ClientError as exc:
+            # AccessDenied, NoSuchBucket and outages are not missing documents.
+            # Generic 404/NotFound can come from a wrong endpoint or proxy.
+            # Require the S3 object-specific code and its HTTP status.
+            if (exc.response.get("Error", {}).get("Code") in ({"NoSuchKey", "NoSuchVersion"} if version_id is not None else {"NoSuchKey"})
+                    and exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404):
+                raise FileNotFoundError("对象不存在") from exc
+            raise ObjectStorageUnavailableError() from exc
+        except (BotoCoreError, OSError) as exc:
+            raise ObjectStorageUnavailableError() from exc
 
-    def delete(self, key: str) -> None:
-        self.client.delete_object(Bucket=self.bucket, Key=key)
+    def delete(self, key: str, *, version_id: str | None = None) -> None:
+        try:
+            self.client.delete_object(Bucket=self.bucket, Key=key, **_version_parameters(version_id))
+        except (BotoCoreError, ClientError, OSError) as exc:
+            raise ObjectStorageUnavailableError() from exc
 
 
 def build_object_storage() -> ObjectStorage:

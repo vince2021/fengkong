@@ -160,13 +160,14 @@ class TestTenantNotificationDelivery(unittest.TestCase):
             content = b'{"accepted":true}'
 
             def __init__(self, event_id: str):
-                self.headers = {"X-Hengxin-Event-Id": event_id}
+                self.headers = {"x-hengxin-event-id": event_id}
+                self.connected_address = "8.8.8.8"
 
         def respond(*_args, **kwargs):
             return Response(kwargs["headers"]["X-Hengxin-Webhook-Id"])
 
         with patch.dict(os.environ, {"TENANT_NOTIFICATION_WEBHOOK_SECRET": "live-test-secret"}), patch(
-            "backend.notification_delivery_repository.httpx.post", side_effect=respond,
+            "backend.notification_delivery_repository.post_webhook", side_effect=respond,
         ):
             with TestClient(app) as client:
                 channel = client.post("/api/v1/notifications/channels", json=live, headers=HEADERS).json()
@@ -201,6 +202,58 @@ class TestTenantNotificationDelivery(unittest.TestCase):
                     headers=HEADERS,
                 )
                 self.assertEqual(changed.status_code, 409)
+
+    def test_secret_rotation_increments_generation_disables_channel_and_requires_retest(self):
+        live = self._channel(
+            name="轮换密钥正式渠道", delivery_mode="live",
+            endpoint_url="https://hooks.example.com/model-risk", sandbox_status_sequence=[200],
+        )
+
+        def respond(*_args, **kwargs):
+            from backend.webhook_transport import WebhookResponse
+            return WebhookResponse(200, {"x-hengxin-event-id": kwargs["headers"]["X-Hengxin-Webhook-Id"]}, b"OK", "8.8.8.8")
+
+        with patch.dict(os.environ, {
+            "TENANT_NOTIFICATION_WEBHOOK_SECRET": "live-test-secret",
+            "TENANT_NOTIFICATION_WEBHOOK_SECRET_NEXT": "live-test-secret-next",
+        }), patch("backend.notification_delivery_repository.post_webhook", side_effect=respond):
+            with TestClient(app) as client:
+                channel = client.post("/api/v1/notifications/channels", json=live, headers=HEADERS).json()
+                tested = client.post(
+                    f"/api/v1/notifications/channels/{channel['id']}/test",
+                    json={"expected_row_version": channel["row_version"]}, headers=HEADERS,
+                )
+                self.assertTrue(tested.json()["passed"])
+                enabled = client.put(
+                    f"/api/v1/notifications/channels/{channel['id']}",
+                    json={**live, "status": "active", "expected_row_version": channel["row_version"]},
+                    headers=HEADERS,
+                )
+                self.assertEqual(enabled.status_code, 200, enabled.text)
+                rotated = client.post(
+                    f"/api/v1/notifications/channels/{channel['id']}/rotate-secret",
+                    json={
+                        "secret_reference": "env:TENANT_NOTIFICATION_WEBHOOK_SECRET_NEXT",
+                        "reason": "密钥定期轮换",
+                        "expected_row_version": enabled.json()["row_version"],
+                    }, headers=HEADERS,
+                )
+                self.assertEqual(rotated.status_code, 200, rotated.text)
+                rotated_body = rotated.json()
+                self.assertEqual(rotated_body["status"], "disabled")
+                self.assertEqual(rotated_body["secret_generation"], 2)
+                self.assertEqual(rotated_body["preflight_status"], "required")
+                self.assertNotIn("live-test-secret", rotated.text)
+
+                stale = client.post(
+                    f"/api/v1/notifications/channels/{channel['id']}/rotate-secret",
+                    json={
+                        "secret_reference": "env:TENANT_NOTIFICATION_WEBHOOK_SECRET",
+                        "reason": "过期版本测试",
+                        "expected_row_version": enabled.json()["row_version"],
+                    }, headers=HEADERS,
+                )
+                self.assertEqual(stale.status_code, 409)
 
     def test_operations_summary_detects_dead_letter_sla_incident(self):
         self._notification()

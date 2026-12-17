@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.counterparty_repository import CounterpartyRepository
-from backend.database import SessionLocal, initialize_database
+from backend.database import SessionLocal, validate_development_seed_configuration
 from backend.db_models import CounterpartyRecord
 
 
@@ -61,7 +61,7 @@ def seed_development_counterparties(session: Session) -> int:
 
 
 def main() -> None:
-    initialize_database()
+    validate_development_seed_configuration()
     with SessionLocal() as session:
         created = seed_development_counterparties(session)
     print(f"Seeded {created} development counterparty records.")

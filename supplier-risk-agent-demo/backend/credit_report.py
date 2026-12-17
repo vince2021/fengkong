@@ -122,6 +122,7 @@ def build_credit_report_snapshot(
                 "document_type": item["document_type"],
                 "original_name": item["original_name"],
                 "sha256": item["sha256"],
+                **({"object_version_id": item["object_version_id"]} if item.get("object_version_id") is not None else {}),
                 "status": item["status"],
                 "created_at": item.get("created_at"),
             }

@@ -3,12 +3,15 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
-from math import isfinite
 from typing import Any
 
 from rating.explanations import split_explanations
 from rating.rules import apply_rule_actions, evaluate_strong_rules, get_field_value
 from rating.strategies import apply_strategy_mapping, get_mapping_for_score
+from rating.model_threshold_validation import model_threshold_failure
+from rating.scorecard_validation import validate_scorecard
+from rating.scorecard_input import ScorecardInputError, matching_scorecard_bin
+from rating.scorecard_calculation import ScorecardCalculationError, calculate_scorecard_scores
 
 
 def stable_hash(value: Any) -> str:
@@ -25,44 +28,42 @@ def validate_scorecard_binding(binding: Any) -> list[str]:
     missing = sorted(required - set(binding))
     if missing:
         return [f"评分卡绑定缺少字段：{','.join(missing)}"]
-    if stable_hash(binding["config"]) != binding["config_hash"]:
-        return ["评分卡绑定配置哈希不一致"]
     config = binding["config"]
+    if not isinstance(config, dict):
+        return ["评分卡绑定配置必须是JSON对象"]
+    if stable_hash(config) != binding["config_hash"]:
+        return ["评分卡绑定配置哈希不一致"]
     if binding["code"] != config.get("code"):
         return ["评分卡绑定编码与配置不一致"]
-    indicators = config.get("indicators")
-    if not isinstance(indicators, list) or not indicators:
-        return ["评分卡绑定没有可执行指标"]
-    for item in indicators:
-        if not str(item.get("field_path") or "").strip():
-            return [f"评分卡指标 {item.get('indicator_code', '未知')} 缺少字段路径"]
-    return []
+    return validate_scorecard(config)["errors"]
 
 
 def rate_governed_scorecard(counterparty: dict, config: dict) -> dict:
+    invalid = model_threshold_failure(counterparty, config)
+    if invalid:
+        return invalid
     binding = config.get("scorecard_binding")
-    errors = validate_scorecard_binding(binding)
+    errors = validate_scorecard_binding(binding) if binding is not None else ["评分卡绑定不能为空"]
     if errors:
-        return {"ok": False, "error": "；".join(errors), "counterparty_id": counterparty.get("id")}
+        return {"ok": False, "error_code": "SCORECARD_CONFIG_INVALID", "error": "；".join(errors), "counterparty_id": counterparty.get("id")}
     definition = binding["config"]
+    details, input_errors = [], []
+    for item in definition["indicators"]:
+        try:
+            details.append(evaluate_scorecard_indicator(counterparty, item))
+        except ScorecardInputError as exc:
+            input_errors.append(exc.issue)
+    if input_errors:
+        return {"ok": False, "error_code": "RATING_INPUT_INVALID", "input_errors": input_errors,
+            "error": "治理评分卡输入无效：" + "；".join(row["field_path"] for row in input_errors[:5]),
+            "counterparty_id": counterparty.get("id")}
     try:
-        details = [_evaluate_indicator(counterparty, item) for item in definition["indicators"]]
-    except (TypeError, ValueError) as exc:
-        return {"ok": False, "error": str(exc), "counterparty_id": counterparty.get("id")}
-    total_weight = sum(float(item["weight"]) for item in definition["indicators"])
-    if not isfinite(total_weight) or total_weight <= 0:
-        return {"ok": False, "error": "评分卡指标权重合计必须大于 0", "counterparty_id": counterparty.get("id")}
-
-    raw_score = sum(item["score"] * item["weight"] for item in details) / total_weight
-    theoretical_min = sum(min(float(row["score"]) for row in item["bins"]) * float(item["weight"]) for item in definition["indicators"]) / total_weight
-    theoretical_max = sum(max(float(row["score"]) for row in item["bins"]) * float(item["weight"]) for item in definition["indicators"]) / total_weight
-    if theoretical_max <= theoretical_min:
-        return {"ok": False, "error": "评分卡理论分数范围无效", "counterparty_id": counterparty.get("id")}
-    normalized = max(0.0, min(100.0, (raw_score - theoretical_min) / (theoretical_max - theoretical_min) * 100))
+        calculated = calculate_scorecard_scores(definition, details)
+    except ScorecardCalculationError as exc:
+        return {"ok": False, "error_code": "SCORECARD_CALCULATION_INVALID", "error": str(exc), "counterparty_id": counterparty.get("id")}
+    raw_score, theoretical_min, theoretical_max = calculated["raw"], calculated["low"], calculated["high"]
+    normalized, scaled = calculated["normalized"], calculated["scaled"]
     scale = definition["score_scale"]
-    if not bool(scale.get("higher_is_better", True)):
-        normalized = 100 - normalized
-    scaled = float(scale["min"]) + normalized / 100 * (float(scale["max"]) - float(scale["min"]))
     total_score = round(normalized, 1)
     rating = get_mapping_for_score(total_score, config["strategy_mapping"])["rating"]
     strategy = apply_strategy_mapping(counterparty, rating, config)
@@ -104,19 +105,15 @@ def rate_governed_scorecard(counterparty: dict, config: dict) -> dict:
     }
 
 
-def _evaluate_indicator(counterparty: dict, item: dict) -> dict:
-    value = get_field_value(counterparty, item["field_path"])
-    selected = None
-    if value is None:
-        selected = next((row for row in item["bins"] if row["kind"] == "missing"), None)
-    else:
-        for row in item["bins"]:
-            if row["kind"] == "range" and _in_range(value, row):
-                selected = row; break
-            if row["kind"] == "category" and _in_category(value, row.get("values") or []):
-                selected = row; break
-    if selected is None:
-        raise ValueError(f"指标 {item['indicator_code']} 的值未命中任何分箱")
+def evaluate_scorecard_indicator(counterparty: dict, item: dict) -> dict:
+    return evaluate_scorecard_value(get_field_value(counterparty, item["field_path"]), item)
+
+
+def evaluate_scorecard_value(value: Any, item: dict) -> dict:
+    index = matching_scorecard_bin(value, item)
+    if index is None:
+        raise ScorecardInputError(item, "FIELD_REQUIRED" if value is None else "NO_MATCHING_BIN")
+    selected = item["bins"][index]
     weight = float(item["weight"])
     return {
         "indicator_code": item["indicator_code"], "indicator_version": item["indicator_version"],
@@ -126,22 +123,6 @@ def _evaluate_indicator(counterparty: dict, item: dict) -> dict:
         "max_score": max(float(row["score"]) for row in item["bins"]),
         "weighted_score": round(float(selected["score"]) * weight, 4), "missing": value is None,
     }
-
-
-def _in_range(value: Any, row: dict) -> bool:
-    try:
-        actual = float(value)
-    except (TypeError, ValueError):
-        return False
-    lower, upper = row.get("lower"), row.get("upper")
-    lower_ok = lower is None or actual > float(lower) or bool(row.get("lower_inclusive", True)) and actual == float(lower)
-    upper_ok = upper is None or actual < float(upper) or bool(row.get("upper_inclusive", False)) and actual == float(upper)
-    return lower_ok and upper_ok
-
-
-def _in_category(value: Any, expected: list) -> bool:
-    actual = str(value).strip().lower()
-    return actual in {str(item).strip().lower() for item in expected}
 
 
 def _explanation(item: dict) -> dict:

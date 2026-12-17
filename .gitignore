@@ -24,3 +24,7 @@ build/
 .streamlit/secrets.toml
 supplier-risk-agent-demo/output/
 supplier-risk-agent-demo/tmp/
+_customer-evidence/
+supplier-risk-agent-demo/customer-review-handoff/
+supplier-risk-agent-demo/customer-release-resume/
+supplier-risk-agent-demo/customer-evidence-run/

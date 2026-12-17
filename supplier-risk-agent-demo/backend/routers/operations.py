@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -8,6 +9,7 @@ from sqlalchemy.orm import Session
 from backend.database import get_db_session
 from backend.dependencies import get_document_repository
 from backend.repository import ConcurrentUpdateError, DocumentRepository
+from backend.release_readiness import load_release_operations
 from backend.jobs.sla_scan import SlaScanExecutionConflict, SlaScanLeaseLost, SlaScanLeaseReleaseConflict, SlaScanLeaseReleaseNotFound, SlaScanRetryConflict, SlaScanRetryNotFound, force_release_scan_lease, retry_failed_sla_scan, run_manual_sla_scan
 from backend.schemas import DocumentCorrectionActionRequest, PersonalTaskAssignmentRequest, SlaScanLeaseReleaseRequest, SlaScanRetryRequest, SupervisorTaskReleaseRequest, SupervisorTaskReminderRequest
 from backend.security import Principal, require_permissions
@@ -16,6 +18,41 @@ from backend.task_assignment import TaskAssignmentConflict, TaskAssignmentForbid
 
 
 router = APIRouter(prefix="/operations", tags=["operations"])
+
+
+@router.get("/release-readiness")
+def release_readiness(
+    principal: Principal = Depends(require_permissions("audit:view")),
+) -> dict:
+    """Expose only the sanitized mounted release report to audit-capable users."""
+    return load_release_operations(
+        os.getenv("PILOT_READINESS_REPORT_PATH"),
+        preflight_path=os.getenv("PILOT_PREFLIGHT_REPORT_PATH"),
+        custody_path=os.getenv("PILOT_CUSTODY_MANIFEST_PATH"),
+        customer_execution_chain_path=os.getenv("PILOT_CUSTOMER_EXECUTION_CHAIN_PATH"),
+        archive_path=os.getenv("PILOT_RELEASE_ARCHIVE_PATH"),
+        archive_history_path=os.getenv("PILOT_RELEASE_ARCHIVE_HISTORY_PATH"),
+        event_log_path=os.getenv("PILOT_RELEASE_EVENT_LOG_PATH"),
+        acceptance_path=os.getenv("PILOT_CUSTOMER_ACCEPTANCE_PATH"),
+        evidence_max_age=os.getenv("PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS"),
+        final_acceptance_policy=os.getenv("PILOT_FINAL_ACCEPTANCE_POLICY"),
+        final_acceptance_paths={
+            "record": os.getenv("PILOT_FINAL_ACCEPTANCE_PATH"),
+            "bundle": os.getenv("PILOT_FINAL_BUNDLE_PATH"),
+            "reconciliation": os.getenv("PILOT_FINAL_RECONCILIATION_PATH"),
+            "signature": os.getenv("PILOT_FINAL_ACCEPTANCE_SIGNATURE_PATH"),
+            "trust_directory": os.getenv("PILOT_FINAL_ACCEPTANCE_TRUST_DIRECTORY_PATH"),
+            "trust_hash": os.getenv("PILOT_FINAL_ACCEPTANCE_TRUST_DIRECTORY_HASH"),
+            "delivery_summary": os.getenv("PILOT_FINAL_DELIVERY_SUMMARY_PATH"),
+            "delivery_summary_hash": os.getenv("PILOT_FINAL_DELIVERY_SUMMARY_SHA256"),
+        },
+        acceptance_sla_policy_path=os.getenv("PILOT_CUSTOMER_ACCEPTANCE_SLA_POLICY_PATH"),
+        expected_tenant_id=principal.tenant_id,
+        trust_directory_path=os.getenv("PILOT_RELEASE_TRUST_DIRECTORY_PATH"),
+        expected_trust_directory_hash=os.getenv("PILOT_RELEASE_TRUST_DIRECTORY_HASH"),
+        acceptance_submission_sla_hours=os.getenv("PILOT_CUSTOMER_ACCEPTANCE_SUBMISSION_SLA_HOURS"),
+        acceptance_remediation_sla_hours=os.getenv("PILOT_CUSTOMER_ACCEPTANCE_REMEDIATION_SLA_HOURS"),
+    )
 
 
 @router.get("/sla/summary")
@@ -152,7 +189,7 @@ def scan_sla(
         return run_manual_sla_scan(session, principal.tenant_id, actor=principal.name)
     except SlaScanExecutionConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except SlaScanLeaseLost as exc:
+    except (SlaScanLeaseLost, ConcurrentUpdateError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 

@@ -13,9 +13,12 @@ from rating.enterprise_indicator_pool import get_model_indicator_selection
 from rating.expression_engine import (
     ExpressionSecurityError,
     ExpressionSyntaxError,
+    MissingExpressionFieldError,
     evaluate_expression,
 )
 from rating.rules import get_field_value
+from rating.screening_input_validation import ScreeningInputError, validate_screening_value
+from rating.screening_input_contract import validated_screening_contracts
 
 
 class IndicatorDependencyError(ValueError):
@@ -31,6 +34,18 @@ class MissingDependencyError(IndicatorDependencyError):
 
 
 _LAYER_ORDER = {"atomic": 0, "derived": 1, "composite": 2}
+
+
+class _IndicatorExpressionContext(dict):
+    """Track actual reads so short-circuited dependencies are not blamed."""
+
+    def __init__(self, values: dict):
+        super().__init__(values)
+        self.accessed: set[str] = set()
+
+    def __getitem__(self, key):
+        self.accessed.add(key)
+        return super().__getitem__(key)
 
 
 def load_active_indicators(
@@ -149,6 +164,8 @@ def _apply_scoring(
     elif score_type in {"boolean_hit", "composite_boolean"}:
         actual = bool(value)
         for band in bands:
+            if not isinstance(band["value"], bool):
+                raise ValueError("布尔分箱边界必须使用 true/false")
             if _matches_numeric_band(
                 actual,
                 str(band["operator"]),
@@ -194,8 +211,23 @@ def evaluate_indicator(
         else 1.0
     )
     value: Any = None
+    evaluation_status = "evaluated"
+    error_code = None
+    missing_inputs: list[str] = []
+    expression_context = None
 
     try:
+        # New declarations narrow accepted types without changing historical assets.
+        contracts = validated_screening_contracts({"layer": indicator.layer,
+            "field_path": indicator.field_path, "data_type": getattr(indicator, "data_type", None),
+            "scoring_json": scoring_json})
+        for binding in contracts:
+            actual = get_field_value(counterparty, binding["field_path"])
+            if actual is not None and (
+                binding["data_type"] == "boolean" and not isinstance(actual, bool)
+                or binding["data_type"] == "numeric" and (isinstance(actual, bool) or not isinstance(actual, (int, float)))
+            ):
+                raise ScreeningInputError("INDICATOR_INPUT_TYPE_INVALID")
         input_fields = scoring_json.get("input_fields")
         if (
             scoring_json.get("type") == "composite_boolean"
@@ -206,32 +238,52 @@ def evaluate_indicator(
                 get_field_value(counterparty, str(field_path))
                 for field_path in input_fields
             ]
+            missing_inputs = [str(path) for path, actual in zip(input_fields, input_values) if actual is None]
             value = None if any(item is None for item in input_values) else input_values
         elif indicator.layer == "atomic":
             if not indicator.field_path:
                 raise ValueError("原子指标缺少字段路径")
             value = get_field_value(counterparty, indicator.field_path)
+            if value is None:
+                missing_inputs = [indicator.field_path]
         elif indicator.layer in {"derived", "composite"}:
             if not indicator.expression:
                 raise ValueError("派生或复合指标缺少表达式")
-            value = evaluate_expression(indicator.expression, counterparty)
+            expression_context = _IndicatorExpressionContext(counterparty)
+            value = evaluate_expression(indicator.expression, expression_context)
         else:
             raise ValueError(f"不支持的指标层级: {indicator.layer}")
 
+        validate_screening_value(value, scoring_json.get("type", ""))
         score, data_status, actual_display = _apply_scoring(
             value,
             scoring_json,
             max_score,
             missing_score,
         )
-    except (
-        ExpressionSecurityError,
-        ExpressionSyntaxError,
-        ArithmeticError,
-        KeyError,
-        TypeError,
-        ValueError,
-    ):
+        if value is None:
+            evaluation_status = "missing_input"
+            error_code = "INDICATOR_INPUT_MISSING" if missing_inputs else "INDICATOR_NULL_RESULT"
+            if expression_context is not None:
+                missing_inputs = [code for code in indicator.dependencies or [] if code in expression_context.accessed and counterparty.get(code) is None]
+                if missing_inputs:
+                    evaluation_status, error_code = "dependency_unavailable", "INDICATOR_DEPENDENCY_UNAVAILABLE"
+    except (ExpressionSecurityError, ExpressionSyntaxError, ArithmeticError, KeyError, TypeError, ValueError) as exc:
+        unavailable_dependencies = [code for code in indicator.dependencies or [] if expression_context is not None and code in expression_context.accessed and counterparty.get(code) is None]
+        if isinstance(exc, ScreeningInputError):
+            evaluation_status, error_code = "value_or_scoring_invalid", exc.code
+        elif isinstance(exc, MissingExpressionFieldError):
+            evaluation_status, error_code = "missing_input", "INDICATOR_INPUT_MISSING"
+            missing_inputs = [exc.field_name]
+        elif isinstance(exc, (ExpressionSecurityError, ExpressionSyntaxError)):
+            evaluation_status, error_code = "expression_invalid", "INDICATOR_EXPRESSION_INVALID"
+        elif isinstance(exc, ArithmeticError):
+            evaluation_status, error_code = "arithmetic_error", "INDICATOR_ARITHMETIC_ERROR"
+        elif isinstance(exc, TypeError) and unavailable_dependencies:
+            evaluation_status, error_code = "dependency_unavailable", "INDICATOR_DEPENDENCY_UNAVAILABLE"
+            missing_inputs = unavailable_dependencies
+        elif error_code is None:
+            evaluation_status, error_code = "value_or_scoring_invalid", "INDICATOR_VALUE_OR_SCORING_INVALID"
         value = None
         score = missing_score
         data_status = "待补充"
@@ -250,6 +302,9 @@ def evaluate_indicator(
         "formula": scoring_json.get("formula", ""),
         "data_status": data_status,
         "data_source": indicator.seed_source or "",
+        "evaluation_status": evaluation_status,
+        "error_code": error_code,
+        "missing_inputs": missing_inputs,
     }
 
 
@@ -257,16 +312,42 @@ def evaluate_indicator_pool_v2(
     counterparty: dict,
     config: dict,
     category: str | None = None,
+    *,
+    indicator_definitions: Sequence[IndicatorDefinition] | None = None,
+    frozen_selection: list[dict] | None = None,
 ) -> dict | None:
     """Evaluate the active factory pool using the v1 aggregate contract."""
-    indicators = load_active_indicators(category)
+    indicators = list(indicator_definitions) if indicator_definitions is not None else load_active_indicators(category)
+    if category and indicator_definitions is not None:
+        indicators = [item for item in indicators if item.category == category]
     if not indicators:
         return None
 
+    selection_config = {**config, "indicator_selection": frozen_selection} if frozen_selection is not None else config
+    indicators = select_model_indicators(indicators, selection_config)
+    if not indicators:
+        return None
+
+    sorted_indicators = topological_sort(indicators)
+    evaluation_context = deepcopy(counterparty)
+    details: list[dict] = []
+    for indicator in sorted_indicators:
+        detail = evaluate_indicator(indicator, evaluation_context)
+        details.append(detail)
+        # Expressions reference governed indicator codes. Missing or degraded
+        # dependencies are injected as None so their dependants also degrade.
+        evaluation_context[indicator.code] = detail["actual_value"]
+
+    return aggregate_indicator_details(details)
+
+
+def select_model_indicators(indicators: Sequence[IndicatorDefinition], config: dict) -> list[IndicatorDefinition] | None:
+    """Select without modifying catalog definitions; shared by snapshot resolution."""
+    indicators = list(indicators)
     configured_selection = config.get("indicator_selection")
     if (
         not (isinstance(configured_selection, list) and configured_selection)
-        and config.get("scorecard_type")
+        and (config.get("scorecard_type") or config.get("industry_template"))
     ):
         configured_selection = get_model_indicator_selection(config)
     if isinstance(configured_selection, list) and configured_selection:
@@ -281,20 +362,17 @@ def evaluate_indicator_pool_v2(
             by_code = {indicator.code: indicator for indicator in indicators}
             if any(code not in by_code for code in selected_weights):
                 return None
-            indicators = [by_code[code] for code in selected_weights]
-            for indicator in indicators:
-                indicator.default_weight = selected_weights[indicator.code]
+            indicators = []
+            for code, weight in selected_weights.items():
+                # ORM records may be shared in the caller's identity map.
+                indicator = deepcopy(by_code[code])
+                indicator.default_weight = weight
+                indicators.append(indicator)
+    return indicators
 
-    sorted_indicators = topological_sort(indicators)
-    evaluation_context = deepcopy(counterparty)
-    details: list[dict] = []
-    for indicator in sorted_indicators:
-        detail = evaluate_indicator(indicator, evaluation_context)
-        details.append(detail)
-        # Expressions reference governed indicator codes. Missing or degraded
-        # dependencies are injected as None so their dependants also degrade.
-        evaluation_context[indicator.code] = detail["actual_value"]
 
+def aggregate_indicator_details(details: list[dict]) -> dict:
+    """Aggregate the canonical detail format without reimplementing scoring."""
     total_weight = sum(float(detail["model_weight"]) for detail in details)
     weighted_score = (
         sum(

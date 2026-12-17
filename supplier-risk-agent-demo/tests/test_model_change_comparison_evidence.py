@@ -21,11 +21,13 @@ from backend.db_models import (
 )
 from backend.repository import (
     ModelGovernanceRepository,
+    DemoRepository,
     RuleCenterReplayComparisonRepository,
     RuleCenterReplayDatasetRepository,
     content_hash,
 )
 from tests.database_support import IsolatedTestDatabase
+from rating.model_weight_validation import GENERIC_DIMENSIONS
 
 TENANT_ID = "tenant-demo-hengxin"
 
@@ -34,7 +36,9 @@ class _Demo:
     def get_template(self, key):
         if key != "governed_model":
             return None
-        return {"version": "1.0", "marker": "champion", "decision_pipeline_code": ""}
+        return {"version": "1.0", "marker": "champion", "decision_pipeline_code": "",
+                "weights": {key: 0.25 for key in GENERIC_DIMENSIONS},
+                "thresholds": DemoRepository().get_template("general")["thresholds"]}
 
 
 def _rate(sample, config):
@@ -98,7 +102,9 @@ class TestModelChangeComparisonEvidence(unittest.TestCase):
         return snapshot_id
 
     def _change(self):
-        config = {"version": "2.0", "marker": "challenger", "decision_pipeline_code": ""}
+        config = {"version": "2.0", "marker": "challenger", "decision_pipeline_code": "",
+                  "weights": {key: 0.25 for key in GENERIC_DIMENSIONS},
+                  "thresholds": DemoRepository().get_template("general")["thresholds"]}
         with database.SessionLocal() as session:
             record = ModelChangeRecord(
                 id=str(uuid4()), template_key="governed_model", base_version="1.0",
@@ -138,7 +144,9 @@ class TestModelChangeComparisonEvidence(unittest.TestCase):
             self.assertTrue(bound["comparison_evidence"]["gate"]["passed"])
             self.assertEqual(bound["comparison_evidence"]["challenger_model_version"], "2.0")
             self.assertTrue(any(call.args[1].get("marker") == "challenger" for call in mocked_rate.call_args_list))
-            updated_config = {"version": "2.0", "marker": "challenger-updated", "decision_pipeline_code": ""}
+            updated_config = {"version": "2.0", "marker": "challenger-updated", "decision_pipeline_code": "",
+                              "weights": {key: 0.25 for key in GENERIC_DIMENSIONS},
+                              "thresholds": DemoRepository().get_template("general")["thresholds"]}
             updated = repository.update_change(
                 change_id, bound["row_version"],
                 {"config": updated_config, "validation": {"valid": True, "config_hash": content_hash(updated_config), "model_risk": {"release_gate": {"passed": True, "summary": "通过"}}}, "impact": {}, "change_reason": "修改候选后旧比较证据必须失效"},

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from math import isfinite
 from typing import Any
 
 from rating.expression_engine import (
     ExpressionSecurityError,
     ExpressionSyntaxError,
+    MissingExpressionFieldError,
     evaluate_expression,
 )
 
@@ -76,25 +78,25 @@ def flatten_context(data: dict, prefix: str = "") -> dict:
     return result
 
 
-def _compare(value: Any, operator: str, threshold: Any) -> bool:
+def _compare_checked(value: Any, operator: str, threshold: Any) -> tuple[bool, str | None]:
     if operator in ("", "bool", None):
-        return bool(value)
+        return bool(value), None
     try:
         if operator == "==":
-            return value == threshold
+            return value == threshold, None
         if operator == "!=":
-            return value != threshold
+            return value != threshold, None
         if operator == ">":
-            return value > threshold
+            return value > threshold, None
         if operator == ">=":
-            return value >= threshold
+            return value >= threshold, None
         if operator == "<":
-            return value < threshold
+            return value < threshold, None
         if operator == "<=":
-            return value <= threshold
+            return value <= threshold, None
     except (ArithmeticError, TypeError, ValueError):
-        return False
-    return False
+        return False, "RULE_COMPARISON_INVALID"
+    return False, "RULE_OPERATOR_INVALID"
 
 
 def evaluate_rule_conditions(
@@ -109,23 +111,35 @@ def evaluate_rule_conditions(
         expression = condition.get("expression", "")
         operator = condition.get("operator", "bool")
         threshold = condition.get("value")
+        evaluation_status = "evaluated"
+        error_code = None
+        missing_inputs = []
         try:
             actual_value = evaluate_expression(expression, flat_context)
-        except (
-            ExpressionSecurityError,
-            ExpressionSyntaxError,
-            ArithmeticError,
-            KeyError,
-            TypeError,
-            ValueError,
-        ):
+            if actual_value is None:
+                evaluation_status, error_code = "missing_input", "RULE_NULL_RESULT"
+            elif isinstance(actual_value, float) and not isfinite(actual_value):
+                actual_value = None
+                evaluation_status, error_code = "invalid_input", "RULE_NON_FINITE_RESULT"
+        except MissingExpressionFieldError as exc:
             actual_value = None
+            missing_inputs = [exc.field_name]
+            evaluation_status, error_code = "missing_input", "RULE_INPUT_MISSING"
+        except (ExpressionSecurityError, ExpressionSyntaxError):
+            actual_value = None
+            evaluation_status, error_code = "expression_invalid", "RULE_EXPRESSION_INVALID"
+        except ArithmeticError:
+            actual_value = None
+            evaluation_status, error_code = "arithmetic_error", "RULE_ARITHMETIC_ERROR"
+        except (KeyError, TypeError, ValueError):
+            actual_value = None
+            evaluation_status, error_code = "invalid_input", "RULE_INPUT_INVALID"
 
-        matched = (
-            _compare(actual_value, operator, threshold)
-            if actual_value is not None
-            else False
-        )
+        matched = False
+        if actual_value is not None:
+            matched, comparison_error = _compare_checked(actual_value, operator, threshold)
+            if comparison_error:
+                evaluation_status, error_code = "comparison_invalid", comparison_error
         details.append(
             {
                 "expression": expression,
@@ -134,6 +148,9 @@ def evaluate_rule_conditions(
                 "operator": operator,
                 "matched": matched,
                 "label": condition.get("label", ""),
+                "evaluation_status": evaluation_status,
+                "error_code": error_code,
+                "missing_inputs": missing_inputs,
             }
         )
 
@@ -149,30 +166,41 @@ def evaluate_rule_conditions(
     return triggered, details
 
 
-def evaluate_rule_set(rule_set: Any, rules: list, context: dict) -> list[dict]:
-    """Evaluate enabled rules explicitly referenced by a rule set."""
+def evaluate_rule_set_with_evidence(rule_set: Any, rules: list, context: dict) -> tuple[list[dict], list[dict]]:
+    """Evaluate in priority order, recording non-hits, degradation, and skips."""
     strategy = (
         getattr(rule_set, "evaluation_strategy", None) or "most_restrictive"
     )
-    if strategy not in _SUPPORTED_STRATEGIES:
-        return []
-
     referenced_codes = set(getattr(rule_set, "rule_codes", None) or [])
     candidates = [
         rule
         for rule in rules
         if getattr(rule, "code", None) in referenced_codes
-        and getattr(rule, "enabled", True)
     ]
     candidates.sort(key=_rule_sort_key)
 
     triggered = []
+    evaluations = []
+    first_hit = False
     for rule in candidates:
+        status = "skipped_invalid_strategy" if strategy not in _SUPPORTED_STRATEGIES else "skipped_disabled" if not getattr(rule, "enabled", True) else "skipped_first_hit" if first_hit else None
+        if status:
+            evaluations.append({"rule": rule, "details": [], "triggered": None, "evaluation_status": status})
+            continue
         hit, details = evaluate_rule_conditions(rule, context)
+        relation = getattr(rule, "condition_relation", None) or "all"
+        degraded = not details or relation not in {"all", "any"} or any(item["evaluation_status"] != "evaluated" for item in details)
+        evaluations.append({"rule": rule, "details": details, "triggered": hit, "evaluation_status": "degraded" if degraded else "evaluated"})
         if hit:
             triggered.append({"rule": rule, "details": details})
             if strategy == "first_hit":
-                break
+                first_hit = True
+    return triggered, evaluations
+
+
+def evaluate_rule_set(rule_set: Any, rules: list, context: dict) -> list[dict]:
+    """Compatibility API: preserve the existing ordered action list."""
+    triggered, _ = evaluate_rule_set_with_evidence(rule_set, rules, context)
     return triggered
 
 

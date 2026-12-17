@@ -8,17 +8,25 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import and_, delete, func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.orm.exc import StaleDataError
+from backend.business_time import utc_storage_timestamp
+from backend.db_models import TenantDecisionInputPolicyChangeRecord
+from backend.db_models import SupervisedValidationAttachmentRecord
 
-from backend.db_models import ApprovalCaseRecord, AuditEventRecord, AuthorityPolicyActivationRunRecord, AuthorityPolicyEvidenceAnchorRecord, CounterpartyImportBatchRecord, CounterpartyImportMappingTemplateRecord, CreditAuthorityPolicyRecord, CreditCalibrationPlan, CreditCalibrationRun, CreditFacilityRecord, CreditReportRecord, CreditUsageRecord, DecisionExecutionRecord, DecisionJobRecord, DecisionPipelineDefinition, DecisionVarianceRecord, DecisionWebhookDeliveryRecord, DocumentCorrectionRecord, DocumentRecord, EnterpriseDataFieldRecord, EnterpriseDataImportRecord, EnterpriseDataResolutionRecord, EnterpriseIndicatorObservationRecord, FacilityAlertRecord, FacilityControlConditionRecord, FacilityControlExtensionRecord, IndicatorDefinition, ModelChangeRecord, ModelGovernanceNotificationRecord, ModelMonitoringIssueRecord, ModelMonitoringRunRecord, ModelMonitoringScheduleRecord, ModelOutcomeImportRecord, ModelOutcomeRecord, ModelReleaseRecord, ModelRiskAcceptanceRecord, ModelRiskReacceptanceRecord, ModelSnapshotRecord, ModelValidationReportIssuanceRecord, NotificationRecord, PortfolioRatingBatchRecord, ProductPackageRecord, RatingRunRecord, RiskEventRecord, RuleCenterReleasePackage, RuleCenterReleasePackageMember, RuleCenterReplayComparisonException, RuleCenterReplayComparisonRun, RuleCenterReplayDataset, RuleCenterReplayDatasetSnapshot, RuleCenterReplayRun, RuleDefinition, RuleSetDefinition, ScorecardDevelopmentRun, ScorecardValidationPolicy, SlaScanLeaseRecord, TenantAssetBindingRecord, TenantAssetOverrideRecord, TenantEntitlementLifecycleRunRecord, TenantEntitlementRecord, TenantModelRiskPolicyRecord, TenantMonitoringDiffCaseRecord, TenantMonitoringRunRecord, TenantNotificationChannelRecord, TenantNotificationDeliveryRecord, TenantOutcomeImportBatchRecord, TenantOutcomeLabelDefinitionRecord, TenantOutcomeLabelRecord, TenantRolloutEvaluationRecord, TenantRolloutPolicyRecord, TenantRolloutScanRecord, TenantRoutingDecisionRecord, TenantSupervisedEvaluationRecord, TenantSupervisedUpgradeDecisionRecord, TenantUsageDailyRecord, TenantUsageStatementRecord
+from backend.db_models import ApprovalCaseRecord, AuditEventRecord, AuthorityPolicyActivationRunRecord, AuthorityPolicyEvidenceAnchorRecord, CounterpartyImportBatchRecord, CounterpartyImportMappingTemplateRecord, CreditAuthorityPolicyRecord, CreditCalibrationPlan, CreditCalibrationRun, CreditFacilityRecord, CreditReportRecord, CreditUsageRecord, DecisionExecutionRecord, DecisionJobRecord, DecisionJobItemRecord, DecisionPipelineDefinition, DecisionVarianceRecord, DecisionWebhookDeliveryRecord, DocumentCorrectionRecord, DocumentRecord, EnterpriseDataFieldRecord, EnterpriseDataImportRecord, EnterpriseDataResolutionRecord, EnterpriseIndicatorObservationRecord, FacilityAlertRecord, FacilityControlConditionRecord, FacilityControlExtensionRecord, IndicatorDefinition, ModelChangeRecord, ModelGovernanceNotificationRecord, ModelMonitoringIssueRecord, ModelMonitoringRunRecord, ModelMonitoringScheduleRecord, ModelOutcomeImportRecord, ModelOutcomeRecord, ModelReleaseRecord, ModelRiskAcceptanceRecord, ModelRiskReacceptanceRecord, ModelSnapshotRecord, ModelValidationReportIssuanceRecord, NotificationRecord, PortfolioRatingBatchRecord, ProductPackageRecord, RatingRunRecord, RiskEventRecord, RuleCenterReleasePackage, RuleCenterReleasePackageMember, RuleCenterReplayComparisonException, RuleCenterReplayComparisonRun, RuleCenterReplayDataset, RuleCenterReplayDatasetSnapshot, RuleCenterReplayRun, RuleDefinition, RuleSetDefinition, ScorecardDevelopmentRun, ScorecardValidationPolicy, SlaScanLeaseRecord, TenantAssetBindingRecord, TenantAssetOverrideRecord, TenantEntitlementLifecycleRunRecord, TenantEntitlementRecord, TenantModelRiskPolicyRecord, TenantMonitoringDiffCaseRecord, TenantMonitoringRunRecord, TenantNotificationChannelRecord, TenantNotificationDeliveryRecord, TenantOutcomeImportBatchRecord, TenantOutcomeLabelDefinitionRecord, TenantOutcomeLabelRecord, TenantRolloutEvaluationRecord, TenantRolloutPolicyRecord, TenantRolloutScanRecord, TenantRoutingDecisionRecord, TenantSupervisedEvaluationRecord, TenantSupervisedUpgradeDecisionRecord, TenantUsageDailyRecord, TenantUsageStatementRecord
 from backend.document_correction_sla import MAX_CORRECTION_EXTENSION_COUNT, MAX_TOTAL_CORRECTION_EXTENSION_HOURS, MIN_MANUAL_REMINDER_INTERVAL_SECONDS, as_utc as correction_as_utc, correction_sla_snapshot, correction_sla_window
 from backend.enterprise_data_governance import SOURCE_PRIORITIES, build_quality_summary, choose_effective_field, flatten_payload, freshness_days, freshness_status, source_priority, unflatten_fields, value_type
+from backend.label_evidence import normalize_label_evidence
 from backend.security import APPROVAL_STAGE_ROLES
 from backend.task_lease import assignment_is_active, clear_assignment
+from backend.model_evidence_transactions import model_governance_command
 from rating.approval_workflow import STAGE_SLA_HOURS, stage_label
+from rating.credit_inputs import credit_amount, credit_days
+from rating.credit_policy import REVIEW_INTERVAL_DAYS, validate_final_strategy_values
 from rating.risk_screening_policy import get_risk_screening_policy
 from rating.template_resolver import resolve_template
 
@@ -61,6 +69,7 @@ PLATFORM_AUDIT_AGGREGATE_TYPES = frozenset({
     "sla_scan_failure",
     "sla_scan_skip",
     "tenant",
+    "tenant_decision_input_policy_change",
     "tenant_entitlement_lifecycle_run",
     "tenant_membership",
 })
@@ -86,6 +95,10 @@ TENANT_AUDIT_AGGREGATE_MODELS = {
     "notification": (NotificationRecord, "id"),
     "portfolio_rating_batch": (PortfolioRatingBatchRecord, "id"),
     "rating_run": (RatingRunRecord, "id"),
+    # These are tenant-owned evidence, despite the platform's generic model_
+    # prefix. Resolve the stored owner before considering that prefix.
+    "model_validation_attachment": (SupervisedValidationAttachmentRecord, "id"),
+    "model_validation_report_issuance": (ModelValidationReportIssuanceRecord, "id"),
     "model_risk_acceptance": (ModelRiskAcceptanceRecord, "id"),
     "model_risk_reacceptance": (ModelRiskReacceptanceRecord, "id"),
     "rule_center_replay": (RuleCenterReplayRun, "id"),
@@ -122,7 +135,7 @@ COMPOSITE_TENANT_AUDIT_AGGREGATE_TYPES = frozenset({
 })
 
 
-DYNAMIC_TENANT_AUDIT_AGGREGATE_TYPES = frozenset({"post_credit_scan", "sla_scan", "model_validation_attachment", "model_validation_report_issuance"})
+DYNAMIC_TENANT_AUDIT_AGGREGATE_TYPES = frozenset({"post_credit_scan", "sla_scan"})
 PAYLOAD_TENANT_AUDIT_AGGREGATE_TYPES = frozenset({
     "model_risk_review_assignment",
     "model_risk_review_assignment_batch",
@@ -147,6 +160,15 @@ class AuditTenantResolutionError(RuntimeError):
 def content_hash(value) -> str:
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def replace_asset_config(record, config: dict) -> None:
+    # Python's equality merges False/0, True/1 and integers/floats. Asset
+    # integrity hashes distinguish them, so ORM dirty tracking must too.
+    changed = content_hash(record.config_json) != content_hash(config)
+    record.config_json = deepcopy(config)
+    if changed:
+        flag_modified(record, "config_json")
 
 
 def audit_event_hash(
@@ -625,7 +647,7 @@ class EnterpriseIndicatorObservationRepository:
                 EnterpriseIndicatorObservationRecord.counterparty_id == counterparty_id,
                 EnterpriseIndicatorObservationRecord.status == "verified",
             )
-            .order_by(EnterpriseIndicatorObservationRecord.reviewed_at.desc(), EnterpriseIndicatorObservationRecord.created_at.desc())
+            .order_by(EnterpriseIndicatorObservationRecord.reviewed_at.desc(), EnterpriseIndicatorObservationRecord.created_at.desc(), EnterpriseIndicatorObservationRecord.id.desc())
         ).all()
         selected: dict[str, EnterpriseIndicatorObservationRecord] = {}
         for row in rows:
@@ -646,6 +668,8 @@ class EnterpriseIndicatorObservationRepository:
         record = EnterpriseIndicatorObservationRecord(
             id=str(uuid4()), tenant_id=tenant_id, counterparty_id=payload["counterparty_id"], indicator_id=payload["indicator_id"],
             indicator_name=payload["indicator_name"], values_json=deepcopy(payload["values"]),
+            definition_snapshot_json=deepcopy(payload.get("definition_snapshot")),
+            definition_snapshot_hash=content_hash(payload["definition_snapshot"]) if payload.get("definition_snapshot") else None,
             values_hash=content_hash(payload["values"]), evidence_document_id=payload.get("evidence_document_id"),
             evidence_reference=payload["evidence_reference"], observed_at=payload["observed_at"],
             status="pending_review", created_by=actor, created_by_name=actor_name,
@@ -656,6 +680,7 @@ class EnterpriseIndicatorObservationRepository:
             self.audit.append("enterprise_indicator_observation", record.id, "indicator_observation_submitted", actor, {
                 "tenant_id": record.tenant_id, "counterparty_id": record.counterparty_id, "indicator_id": record.indicator_id,
                 "values_hash": record.values_hash, "evidence_document_id": record.evidence_document_id,
+                "definition_snapshot_hash": record.definition_snapshot_hash,
             })
             self.session.commit()
         except IntegrityError as exc:
@@ -702,6 +727,7 @@ class EnterpriseIndicatorObservationRepository:
             self.audit.append("enterprise_indicator_observation", record.id, f"indicator_observation_{record.status}", actor, {
                 "tenant_id": record.tenant_id, "counterparty_id": record.counterparty_id, "indicator_id": record.indicator_id,
                 "decision": decision, "comment": comment, "values_hash": record.values_hash,
+                "definition_snapshot_hash": record.definition_snapshot_hash,
             })
             self.session.commit()
         except (IntegrityError, StaleDataError) as exc:
@@ -750,6 +776,7 @@ class _ModelGovernanceRepositoryBase:
         )
 
     def create_change(self, payload: dict, actor_subject: str, actor_name: str, *, commit: bool = True) -> dict:
+        self._assert_model_configuration(payload["config"], payload["validation"])
         scorecard_evidence = deepcopy(payload.get("scorecard_validation_evidence") or {})
         calibration_evidence = deepcopy(payload.get("calibration_evidence") or {})
         supervised_evidence = deepcopy(payload.get("supervised_validation_evidence") or {})
@@ -786,6 +813,22 @@ class _ModelGovernanceRepositoryBase:
         self.session.refresh(record)
         return self._change_to_dict(record)
 
+    @staticmethod
+    def _assert_model_configuration(config: dict, validation: dict) -> None:
+        from rating.model_weight_validation import validate_model_weights
+        from rating.model_threshold_validation import validate_model_thresholds
+        from rating.governed_scorecard import validate_scorecard_binding
+
+        for validator in (validate_model_weights, validate_model_thresholds):
+            valid, error = validator(config)
+            if not valid:
+                raise ValueError(error)
+        scorecard_errors = validate_scorecard_binding(config.get("scorecard_binding"))
+        if scorecard_errors:
+            raise ValueError("评分卡配置校验未通过：" + "；".join(scorecard_errors))
+        if content_hash(config) != validation.get("config_hash"):
+            raise ValueError("模型配置与校验快照哈希不一致，请重新保存治理草稿")
+
     def _change_to_dict(self, record: ModelChangeRecord) -> dict:
         result = _model_change_to_dict(record)
         binding = result.get("comparison_evidence") or {}
@@ -801,6 +844,8 @@ class _ModelGovernanceRepositoryBase:
                 binding["current_effective_status"] = comparison["effective_status"]
                 binding["current_gate"] = comparison["gate"]
                 binding["latest_exception"] = comparison["latest_exception"]
+            except SQLAlchemyError:
+                raise
             except Exception as exc:
                 binding["current_effective_status"] = "invalid"
                 binding["current_error"] = str(exc)
@@ -808,6 +853,8 @@ class _ModelGovernanceRepositoryBase:
             try:
                 self._assert_scorecard_validation_evidence(record)
                 result["scorecard_validation_evidence"]["current_valid"] = True
+            except SQLAlchemyError:
+                raise
             except Exception as exc:
                 result["scorecard_validation_evidence"]["current_valid"] = False
                 result["scorecard_validation_evidence"]["current_error"] = str(exc)
@@ -815,6 +862,8 @@ class _ModelGovernanceRepositoryBase:
             try:
                 self._assert_calibration_evidence(record)
                 result["calibration_evidence"]["current_valid"] = True
+            except SQLAlchemyError:
+                raise
             except Exception as exc:
                 result["calibration_evidence"]["current_valid"] = False
                 result["calibration_evidence"]["current_error"] = str(exc)
@@ -1295,7 +1344,8 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
             raise ValueError("只有草稿状态可以修改")
         if record.created_by != actor_subject and not allow_admin:
             raise PermissionError("只有变更单创建人可以修改草稿")
-        record.config_json = deepcopy(payload["config"])
+        self._assert_model_configuration(payload["config"], payload["validation"])
+        replace_asset_config(record, payload["config"])
         record.validation_json = deepcopy(payload["validation"])
         record.impact_json = deepcopy(payload["impact"])
         record.comparison_evidence_json = {}
@@ -1311,8 +1361,10 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
         record.change_reason = payload["change_reason"]
         return self._commit_change(record, "model_change_updated", actor_name, {"candidate_version": record.candidate_version, "config_hash": record.validation_json["config_hash"]})
 
+    @model_governance_command
     def submit_change(self, change_id: str, expected_row_version: int, actor_subject: str, actor_name: str, allow_admin: bool = False) -> dict:
-        record = self.session.get(ModelChangeRecord, change_id)
+        from backend.model_evidence_locks import lock_model_change
+        record = lock_model_change(self.session, change_id)
         if not record or record.entity_type != "model":
             raise LookupError("模型变更单不存在")
         if record.row_version != expected_row_version:
@@ -1323,6 +1375,7 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
             raise PermissionError("只有变更单创建人可以提交审核")
         if not record.validation_json.get("valid"):
             raise ValueError("配置校验未通过，不能提交审核")
+        self._assert_model_configuration(record.config_json, record.validation_json)
         model_risk = record.validation_json.get("model_risk")
         if not model_risk:
             raise ValueError("缺少模型验证快照，请重新保存治理草稿")
@@ -1336,8 +1389,10 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
         record.submitted_at = datetime.now(timezone.utc)
         return self._commit_change(record, "model_change_submitted", actor_name, {"candidate_version": record.candidate_version})
 
+    @model_governance_command
     def review_change(self, change_id: str, expected_row_version: int, decision: str, comment: str, reviewer_subject: str, reviewer_name: str, demo_repository: DemoRepository) -> dict:
-        record = self.session.get(ModelChangeRecord, change_id)
+        from backend.model_evidence_locks import lock_model_change
+        record = lock_model_change(self.session, change_id)
         if not record or record.entity_type != "model":
             raise LookupError("模型变更单不存在")
         if record.row_version != expected_row_version:
@@ -1346,6 +1401,8 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
             raise ValueError("只有待审核状态可以执行评审")
         if record.created_by == reviewer_subject:
             raise PermissionError("模型制作者不能审批自己创建的变更单")
+        if decision != "reject":
+            self._assert_model_configuration(record.config_json, record.validation_json)
         now = datetime.now(timezone.utc)
         record.reviewed_by = reviewer_subject
         record.reviewed_by_name = reviewer_name
@@ -1404,19 +1461,20 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
             record.supervised_validation_binding_hash = content_hash(supervised_evidence)
         try:
             self.audit.append("model_change", record.id, "model_change_published", reviewer_name, {"release_id": release.id, "model_version": release.model_version, "comment": comment, "config_hash": release.config_hash})
+            result = self._change_to_dict(record)
+            result["release_id"] = release.id
             self.session.commit()
         except (IntegrityError, StaleDataError) as exc:
             self.session.rollback()
             raise ConcurrentUpdateError("模型发布发生并发冲突，请刷新后重试") from exc
-        self.session.refresh(record)
-        result = self._change_to_dict(record)
-        result["release_id"] = release.id
         return result
 
+    @model_governance_command
     def review_supervised_validation(
-        self, change_id: str, payload: dict, reviewer_subject: str, reviewer_name: str,
+        self, change_id: str, payload: dict, reviewer_subject: str, reviewer_name: str, tenant_id: str | None = None,
     ) -> dict:
-        record = self.session.get(ModelChangeRecord, change_id)
+        from backend.model_evidence_locks import lock_model_change, lock_validation_attachments
+        record = lock_model_change(self.session, change_id)
         if not record or record.entity_type != "model":
             raise LookupError("模型变更单不存在")
         if record.row_version != payload["expected_row_version"]:
@@ -1428,11 +1486,24 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
         evidence = deepcopy(record.supervised_validation_evidence_json or {})
         if not evidence:
             raise ValueError("模型变更单没有绑定监督验证证据")
+        if tenant_id is not None and evidence.get("tenant_id") != tenant_id:
+            raise LookupError("当前租户下不存在该监督模型变更单")
         if record.supervised_validation_binding_hash != payload["expected_binding_hash"] or content_hash(evidence) != record.supervised_validation_binding_hash:
             raise ConcurrentUpdateError("监督验证证据哈希已变化，请刷新后重试")
         independent = evidence.get("independent_validation") or {}
         if independent.get("status") not in {"pending", "rejected"}:
             raise ValueError("监督验证意见已经完成，不能重复复核")
+        attachments = payload.get("attachments") or []
+        from backend.supervised_validation_attachment_repository import ValidationAttachmentError
+        try:
+            locked = lock_validation_attachments(self.session, evidence["tenant_id"], record.id,
+                [item.get("attachment_id", "") for item in attachments])
+        except ValueError as exc:
+            raise ValidationAttachmentError("验证附件不存在或不属于当前租户和变更单", 404) from exc
+        for item in attachments:
+            attachment = locked[item["attachment_id"]]
+            if attachment.status != "active" or attachment.sha256 != item.get("sha256"):
+                raise ValidationAttachmentError("监督验证附件已撤销或哈希不匹配", 409)
         now = datetime.now(timezone.utc)
         evidence["report_template_version"] = payload["report_template_version"]
         evidence["independent_validation"] = {
@@ -1460,11 +1531,12 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
         if (evidence.get("independent_validation") or {}).get("status") != "approved":
             raise ValueError("缺少独立验证意见，不能提交或发布模型")
         issuance = self.session.scalar(select(ModelValidationReportIssuanceRecord).where(
+            ModelValidationReportIssuanceRecord.tenant_id == evidence.get("tenant_id"),
             ModelValidationReportIssuanceRecord.model_change_id == record.id,
             ModelValidationReportIssuanceRecord.report_hash == evidence.get("report_hash"),
             ModelValidationReportIssuanceRecord.evidence_binding_hash == record.supervised_validation_binding_hash,
             ModelValidationReportIssuanceRecord.revoked_at.is_(None),
-        ))
+        ).with_for_update().execution_options(populate_existing=True))
         if not issuance:
             raise ValueError("监督验证报告尚未完成可信签发，不能提交或发布模型")
         issued_at = issuance.issued_at.replace(tzinfo=timezone.utc) if issuance.issued_at.tzinfo is None else issuance.issued_at.astimezone(timezone.utc)
@@ -1482,6 +1554,17 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
             issuance.signature_algorithm, signature_body, issuance.signature, issuance.signing_public_key,
         ):
             raise ValueError("监督验证报告签发登记完整性校验失败")
+        from backend.model_evidence_locks import lock_validation_attachments
+        frozen_attachments = (issuance.package_json or {}).get("attachments", [])
+        locked = lock_validation_attachments(self.session, evidence["tenant_id"], record.id,
+            [item.get("attachment_id", "") for item in frozen_attachments])
+        for item in frozen_attachments:
+            attachment = locked[item["attachment_id"]]
+            if (attachment is None or attachment.status != "active" or attachment.scan_status != "passed"
+                    or attachment.sha256 != item.get("sha256") or attachment.size_bytes != item.get("size_bytes")
+                    or attachment.original_name != item.get("name") or attachment.content_type != item.get("content_type")
+                    or ("object_version_id" in item and attachment.object_version_id != item["object_version_id"])):
+                raise ValueError("签发包的附件版本、扫描或有效状态已变化，请重新核验和签发")
         from backend.model_risk_policy_repository import ModelRiskPolicyError, ModelRiskPolicyRepository
         try:
             risk_governance = ModelRiskPolicyRepository(self.session)
@@ -1691,6 +1774,7 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
             raise LookupError("模型发布版本不存在")
         if target.is_active:
             raise ValueError("目标版本已经是当前生效版本")
+        self._assert_model_configuration(target.config_json, {"config_hash": target.config_hash})
         current = self.session.scalars(select(ModelReleaseRecord).where(ModelReleaseRecord.template_key == target.template_key, ModelReleaseRecord.is_active.is_(True))).first()
         if current:
             current.is_active = False
@@ -1713,12 +1797,12 @@ class ModelGovernanceRepository(_ModelGovernanceRepositoryBase):
         try:
             self.session.flush()
             self.audit.append("model_change", record.id, event_type, actor_name, payload)
+            result = self._change_to_dict(record)
             self.session.commit()
         except (IntegrityError, StaleDataError) as exc:
             self.session.rollback()
             raise ConcurrentUpdateError("模型变更单发生并发冲突，请刷新后重试") from exc
-        self.session.refresh(record)
-        return self._change_to_dict(record)
+        return result
 
 
 class AuditRepository:
@@ -1929,6 +2013,7 @@ class ApprovalCaseRepository:
                 counterparty_name=case["counterparty_name"],
                 application_type=case.get("application_type", "new_credit"),
                 source_facility_id=case.get("source_facility_id"),
+                decision_execution_id=case.get("decision_execution_id"),
                 current_stage=case["current_stage"],
                 status=case["status"],
             )
@@ -1936,6 +2021,12 @@ class ApprovalCaseRepository:
         else:
             if case.get("tenant_id", tenant_id) != tenant_id or case["counterparty_id"] != record.counterparty_id:
                 raise ValueError("审批申请不允许迁移租户或变更客商主体")
+            if case.get("decision_execution_id", record.decision_execution_id) != record.decision_execution_id:
+                raise ValueError("审批申请不允许变更来源决策执行")
+            original_origin = (record.case_data or {}).get("_workflow", {}).get("decision_origin")
+            incoming_origin = (case.get("data") or {}).get("_workflow", {}).get("decision_origin")
+            if original_origin != incoming_origin:
+                raise ValueError("审批申请不允许变更来源决策证据")
             if expected_row_version is not None and record.row_version != expected_row_version:
                 raise ConcurrentUpdateError(f"审批记录版本已变化，当前版本为 {record.row_version}")
         try:
@@ -2321,10 +2412,12 @@ class CreditReportRepository:
                 "report_version": record.report_version,
                 "snapshot_hash": record.snapshot_hash,
                 "pdf_sha256": record.pdf_sha256,
+                "object_version_id": record.object_version_id,
                 "size_bytes": record.size_bytes,
             }
             self.audit.append("credit_report", record.id, "credit_report_sealed", actor, event_payload)
             self.audit.append("approval_case", record.case_id, "credit_report_generated", actor, event_payload)
+            result = _credit_report_to_dict(record)
             self.session.commit()
         except IntegrityError as exc:
             self.session.rollback()
@@ -2338,8 +2431,9 @@ class CreditReportRepository:
             if existing:
                 return _credit_report_to_dict(existing), True
             raise ConcurrentUpdateError("信用报告归档发生并发冲突，请刷新后重试") from exc
-        self.session.refresh(record)
-        return _credit_report_to_dict(record), False
+        # The server defaults are already loaded by flush. A postcommit refresh
+        # failure must not escape as an upload failure and delete the sealed PDF.
+        return result, False
 
 
 class DocumentRepository:
@@ -2370,7 +2464,7 @@ class DocumentRepository:
             record.id,
             "document_uploaded",
             actor,
-            {"tenant_id": tenant_id, "counterparty_id": record.counterparty_id, "case_id": record.case_id, "document_type": record.document_type, "sha256": record.sha256, "size_bytes": record.size_bytes},
+            {"tenant_id": tenant_id, "counterparty_id": record.counterparty_id, "case_id": record.case_id, "document_type": record.document_type, "sha256": record.sha256, "size_bytes": record.size_bytes, "object_version_id": record.object_version_id},
         )
         if correction:
             self.session.flush()
@@ -2421,6 +2515,26 @@ class DocumentRepository:
             DocumentRecord.id == document_id,
         )).first()
         return _document_to_dict(record) if record else None
+
+    def record_download_prepared(self, tenant_id: str, document: dict, subject: str, client_id: str) -> dict:
+        # Lock only after storage I/O. PostgreSQL serializes concurrent download
+        # appends; the existing unique-parent constraint still prevents forks.
+        record = self.session.scalar(select(DocumentRecord).where(
+            DocumentRecord.tenant_id == tenant_id,
+            DocumentRecord.id == document["id"],
+        ).with_for_update().execution_options(populate_existing=True))
+        if record is None or _document_to_dict(record) != document:
+            raise ConcurrentUpdateError("资料已更新，请刷新后重新下载")
+        event = self.audit.append("document", record.id, "document_download_prepared", subject, {
+            "tenant_id": tenant_id, "client_id": client_id, "subject": subject,
+            "document_id": record.id, "counterparty_id": record.counterparty_id,
+            "case_id": record.case_id, "document_row_version": record.row_version,
+            "sha256": record.sha256, "size_bytes": record.size_bytes, "object_version_id": record.object_version_id,
+        })
+        # Commit before returning bytes; this does not modify the document or
+        # claim that a browser actually received the complete response.
+        self.session.commit()
+        return event
 
     def list(self, tenant_id: str, counterparty_id: str | None = None, case_id: str | None = None) -> list[dict]:
         statement = select(DocumentRecord).where(
@@ -2475,6 +2589,8 @@ class DocumentRepository:
                     "renewal_document_carried_over",
                     actor_name,
                     {
+                        "object_version_id": record.object_version_id,
+                        "source_object_version_id": source.object_version_id,
                         "case_id": record.case_id,
                         "tenant_id": tenant_id,
                         "source_document_id": source.id,
@@ -2859,6 +2975,7 @@ class DocumentRepository:
                 actor_name,
                 {
                     "tenant_id": tenant_id,
+                    "object_version_id": record.object_version_id,
                     "decision": decision,
                     "review_status": record.review_status,
                     "checks": checks,
@@ -3066,7 +3183,7 @@ class DocumentRepository:
                 "类型": "资料退补",
                 "环节": stage_label(case.current_stage),
                 "处理人": actor_name,
-                "处理时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "处理时间": datetime.now(timezone.utc).isoformat(),
                 "处理结果": f"{correction.document_type} 需补充，审批 SLA 已暂停",
             }
         )
@@ -3125,7 +3242,7 @@ class DocumentRepository:
                 "类型": "补件恢复",
                 "环节": stage_label(case.current_stage),
                 "处理人": actor_name,
-                "处理时间": now.strftime("%Y-%m-%d %H:%M:%S"),
+                "处理时间": now.isoformat(),
                 "处理结果": "全部补件任务已核验通过，审批流程恢复并重新计算环节 SLA",
             }
         )
@@ -3223,7 +3340,7 @@ class NotificationRepository:
 
 
 class CreditFacilityRepository:
-    REVIEW_INTERVAL_DAYS = {"实时监控": 1, "月度": 30, "季度": 90, "半年": 180, "年度": 365}
+    REVIEW_INTERVAL_DAYS = REVIEW_INTERVAL_DAYS
     MAX_CONTROL_EXTENSION_COUNT = 2
     MAX_CONTROL_EXTENSION_TOTAL_DAYS = 60
 
@@ -3242,9 +3359,20 @@ class CreditFacilityRepository:
         self.session.rollback()
 
     def create_from_completed_case(self, tenant_id: str, case: dict, actor: str) -> dict | None:
+        try:
+            return self._create_from_completed_case(tenant_id, case, actor)
+        except (IntegrityError, StaleDataError) as exc:
+            # Activation can flush before commit (including the source balance
+            # transfer). Roll back the approval, variance and successor together
+            # when an intervening transaction changes the source version.
+            self.session.rollback()
+            raise ConcurrentUpdateError("授信落地或续授信余额承接发生并发冲突，请刷新台账和审批后重试") from exc
+
+    def _create_from_completed_case(self, tenant_id: str, case: dict, actor: str) -> dict | None:
         if case.get("tenant_id") != tenant_id:
             raise ValueError("审批申请租户与当前租户不一致")
         strategy = case.get("data", {}).get("final_strategy", {})
+        validate_final_strategy_values(strategy)
         if strategy.get("decision") == "拒绝" or strategy.get("access_strategy") in {"禁入", "不建议准入"}:
             return None
         existing = self.session.scalars(
@@ -3257,16 +3385,16 @@ class CreditFacilityRepository:
             return self._with_control_summary(existing)
         proposal = case.get("data", {}).get("credit_proposal", {})
         scoring = case.get("data", {}).get("scoring", {})
-        suggested_limit = _money(proposal.get("suggested_limit", 0))
-        approved_limit = _money(strategy.get("approved_limit", suggested_limit))
-        payment_term_days = int(strategy.get("approved_payment_term_days", proposal.get("suggested_payment_term_days", 0)))
-        if approved_limit <= 0 or payment_term_days < 0:
-            raise ValueError("审批结果缺少有效的授信额度或账期")
+        suggested_limit = credit_amount(proposal.get("suggested_limit", 0), "建议额度", allow_zero=True)
+        approved_limit = credit_amount(strategy.get("approved_limit", suggested_limit), "最终批准额度")
+        application = case.get("data", {}).get("approval_submit", {})
+        requested_limit = credit_amount(application.get("requested_limit"), "本次申请额度")
+        if approved_limit > requested_limit:
+            raise ValueError("最终批准额度不能高于本次申请额度，请下调额度并填写调整原因")
+        payment_term_days = credit_days(strategy.get("approved_payment_term_days", proposal.get("suggested_payment_term_days", 0)), "最终批准账期")
         if approved_limit > suggested_limit:
             raise ValueError("最终批准额度不能高于模型建议额度，请退回额度建议环节重新评估")
-        validity_days = int(strategy.get("facility_validity_days", 365))
-        if validity_days < 30 or validity_days > 1825:
-            raise ValueError("授信有效期必须介于 30 至 1825 天")
+        validity_days = credit_days(strategy.get("facility_validity_days", 365), "授信有效期", minimum=30, maximum=1825)
         source_facility_id = case.get("source_facility_id")
         source_facility = self.session.scalars(
             select(CreditFacilityRecord).where(
@@ -3343,6 +3471,10 @@ class CreditFacilityRepository:
             source_facility.used_limit = Decimal("0.00")
             source_facility.status = "closed"
             self.session.flush()
+            resolved_utilization_alert_ids = self._resolve_alerts(
+                tenant_id, source_facility.id, "high_utilization", actor,
+                note=f"已用余额已承接至新授信 {record.id}；此闭环仅适用于原台账使用率预警，不表示企业风险已解除",
+            )
             self.audit.append(
                 "credit_facility",
                 source_facility.id,
@@ -3353,8 +3485,10 @@ class CreditFacilityRepository:
                     "successor_facility_id": record.id,
                     "renewal_case_id": case["case_id"],
                     "transferred_balance": float(opening_balance),
+                    "resolved_utilization_alert_ids": resolved_utilization_alert_ids,
                 },
             )
+        utilization_alert_opened = self._ensure_utilization_alert(record)
         self.audit.append(
             "credit_facility",
             record.id,
@@ -3370,6 +3504,7 @@ class CreditFacilityRepository:
                 "supersedes_facility_id": source_facility_id,
                 "opening_balance": float(opening_balance),
                 "control_condition_count": len(adopted_controls),
+                "utilization_alert_opened": utilization_alert_opened,
             },
         )
         return self._with_control_summary(record)
@@ -3439,6 +3574,24 @@ class CreditFacilityRepository:
         actor_subject: str,
         actor_name: str,
     ) -> dict:
+        try:
+            return self._request_control_extension(tenant_id, facility_id, condition_id, expected_condition_version,
+                                                   extension_days, reason, actor_subject, actor_name)
+        except (IntegrityError, StaleDataError) as exc:
+            self.session.rollback()
+            raise ConcurrentUpdateError("延期申请发生并发冲突，请刷新控制条件后重试") from exc
+
+    def _request_control_extension(
+        self,
+        tenant_id: str,
+        facility_id: str,
+        condition_id: str,
+        expected_condition_version: int,
+        extension_days: int,
+        reason: str,
+        actor_subject: str,
+        actor_name: str,
+    ) -> dict:
         condition = self.session.scalars(
             select(FacilityControlConditionRecord).where(
                 FacilityControlConditionRecord.tenant_id == tenant_id,
@@ -3486,12 +3639,12 @@ class CreditFacilityRepository:
             requested_by_name=actor_name,
             requested_at=now,
         )
+        # A pending extension belongs to the condition's aggregate. Touch its
+        # optimistic version so completion cannot miss a concurrent insertion
+        # after it has already read the list of pending extensions.
+        condition.row_version += 1
         self.session.add(extension)
-        try:
-            self.session.flush()
-        except IntegrityError as exc:
-            self.session.rollback()
-            raise ConcurrentUpdateError("该控制条件已有并发提交的延期申请，请刷新后重试") from exc
+        self.session.flush()
         facility = self.session.scalars(
             select(CreditFacilityRecord).where(
                 CreditFacilityRecord.tenant_id == tenant_id,
@@ -3530,15 +3683,31 @@ class CreditFacilityRepository:
                 "reason": reason,
             },
         )
-        try:
-            self.session.commit()
-        except (IntegrityError, StaleDataError) as exc:
-            self.session.rollback()
-            raise ConcurrentUpdateError("延期申请发生并发冲突，请刷新后重试") from exc
+        self.session.commit()
         self.session.refresh(extension)
         return _facility_control_extension_to_dict(extension)
 
     def review_control_extension(
+        self,
+        tenant_id: str,
+        facility_id: str,
+        condition_id: str,
+        extension_id: str,
+        expected_extension_version: int,
+        expected_condition_version: int,
+        decision: str,
+        comment: str,
+        actor_subject: str,
+        actor_name: str,
+    ) -> dict:
+        try:
+            return self._review_control_extension(tenant_id, facility_id, condition_id, extension_id,
+                expected_extension_version, expected_condition_version, decision, comment, actor_subject, actor_name)
+        except (IntegrityError, StaleDataError) as exc:
+            self.session.rollback()
+            raise ConcurrentUpdateError("延期审批发生并发冲突，请刷新控制条件与延期申请后重试") from exc
+
+    def _review_control_extension(
         self,
         tenant_id: str,
         facility_id: str,
@@ -3577,18 +3746,13 @@ class CreditFacilityRepository:
             raise ValueError("延期申请人与审批人必须分离")
         if condition.status != "pending":
             raise ValueError("控制条件已完成，不能继续审批延期")
-        now = datetime.now(timezone.utc)
-        extension.status = "approved" if decision == "approve" else "rejected"
-        extension.reviewed_by = actor_subject
-        extension.reviewed_by_name = actor_name
-        extension.reviewed_at = now
-        extension.review_comment = comment
         alert = self.session.scalars(
             select(FacilityAlertRecord).where(
                 FacilityAlertRecord.tenant_id == tenant_id,
                 FacilityAlertRecord.id == condition.linked_alert_id,
             )
         ).first() if condition.linked_alert_id else None
+        now = datetime.now(timezone.utc)
         if decision == "approve":
             if _as_utc(condition.due_at) != _as_utc(extension.previous_due_at):
                 raise ConcurrentUpdateError("控制条件截止时间已变化，请重新提交延期申请")
@@ -3604,11 +3768,22 @@ class CreditFacilityRepository:
                 alert.disposition_note = f"延期申请已批准，新截止时间 {extension.proposed_due_at.isoformat()}"
                 alert.resolved_at = now
                 alert.resolved_by = actor_name
-        try:
-            self.session.flush()
-        except StaleDataError as exc:
-            self.session.rollback()
-            raise ConcurrentUpdateError("延期审批状态已被其他人员更新，请刷新后重试") from exc
+        extension.status = "approved" if decision == "approve" else "rejected"
+        extension.reviewed_by = actor_subject
+        extension.reviewed_by_name = actor_name
+        extension.reviewed_at = now
+        extension.review_comment = comment
+        # Rejection also changes the aggregate's pending workflow, even though
+        # its deadline stays unchanged. Require the caller's condition version.
+        condition.row_version += 1
+        self.session.flush()
+        pending_notice = self.session.scalars(select(NotificationRecord).where(
+            NotificationRecord.tenant_id == tenant_id,
+            NotificationRecord.dedup_key == f"control-extension-request:{extension.id}:approver",
+        )).first()
+        if pending_notice and pending_notice.status == "unread":
+            pending_notice.status = "read"
+            pending_notice.read_at = now
         facility = self.session.scalars(
             select(CreditFacilityRecord).where(
                 CreditFacilityRecord.tenant_id == tenant_id,
@@ -3648,11 +3823,7 @@ class CreditFacilityRepository:
                 "requested_by": extension.requested_by,
             },
         )
-        try:
-            self.session.commit()
-        except StaleDataError as exc:
-            self.session.rollback()
-            raise ConcurrentUpdateError("延期审批发生并发冲突，请刷新后重试") from exc
+        self.session.commit()
         return {
             "extension": _facility_control_extension_to_dict(extension),
             "condition": _facility_control_condition_to_dict(
@@ -3671,6 +3842,13 @@ class CreditFacilityRepository:
         }
 
     def complete_control_condition(self, tenant_id: str, facility_id: str, condition_id: str, expected_row_version: int, actor: str, conclusion: str) -> dict:
+        try:
+            return self._complete_control_condition(tenant_id, facility_id, condition_id, expected_row_version, actor, conclusion)
+        except (IntegrityError, StaleDataError) as exc:
+            self.session.rollback()
+            raise ConcurrentUpdateError("控制条件完成发生并发冲突，请刷新条件、预警与延期申请后重试") from exc
+
+    def _complete_control_condition(self, tenant_id: str, facility_id: str, condition_id: str, expected_row_version: int, actor: str, conclusion: str) -> dict:
         condition = self.session.scalars(
             select(FacilityControlConditionRecord).where(
                 FacilityControlConditionRecord.tenant_id == tenant_id,
@@ -3702,11 +3880,7 @@ class CreditFacilityRepository:
             extension.reviewed_by_name = actor
             extension.reviewed_at = condition.completed_at
             extension.review_comment = "控制条件已完成，延期申请自动取消"
-        try:
-            self.session.flush()
-        except StaleDataError as exc:
-            self.session.rollback()
-            raise ConcurrentUpdateError("控制条件或延期申请已被其他人员更新，请刷新后重试") from exc
+        self.session.flush()
         for extension in pending_extensions:
             pending_notice = self.session.scalars(
                 select(NotificationRecord).where(
@@ -3770,11 +3944,7 @@ class CreditFacilityRepository:
                 "cancelled_extension_ids": [item.id for item in pending_extensions],
             },
         )
-        try:
-            self.session.commit()
-        except StaleDataError as exc:
-            self.session.rollback()
-            raise ConcurrentUpdateError("控制条件已被其他人员更新，请刷新后重试") from exc
+        self.session.commit()
         self.session.refresh(condition)
         return _facility_control_condition_to_dict(condition)
 
@@ -3819,6 +3989,47 @@ class CreditFacilityRepository:
         return [{**_risk_event_to_dict(event), "counterparty_id": facility.counterparty_id, "counterparty_name": facility.counterparty_name} for event, facility in self.session.execute(statement).all()]
 
     def create_risk_event(self, tenant_id: str, facility_id: str, payload: dict, actor: str) -> dict:
+        try:
+            return self._create_risk_event(tenant_id, facility_id, payload, actor)
+        except (IntegrityError, StaleDataError) as exc:
+            # Event insertion, alert creation and audit append can all flush
+            # before commit. Roll back the complete attempt before looking up
+            # a concurrent receipt; never replay a different event's content.
+            self.session.rollback()
+            raced = self.session.scalars(select(RiskEventRecord).where(
+                RiskEventRecord.tenant_id == tenant_id,
+                RiskEventRecord.source == payload["source"],
+                RiskEventRecord.external_event_id == payload["external_event_id"],
+            )).first()
+            if raced and _risk_event_matches(raced, facility_id, payload):
+                raced_alert = self.session.scalars(select(FacilityAlertRecord).where(
+                    FacilityAlertRecord.tenant_id == tenant_id,
+                    FacilityAlertRecord.id == raced.linked_alert_id,
+                )).first() if raced.linked_alert_id else None
+                return {"risk_event": _risk_event_to_dict(raced), "alert": _alert_to_dict(raced_alert) if raced_alert else None, "idempotent": True}
+            raise ConcurrentUpdateError("风险事件接入发生并发冲突，请刷新后重试") from exc
+
+    def shared_risk_event_alerts(self, tenant_id: str, limit: int = 100, after: str | None = None) -> dict:
+        event_count = func.count(RiskEventRecord.id)
+        conditions = [RiskEventRecord.tenant_id == tenant_id, RiskEventRecord.linked_alert_id.is_not(None)]
+        if after is not None:
+            conditions.append(RiskEventRecord.linked_alert_id > after)
+        rows = self.session.execute(
+            select(RiskEventRecord.linked_alert_id, event_count.label("event_count"))
+            .where(*conditions)
+            .group_by(RiskEventRecord.linked_alert_id)
+            .having(event_count > 1)
+            .order_by(RiskEventRecord.linked_alert_id)
+            .limit(limit + 1)
+        ).all()
+        return {
+            "items": [{"alert_id": row.linked_alert_id, "event_count": row.event_count} for row in rows[:limit]],
+            "limit": limit,
+            "truncated": len(rows) > limit,
+            "next_cursor": rows[limit - 1].linked_alert_id if len(rows) > limit else None,
+        }
+
+    def _create_risk_event(self, tenant_id: str, facility_id: str, payload: dict, actor: str) -> dict:
         occurred_at = _as_utc(payload["occurred_at"])
         if occurred_at > datetime.now(timezone.utc) + timedelta(minutes=5):
             raise ValueError("风险事件发生时间不能晚于当前时间 5 分钟以上")
@@ -3860,7 +4071,7 @@ class CreditFacilityRepository:
         )
         self.session.add(event)
         self.session.flush()
-        dedup_key = f"risk_event:{event.source}:{event.external_event_id}"
+        dedup_key = f"risk_event_v2:{event.id}"
         self._ensure_alert(facility, f"risk_event:{event.event_type}", event.severity, event.title, event.description, dedup_key)
         self.session.flush()
         alert = self.session.scalars(select(FacilityAlertRecord).where(
@@ -3869,22 +4080,7 @@ class CreditFacilityRepository:
         )).first()
         event.linked_alert_id = alert.id if alert else None
         self.audit.append("credit_facility", facility.id, "risk_event_ingested", actor, {"tenant_id": tenant_id, "risk_event_id": event.id, "external_event_id": event.external_event_id, "event_type": event.event_type, "source": event.source, "severity": event.severity, "alert_id": event.linked_alert_id})
-        try:
-            self.session.commit()
-        except IntegrityError as exc:
-            self.session.rollback()
-            raced = self.session.scalars(select(RiskEventRecord).where(
-                RiskEventRecord.tenant_id == tenant_id,
-                RiskEventRecord.source == payload["source"],
-                RiskEventRecord.external_event_id == payload["external_event_id"],
-            )).first()
-            if raced and _risk_event_matches(raced, facility_id, payload):
-                raced_alert = self.session.scalars(select(FacilityAlertRecord).where(
-                    FacilityAlertRecord.tenant_id == tenant_id,
-                    FacilityAlertRecord.id == raced.linked_alert_id,
-                )).first() if raced.linked_alert_id else None
-                return {"risk_event": _risk_event_to_dict(raced), "alert": _alert_to_dict(raced_alert) if raced_alert else None, "idempotent": True}
-            raise ConcurrentUpdateError("风险事件接入发生并发冲突，请刷新后重试") from exc
+        self.session.commit()
         self.session.refresh(event)
         if alert:
             self.session.refresh(alert)
@@ -3895,7 +4091,7 @@ class CreditFacilityRepository:
             CreditUsageRecord.tenant_id == tenant_id,
             CreditUsageRecord.transaction_ref == transaction_ref,
         )).first()
-        rounded_amount = _money(amount)
+        rounded_amount = credit_amount(amount, "交易金额")
         if existing:
             if existing.facility_id != facility_id or existing.transaction_type != transaction_type or _money(existing.amount) != rounded_amount:
                 raise ValueError("交易参考号已被其他额度交易使用")
@@ -3909,11 +4105,13 @@ class CreditFacilityRepository:
         if facility.row_version != expected_row_version:
             raise ConcurrentUpdateError(f"授信台账版本已变化，当前版本为 {facility.row_version}")
         now = datetime.now(timezone.utc)
-        if facility.status != "active" or _as_utc(facility.expires_at) <= now:
-            raise ValueError("当前授信已失效或被冻结，不能发生额度交易")
+        if facility.status not in {"active", "frozen", "expired"}:
+            raise ValueError("当前授信已关闭或状态无效，不能新增额度交易")
         if rounded_amount <= 0:
             raise ValueError("交易金额必须大于 0")
         if transaction_type == "drawdown":
+            if facility.status != "active" or _as_utc(facility.expires_at) <= now:
+                raise ValueError("当前授信已失效或被冻结，禁止新增额度占用；存量余额仍可回款")
             if rounded_amount > _money(facility.approved_limit - facility.used_limit):
                 raise ValueError("额度占用超过当前可用额度")
             facility.used_limit = _money(facility.used_limit + rounded_amount)
@@ -3925,13 +4123,14 @@ class CreditFacilityRepository:
             raise ValueError("不支持的额度交易类型")
         transaction = CreditUsageRecord(id=str(uuid4()), tenant_id=tenant_id, facility_id=facility.id, transaction_ref=transaction_ref, transaction_type=transaction_type, amount=rounded_amount, balance_after=facility.used_limit, occurred_at=now, actor=actor, reason=reason)
         self.session.add(transaction)
-        self.audit.append("credit_facility", facility.id, f"credit_{transaction_type}", actor, {"tenant_id": tenant_id, "transaction_id": transaction.id, "transaction_ref": transaction_ref, "amount": float(rounded_amount), "balance_after": float(facility.used_limit), "reason": reason})
-        utilization = facility.used_limit / facility.approved_limit if facility.approved_limit else 0
-        if utilization >= Decimal("0.90"):
-            self._ensure_alert(facility, "high_utilization", "critical", "额度使用率过高", f"额度使用率已达到 {utilization:.1%}。", f"utilization:{facility.id}:90")
-        else:
-            self._resolve_alerts(tenant_id, facility.id, "high_utilization", actor)
         try:
+            # Audit append flushes pending writes before commit. Handle races
+            # across the complete transaction, including alert side effects.
+            self.audit.append("credit_facility", facility.id, f"credit_{transaction_type}", actor, {"tenant_id": tenant_id, "transaction_id": transaction.id, "transaction_ref": transaction_ref, "amount": float(rounded_amount), "balance_after": float(facility.used_limit), "reason": reason})
+            if facility.approved_limit > 0 and facility.used_limit / facility.approved_limit >= Decimal("0.90"):
+                self._ensure_utilization_alert(facility)
+            else:
+                self._resolve_alerts(tenant_id, facility.id, "high_utilization", actor)
             self.session.commit()
         except (IntegrityError, StaleDataError) as exc:
             self.session.rollback()
@@ -3958,14 +4157,14 @@ class CreditFacilityRepository:
         if facility.status != "active":
             raise ValueError("只有生效中的授信可以执行贷后复评")
         now = datetime.now(timezone.utc)
-        facility.rating = rating
-        facility.last_review_at = now
-        facility.next_review_at = now + timedelta(days=next_review_days)
-        self._resolve_alerts(tenant_id, facility.id, "review_due", actor)
-        self.audit.append("credit_facility", facility.id, "post_credit_review_completed", actor, {"tenant_id": tenant_id, "rating": rating, "next_review_at": facility.next_review_at.isoformat(), "conclusion": conclusion})
         try:
+            facility.rating = rating
+            facility.last_review_at = now
+            facility.next_review_at = now + timedelta(days=next_review_days)
+            self._resolve_alerts(tenant_id, facility.id, "review_due", actor)
+            self.audit.append("credit_facility", facility.id, "post_credit_review_completed", actor, {"tenant_id": tenant_id, "rating": rating, "next_review_at": facility.next_review_at.isoformat(), "conclusion": conclusion})
             self.session.commit()
-        except StaleDataError as exc:
+        except (IntegrityError, StaleDataError) as exc:
             self.session.rollback()
             raise ConcurrentUpdateError("贷后复评发生并发冲突，请刷新后重试") from exc
         self.session.refresh(facility)
@@ -3980,16 +4179,23 @@ class CreditFacilityRepository:
             raise LookupError("授信台账不存在")
         if facility.row_version != expected_row_version:
             raise ConcurrentUpdateError(f"授信台账版本已变化，当前版本为 {facility.row_version}")
-        self._apply_control(facility, action, target_limit, actor, reason)
         try:
+            self._apply_control(facility, action, target_limit, actor, reason)
             self.session.commit()
-        except StaleDataError as exc:
+        except (IntegrityError, StaleDataError) as exc:
             self.session.rollback()
             raise ConcurrentUpdateError("授信控制发生并发冲突，请刷新后重试") from exc
         self.session.refresh(facility)
         return self._with_control_summary(facility)
 
     def dispose_alert(self, tenant_id: str, alert_id: str, expected_alert_version: int, expected_facility_version: int, action: str, target_limit: float | None, actor: str, conclusion: str) -> dict:
+        try:
+            return self._dispose_alert(tenant_id, alert_id, expected_alert_version, expected_facility_version, action, target_limit, actor, conclusion)
+        except (IntegrityError, StaleDataError) as exc:
+            self.session.rollback()
+            raise ConcurrentUpdateError("预警处置发生并发冲突，请刷新后重试") from exc
+
+    def _dispose_alert(self, tenant_id: str, alert_id: str, expected_alert_version: int, expected_facility_version: int, action: str, target_limit: float | None, actor: str, conclusion: str) -> dict:
         alert = self.session.scalars(select(FacilityAlertRecord).where(
             FacilityAlertRecord.tenant_id == tenant_id,
             FacilityAlertRecord.id == alert_id,
@@ -4033,11 +4239,7 @@ class CreditFacilityRepository:
             event.status = "resolved"
             event.resolved_at = now
         self.audit.append("credit_facility", facility.id, "facility_alert_disposed", actor, {"tenant_id": tenant_id, "alert_id": alert.id, "action": action, "target_limit": target_limit, "conclusion": conclusion, "risk_event_ids": [event.id for event in linked_events]})
-        try:
-            self.session.commit()
-        except StaleDataError as exc:
-            self.session.rollback()
-            raise ConcurrentUpdateError("预警处置发生并发冲突，请刷新后重试") from exc
+        self.session.commit()
         self.session.refresh(alert)
         self.session.refresh(facility)
         return {"alert": _alert_to_dict(alert), "facility": self._with_control_summary(facility)}
@@ -4049,6 +4251,16 @@ class CreditFacilityRepository:
         return self._scan(None, actor, now=now, commit=commit)
 
     def _scan(self, tenant_id: str | None, actor: str, now: datetime | None = None, commit: bool = True) -> dict:
+        try:
+            return self._execute_scan(tenant_id, actor, now=now, commit=commit)
+        except (IntegrityError, StaleDataError) as exc:
+            # SLA orchestration owns the surrounding transaction when commit
+            # is false, including work performed before this repository call.
+            if commit:
+                self.session.rollback()
+            raise ConcurrentUpdateError("贷后扫描期间授信或控制条件已变化，本次扫描未完成，请刷新后重新扫描") from exc
+
+    def _execute_scan(self, tenant_id: str | None, actor: str, now: datetime | None = None, commit: bool = True) -> dict:
         scan_time = _as_utc(now or datetime.now(timezone.utc))
         facility_filters = [CreditFacilityRecord.status == "active"]
         if tenant_id is not None:
@@ -4057,6 +4269,8 @@ class CreditFacilityRepository:
         opened = 0
         expired = 0
         for facility in facilities:
+            observed_facility_version = facility.row_version
+            previously_opened = opened
             expires_at = _as_utc(facility.expires_at)
             if expires_at <= scan_time:
                 facility.status = "expired"
@@ -4067,9 +4281,12 @@ class CreditFacilityRepository:
                 opened += int(self._ensure_alert(facility, "expiring", "warning", "授信即将到期", f"授信将在 {expires_at.date().isoformat()} 到期，请及时续评。", f"expiring:{facility.id}:{expires_at.date().isoformat()}"))
             if _as_utc(facility.next_review_at) <= scan_time:
                 opened += int(self._ensure_alert(facility, "review_due", "warning", "贷后复评已到期", f"计划复评时间为 {_as_utc(facility.next_review_at).date().isoformat()}。", f"review:{facility.id}:{_as_utc(facility.next_review_at).isoformat()}"))
-            utilization = facility.used_limit / facility.approved_limit if facility.approved_limit else 0
-            if utilization >= Decimal("0.90"):
-                opened += int(self._ensure_alert(facility, "high_utilization", "critical", "额度使用率过高", f"额度使用率已达到 {utilization:.1%}。", f"utilization:{facility.id}:90"))
+            opened += int(self._ensure_utilization_alert(facility))
+            if opened > previously_opened and facility.row_version == observed_facility_version:
+                # New/reopened alerts depend on this balance/lifecycle/review
+                # snapshot even when the scan changes no facility fields.
+                # Guard it against repayment, review, renewal and closure.
+                facility.row_version += 1
         condition_filters = [
             FacilityControlConditionRecord.status == "pending",
             FacilityControlConditionRecord.due_at <= scan_time,
@@ -4085,6 +4302,7 @@ class CreditFacilityRepository:
         facility_cache = {facility.id: facility for facility in facilities}
         notifications = NotificationRepository(self.session)
         for condition in overdue_conditions:
+            observed_condition_version = condition.row_version
             due_at = _as_utc(condition.due_at)
             overdue_days = max(1, int((scan_time - due_at).total_seconds() // 86400) + 1)
             level, escalation_role = _control_condition_escalation(overdue_days)
@@ -4136,9 +4354,13 @@ class CreditFacilityRepository:
                     }
                 )
                 condition_notifications_created += int(created)
-            condition_alerts_opened += int(
-                self._ensure_control_condition_alert(facility, condition, overdue_days, level, escalation_role)
-            )
+            alert_opened, alert_changed = self._ensure_control_condition_alert(facility, condition, overdue_days, level, escalation_role)
+            if alert_changed and condition.row_version == observed_condition_version:
+                # Even when escalation/link fields are unchanged, a reopened
+                # alert must validate the condition snapshot it was based on.
+                # Escalation may already have flushed and guarded this version.
+                condition.row_version += 1
+            condition_alerts_opened += int(alert_opened)
         opened += condition_alerts_opened
         scan_result = {
             "tenant_id": tenant_id,
@@ -4202,26 +4424,44 @@ class CreditFacilityRepository:
         if not alert:
             return None
         if alert.status == "open":
-            alert.status = "acknowledged"
-            alert.acknowledged_at = datetime.now(timezone.utc)
-            alert.acknowledged_by = actor
-            self.audit.append("credit_facility", alert.facility_id, "facility_alert_acknowledged", actor, {"tenant_id": tenant_id, "alert_id": alert.id, "alert_type": alert.alert_type})
             try:
+                alert.status = "acknowledged"
+                alert.acknowledged_at = datetime.now(timezone.utc)
+                alert.acknowledged_by = actor
+                self.audit.append("credit_facility", alert.facility_id, "facility_alert_acknowledged", actor, {"tenant_id": tenant_id, "alert_id": alert.id, "alert_type": alert.alert_type})
                 self.session.commit()
-                self.session.refresh(alert)
-            except StaleDataError:
+            except (IntegrityError, StaleDataError) as exc:
+                # Audit append may flush both the alert version and hash chain
+                # before commit. Read the winner only after the entire attempt
+                # rolls back; never overwrite a concurrent disposition.
                 self.session.rollback()
                 alert = self.session.scalars(select(FacilityAlertRecord).where(
                     FacilityAlertRecord.tenant_id == tenant_id,
                     FacilityAlertRecord.id == alert_id,
                 )).first()
-        return _alert_to_dict(alert)
+                if alert and alert.status not in {"acknowledged", "resolved"}:
+                    raise ConcurrentUpdateError("预警确认发生并发冲突，请刷新预警后重试") from exc
+            else:
+                self.session.refresh(alert)
+        return _alert_to_dict(alert) if alert else None
 
     def summary(self, tenant_id: str, counterparty_id: str | None = None) -> dict:
         facility_statement = select(CreditFacilityRecord).where(CreditFacilityRecord.tenant_id == tenant_id)
         if counterparty_id:
             facility_statement = facility_statement.where(CreditFacilityRecord.counterparty_id == counterparty_id)
         facilities = self.session.scalars(facility_statement).all()
+        as_of = datetime.now(timezone.utc)
+        # An unscanned expiry must not inflate spendable credit. Outstanding
+        # balances remain an exposure regardless of the account's status.
+        active = [item for item in facilities if item.status == "active" and _as_utc(item.expires_at) > as_of]
+        frozen = [item for item in facilities if item.status == "frozen" and _as_utc(item.expires_at) > as_of]
+        expired = [item for item in facilities if item.status != "closed" and (item.status == "expired" or _as_utc(item.expires_at) <= as_of)]
+        closed = [item for item in facilities if item.status == "closed"]
+        total_used = _money(sum((item.used_limit for item in facilities), Decimal("0.00")))
+        active_used = _money(sum((item.used_limit for item in active), Decimal("0.00")))
+        frozen_used = _money(sum((item.used_limit for item in frozen), Decimal("0.00")))
+        expired_used = _money(sum((item.used_limit for item in expired), Decimal("0.00")))
+        closed_used = _money(sum((item.used_limit for item in closed), Decimal("0.00")))
         facility_ids = [item.id for item in facilities]
         alert_statement = select(FacilityAlertRecord).where(
             FacilityAlertRecord.tenant_id == tenant_id,
@@ -4238,11 +4478,18 @@ class CreditFacilityRepository:
             control_scope.append(FacilityControlConditionRecord.facility_id.in_(facility_ids))
         return {
             "total_facilities": len(facilities),
-            "active_facilities": sum(item.status == "active" for item in facilities),
-            "approved_limit": float(_money(sum((item.approved_limit for item in facilities if item.status == "active"), Decimal("0.00")))),
-            "used_limit": float(_money(sum((item.used_limit for item in facilities if item.status == "active"), Decimal("0.00")))),
-            "available_limit": float(_money(sum((item.approved_limit - item.used_limit for item in facilities if item.status == "active"), Decimal("0.00")))),
-            "high_utilization_facilities": sum(item.status == "active" and item.approved_limit > 0 and item.used_limit / item.approved_limit >= Decimal("0.90") for item in facilities),
+            "as_of": as_of.isoformat(),
+            "active_facilities": len(active),
+            "approved_limit": float(_money(sum((item.approved_limit for item in active), Decimal("0.00")))),
+            "used_limit": float(total_used),
+            "active_used_limit": float(active_used),
+            "restricted_used_limit": float(_money(total_used - active_used)),
+            "frozen_used_limit": float(frozen_used),
+            "expired_used_limit": float(expired_used),
+            "closed_used_limit": float(closed_used),
+            "other_used_limit": float(_money(total_used - active_used - frozen_used - expired_used - closed_used)),
+            "available_limit": float(_money(sum((item.approved_limit - item.used_limit for item in active), Decimal("0.00")))),
+            "high_utilization_facilities": sum(item.approved_limit > 0 and item.used_limit / item.approved_limit >= Decimal("0.90") for item in active),
             "unresolved_alerts": len(unresolved),
             "critical_alerts": sum(item.severity == "critical" for item in unresolved),
             "pending_control_conditions": self.session.scalar(
@@ -4271,7 +4518,7 @@ class CreditFacilityRepository:
         overdue_days: int,
         level: int,
         escalation_role: str,
-    ) -> bool:
+    ) -> tuple[bool, bool]:
         dedup_key = f"control-condition:{condition.id}"
         severity = "critical" if level >= 2 else "warning"
         role_labels = {"risk_manager": "风控经理", "approver": "授信审批人", "operations": "运营值班"}
@@ -4311,8 +4558,16 @@ class CreditFacilityRepository:
                 alert.resolved_at = None
                 alert.resolved_by = None
                 opened = True
+        changed = opened or self.session.is_modified(alert, include_collections=False) or condition.linked_alert_id != alert.id
         condition.linked_alert_id = alert.id
-        return opened
+        return opened, changed
+
+    def _ensure_utilization_alert(self, facility: CreditFacilityRecord) -> bool:
+        if facility.approved_limit <= 0 or facility.used_limit / facility.approved_limit < Decimal("0.90"):
+            return False
+        utilization = facility.used_limit / facility.approved_limit
+        return self._ensure_alert(facility, "high_utilization", "critical", "额度使用率过高",
+                                  f"额度使用率已达到 {utilization:.1%}。", f"utilization:{facility.id}:90")
 
     def _ensure_alert(self, facility: CreditFacilityRecord, alert_type: str, severity: str, title: str, message: str, dedup_key: str) -> bool:
         existing = self.session.scalars(select(FacilityAlertRecord).where(
@@ -4334,15 +4589,16 @@ class CreditFacilityRepository:
         self.session.add(FacilityAlertRecord(id=str(uuid4()), tenant_id=facility.tenant_id, facility_id=facility.id, alert_type=alert_type, severity=severity, title=title, message=message, dedup_key=dedup_key, status="open"))
         return True
 
-    def _resolve_alerts(self, tenant_id: str, facility_id: str, alert_type: str, actor: str) -> None:
+    def _resolve_alerts(self, tenant_id: str, facility_id: str, alert_type: str, actor: str, *, note: str = "触发条件已自动消除") -> list[str]:
         alerts = self.session.scalars(select(FacilityAlertRecord).where(FacilityAlertRecord.tenant_id == tenant_id, FacilityAlertRecord.facility_id == facility_id, FacilityAlertRecord.alert_type == alert_type, FacilityAlertRecord.status.in_(["open", "acknowledged"]))).all()
         now = datetime.now(timezone.utc)
         for alert in alerts:
             alert.status = "resolved"
             alert.disposition_action = "auto_resolved"
-            alert.disposition_note = "触发条件已自动消除"
+            alert.disposition_note = note
             alert.resolved_at = now
             alert.resolved_by = actor
+        return [alert.id for alert in alerts]
 
     def _apply_control(self, facility: CreditFacilityRecord, action: str, target_limit: float | None, actor: str, reason: str) -> None:
         previous = {"status": facility.status, "approved_limit": float(_money(facility.approved_limit))}
@@ -4362,14 +4618,15 @@ class CreditFacilityRepository:
                 raise ValueError("当前授信状态不允许压降额度")
             if target_limit is None:
                 raise ValueError("压降额度必须填写目标额度")
-            target = _money(target_limit)
+            target = credit_amount(target_limit, "管控目标额度", allow_zero=True)
             if target >= facility.approved_limit:
                 raise ValueError("目标额度必须低于当前批准额度")
             if target < facility.used_limit:
                 raise ValueError("目标额度不能低于当前已用额度，请先完成额度归还")
             facility.approved_limit = target
+            self._ensure_utilization_alert(facility)
         elif action == "close":
-            if facility.status not in {"active", "frozen"}:
+            if facility.status not in {"active", "frozen", "expired"}:
                 raise ValueError("当前授信状态不允许关闭")
             if facility.used_limit > 0:
                 raise ValueError("仍有已用额度，不能关闭授信")
@@ -4380,6 +4637,8 @@ class CreditFacilityRepository:
 
 
 def clear_persistent_data(session: Session) -> None:
+    from backend.db_models import ScorecardDefinition
+    session.execute(delete(TenantDecisionInputPolicyChangeRecord))
     session.execute(delete(SlaScanLeaseRecord))
     session.execute(delete(TenantUsageStatementRecord))
     session.execute(delete(TenantUsageDailyRecord))
@@ -4393,13 +4652,15 @@ def clear_persistent_data(session: Session) -> None:
     session.execute(delete(TenantRolloutEvaluationRecord))
     session.execute(delete(TenantRoutingDecisionRecord))
     session.execute(delete(TenantRolloutPolicyRecord))
+    session.execute(delete(RuleCenterReplayComparisonException))
+    session.execute(delete(RuleCenterReplayComparisonRun))
     session.execute(delete(TenantAssetOverrideRecord))
     session.execute(delete(TenantAssetBindingRecord))
     session.execute(delete(CounterpartyImportMappingTemplateRecord))
     session.execute(delete(CounterpartyImportBatchRecord))
     session.execute(delete(DecisionWebhookDeliveryRecord))
+    session.execute(delete(DecisionJobItemRecord))
     session.execute(delete(DecisionJobRecord))
-    session.execute(delete(DecisionExecutionRecord))
     session.execute(delete(AuditEventRecord))
     session.execute(delete(ModelGovernanceNotificationRecord))
     session.execute(delete(ModelMonitoringScheduleRecord))
@@ -4426,13 +4687,21 @@ def clear_persistent_data(session: Session) -> None:
     session.execute(delete(RatingRunRecord))
     session.execute(delete(ModelSnapshotRecord))
     session.execute(delete(ModelReleaseRecord))
+    # Break the nullable change -> validation-run -> definition -> change cycle
+    # only within this explicit development/test reset transaction.
+    session.execute(update(ModelChangeRecord).values(scorecard_validation_run_id=None))
     session.execute(delete(ScorecardDevelopmentRun))
     session.execute(delete(ScorecardValidationPolicy))
+    # Published definitions retain a FK to their governed change; remove the
+    # definitions after their validation runs, before deleting those changes.
+    session.execute(delete(ScorecardDefinition))
     session.execute(delete(ModelChangeRecord))
     session.execute(delete(AuthorityPolicyActivationRunRecord))
     session.execute(delete(AuthorityPolicyEvidenceAnchorRecord))
     session.execute(delete(CreditAuthorityPolicyRecord))
     session.execute(delete(ApprovalCaseRecord))
+    # Approval cases retain a RESTRICT reference to their decision evidence.
+    session.execute(delete(DecisionExecutionRecord))
     session.commit()
 
 
@@ -4445,22 +4714,23 @@ def _case_to_dict(record: ApprovalCaseRecord) -> dict:
         "counterparty_name": record.counterparty_name,
         "application_type": record.application_type or "new_credit",
         "source_facility_id": record.source_facility_id,
+        "decision_execution_id": record.decision_execution_id,
         "current_stage": record.current_stage,
         "status": record.status,
         "completed_stages": deepcopy(record.completed_stages or []),
         "data": deepcopy(record.case_data or {}),
         "timeline": deepcopy(record.timeline or []),
         "row_version": record.row_version,
-        "stage_started_at": record.stage_started_at.isoformat() if record.stage_started_at else None,
-        "stage_due_at": record.stage_due_at.isoformat() if record.stage_due_at else None,
+        "stage_started_at": utc_storage_timestamp(record.stage_started_at),
+        "stage_due_at": utc_storage_timestamp(record.stage_due_at),
         "assigned_to": record.assigned_to,
         "assigned_to_name": record.assigned_to_name,
-        "assigned_at": record.assigned_at.isoformat() if record.assigned_at else None,
-        "assignment_expires_at": record.assignment_expires_at.isoformat() if record.assignment_expires_at else None,
+        "assigned_at": utc_storage_timestamp(record.assigned_at),
+        "assignment_expires_at": utc_storage_timestamp(record.assignment_expires_at),
         "sla_status": sla_status,
         "remaining_seconds": remaining_seconds,
-        "created_at": record.created_at.isoformat() if record.created_at else None,
-        "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+        "created_at": utc_storage_timestamp(record.created_at),
+        "updated_at": utc_storage_timestamp(record.updated_at),
     }
 
 
@@ -4527,6 +4797,7 @@ def _credit_report_to_dict(record: CreditReportRecord) -> dict:
         "snapshot_hash": record.snapshot_hash,
         "object_key": record.object_key,
         "pdf_sha256": record.pdf_sha256,
+        "object_version_id": record.object_version_id,
         "size_bytes": record.size_bytes,
         "created_by": record.created_by,
         "created_at": record.created_at.isoformat() if record.created_at else None,
@@ -4651,6 +4922,8 @@ def _indicator_observation_to_dict(record: EnterpriseIndicatorObservationRecord)
         "indicator_name": record.indicator_name,
         "values": deepcopy(record.values_json),
         "values_hash": record.values_hash,
+        "definition_snapshot": deepcopy(record.definition_snapshot_json),
+        "definition_snapshot_hash": record.definition_snapshot_hash,
         "evidence_document_id": record.evidence_document_id,
         "evidence_reference": record.evidence_reference,
         "observed_at": record.observed_at.isoformat() if record.observed_at else None,
@@ -4676,6 +4949,7 @@ def _document_to_dict(record: DocumentRecord) -> dict:
         "document_type": record.document_type,
         "original_name": record.original_name,
         "object_key": record.object_key,
+        "object_version_id": record.object_version_id,
         "content_type": record.content_type,
         "size_bytes": record.size_bytes,
         "sha256": record.sha256,
@@ -4686,12 +4960,12 @@ def _document_to_dict(record: DocumentRecord) -> dict:
         "review_comment": record.review_comment,
         "reviewed_by": record.reviewed_by,
         "reviewed_by_name": record.reviewed_by_name,
-        "reviewed_at": record.reviewed_at.isoformat() if record.reviewed_at else None,
+        "reviewed_at": utc_storage_timestamp(record.reviewed_at),
         "source_document_id": record.source_document_id,
         "carried_over_by": record.carried_over_by,
-        "carried_over_at": record.carried_over_at.isoformat() if record.carried_over_at else None,
+        "carried_over_at": utc_storage_timestamp(record.carried_over_at),
         "row_version": record.row_version,
-        "created_at": record.created_at.isoformat() if record.created_at else None,
+        "created_at": utc_storage_timestamp(record.created_at),
     }
 
 
@@ -4712,25 +4986,25 @@ def _document_correction_to_dict(record: DocumentCorrectionRecord) -> dict:
         "attempt_count": record.attempt_count,
         "requested_by": record.requested_by,
         "requested_by_name": record.requested_by_name,
-        "requested_at": record.requested_at.isoformat() if record.requested_at else None,
+        "requested_at": utc_storage_timestamp(record.requested_at),
         "assigned_role": record.assigned_role,
         "assigned_to": record.assigned_to,
         "assigned_to_name": record.assigned_to_name,
-        "assigned_at": record.assigned_at.isoformat() if record.assigned_at else None,
-        "assignment_expires_at": record.assignment_expires_at.isoformat() if record.assignment_expires_at else None,
-        "sla_started_at": record.sla_started_at.isoformat() if record.sla_started_at else None,
-        "sla_due_at": record.sla_due_at.isoformat() if record.sla_due_at else None,
+        "assigned_at": utc_storage_timestamp(record.assigned_at),
+        "assignment_expires_at": utc_storage_timestamp(record.assignment_expires_at),
+        "sla_started_at": utc_storage_timestamp(record.sla_started_at),
+        "sla_due_at": utc_storage_timestamp(record.sla_due_at),
         "reminder_count": record.reminder_count,
-        "last_reminded_at": record.last_reminded_at.isoformat() if record.last_reminded_at else None,
+        "last_reminded_at": utc_storage_timestamp(record.last_reminded_at),
         "extension_count": record.extension_count,
         "total_extension_hours": record.total_extension_hours,
         **sla,
         "resolved_by": record.resolved_by,
         "resolved_by_name": record.resolved_by_name,
-        "resolved_at": record.resolved_at.isoformat() if record.resolved_at else None,
+        "resolved_at": utc_storage_timestamp(record.resolved_at),
         "row_version": record.row_version,
-        "created_at": record.created_at.isoformat() if record.created_at else None,
-        "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+        "created_at": utc_storage_timestamp(record.created_at),
+        "updated_at": utc_storage_timestamp(record.updated_at),
     }
 
 
@@ -4892,7 +5166,10 @@ def _as_utc(value: datetime) -> datetime:
 
 def _money(value: object) -> Decimal:
     try:
-        return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        number = Decimal(str(value))
+        if not number.is_finite():
+            raise ValueError("金额必须是有限数字")
+        return number.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     except (InvalidOperation, TypeError, ValueError) as exc:
         raise ValueError("金额必须是有效数字") from exc
 
@@ -5153,6 +5430,11 @@ class IndicatorDefinitionRepository:
         actor: str,
         actor_name: str,
     ) -> IndicatorDefinition:
+        from rating.indicator_definition_validation import validate_screening_indicator
+
+        validation = validate_screening_indicator(definition)
+        if not validation["valid"]:
+            raise ValueError("指标配置无效：" + "；".join(validation["errors"]))
         code = str(definition.get("code") or "").strip()
         if not code:
             raise ValueError("指标编码不能为空")
@@ -5206,7 +5488,7 @@ class IndicatorDefinitionRepository:
             status="published",
             entity_type="indicator",
             config_json=deepcopy(definition),
-            validation_json={"valid": True, "config_hash": config_hash},
+            validation_json={**validation, "config_hash": config_hash},
             impact_json={},
             change_reason=f"publish indicator {code} v{new_version}",
             created_by=actor,
@@ -5677,7 +5959,7 @@ class RuleCenterGovernanceRepository:
         if str(definition.get("code") or "").strip() != record.template_key:
             raise ValueError("治理草稿不能修改资产编码")
         self._validate_governed_definition(record.entity_type, definition)
-        record.config_json = deepcopy(definition)
+        replace_asset_config(record, definition)
         record.validation_json = {
             "valid": True,
             "config_hash": content_hash(definition),
@@ -6066,6 +6348,81 @@ class RuleCenterReplayDatasetRepository:
         ).all()
         return [self._dataset_to_dict(row) for row in rows]
 
+    def list_quality_sources(self, tenant_id: str) -> list[dict]:
+        rows = self.session.scalars(
+            select(CounterpartyImportBatchRecord).where(
+                CounterpartyImportBatchRecord.tenant_id == tenant_id,
+                CounterpartyImportBatchRecord.status == "committed",
+            ).order_by(
+                CounterpartyImportBatchRecord.committed_at.desc(),
+                CounterpartyImportBatchRecord.created_at.desc(),
+            )
+        ).all()
+        sources = []
+        for row in rows:
+            try:
+                verified = self._verified_quality_source(tenant_id, row.id)
+                sources.append({**verified["public"], "eligible": True, "ineligible_reason": None})
+            except ValueError as exc:
+                quality = deepcopy(row.quality_report_json or {})
+                sources.append({
+                    "id": row.id,
+                    "import_key": row.import_key,
+                    "file_name": row.file_name,
+                    "committed_at": row.committed_at.isoformat() if row.committed_at else None,
+                    "total_count": row.total_count,
+                    "contract_version": quality.get("contract_version"),
+                    "quality_report_hash": quality.get("report_hash"),
+                    "eligible": False,
+                    "ineligible_reason": str(exc),
+                })
+        return sources
+
+    def verified_quality_source(self, tenant_id: str, batch_id: str) -> dict:
+        return self._verified_quality_source(tenant_id, batch_id)
+
+    def latest_quality_source_for_counterparty(
+        self, tenant_id: str, counterparty_id: str, profile_hash: str
+    ) -> dict | None:
+        rows = self.session.scalars(
+            select(CounterpartyImportBatchRecord).where(
+                CounterpartyImportBatchRecord.tenant_id == tenant_id,
+                CounterpartyImportBatchRecord.status == "committed",
+            ).order_by(
+                CounterpartyImportBatchRecord.committed_at.desc(),
+                CounterpartyImportBatchRecord.created_at.desc(),
+            )
+        ).all()
+        for row in rows:
+            try:
+                verified = self._verified_quality_source(tenant_id, row.id)
+            except ValueError:
+                continue
+            if verified["profile_hashes"].get(counterparty_id) == profile_hash:
+                return verified
+        return None
+
+    @staticmethod
+    def quality_profile_hash(value: dict) -> str:
+        return content_hash({
+            "id": value.get("counterparty_id") or value.get("id"),
+            "name": value.get("name"),
+            "credit_code": value.get("credit_code"),
+            "counterparty_type": value.get("counterparty_type"),
+            "industry": value.get("industry", "general"),
+            "cooperation_status": value.get("cooperation_status", "pending"),
+            "is_key_counterparty": bool(value.get("is_key_counterparty", False)),
+            "requested_limit": float(value.get("requested_limit") or 0),
+            "current_limit": float(value.get("current_limit") or 0),
+            "current_payment_term_days": int(value.get("current_payment_term_days") or 0),
+            "current_rating": value.get("current_rating"),
+            "current_segment": value.get("current_segment"),
+            "external": deepcopy(value.get("external") or {}),
+            "internal": deepcopy(value.get("internal") or {}),
+            "financial": deepcopy(value.get("financial") or {}),
+            "extensions": deepcopy(value.get("extensions") or {}),
+        })
+
     def create_dataset(
         self, tenant_id: str, code: str, name: str, description: str, actor_subject: str, actor_name: str
     ) -> dict:
@@ -6124,6 +6481,21 @@ class RuleCenterReplayDatasetRepository:
             "samples": deepcopy(record.samples_json or []),
         }
 
+    @classmethod
+    def _validated_label_evidence(cls, payload: dict, as_of: date) -> dict | None:
+        """Validate provenance metadata without inferring customer truth.
+
+        The API schema checks shape and types.  These checks bind the
+        declaration to the immutable snapshot's time cut and classification,
+        so a later report cannot silently reinterpret synthetic or internally
+        derived labels as customer outcomes.
+        """
+        return normalize_label_evidence(
+            payload.get("label_evidence"),
+            as_of=as_of,
+            data_classification=payload.get("data_classification"),
+        )
+
     def import_snapshot(
         self,
         tenant_id: str,
@@ -6139,6 +6511,16 @@ class RuleCenterReplayDatasetRepository:
             raise ValueError("只有启用中的回放数据集可以导入快照")
         records = deepcopy(payload["records"])
         mapping = deepcopy(payload.get("field_mapping") or {})
+        validation_purpose = payload.get("validation_purpose") or "development_replay"
+        label_evidence = self._validated_label_evidence(payload, payload["as_of_date"])
+        if payload["data_classification"] == "synthetic" and label_evidence and label_evidence["provenance"] != "synthetic":
+            raise ValueError("合成数据只能声明 synthetic 标签来源")
+        if payload["data_classification"] == "deidentified" and label_evidence and label_evidence["provenance"] == "synthetic":
+            raise ValueError("已脱敏客户数据不能声明 synthetic 标签来源")
+        quality_source = (
+            self._verified_quality_source(tenant_id, payload["counterparty_import_batch_id"])
+            if payload.get("counterparty_import_batch_id") else None
+        )
         if len(mapping) > 500:
             raise ValueError("字段映射最多包含 500 项")
         if any(not target.strip() or not source.strip() for target, source in mapping.items()):
@@ -6148,7 +6530,12 @@ class RuleCenterReplayDatasetRepository:
             "source_name": payload["source_name"], "schema_version": payload["schema_version"],
             "as_of_date": payload["as_of_date"], "field_mapping": mapping,
             "label_field": payload.get("label_field"),
-            "observed_at_field": payload.get("observed_at_field"), "records": records,
+            "observed_at_field": payload.get("observed_at_field"),
+            "counterparty_import_batch_id": payload.get("counterparty_import_batch_id"),
+            "validation_purpose": validation_purpose,
+            "business_definition_reference": payload.get("business_definition_reference"),
+            "label_evidence": label_evidence,
+            "records": records,
         })
         duplicate = self.session.scalars(
             select(RuleCenterReplayDatasetSnapshot).where(
@@ -6219,6 +6606,23 @@ class RuleCenterReplayDatasetRepository:
 
         if sensitive_hits:
             raise ValueError(f"脱敏检查失败，发现敏感字段：{', '.join(sorted(sensitive_hits)[:10])}")
+        source_evidence: dict = {}
+        if quality_source:
+            unmatched = sorted(sample_ids - quality_source["counterparty_ids"])
+            if unmatched:
+                raise ValueError(
+                    f"回放样本不属于绑定的客商导入批次：{', '.join(unmatched[:10])}"
+                )
+            source_evidence = {
+                "schema_version": "replay-source-quality-evidence-v1",
+                "status": "verified",
+                "counterparty_import": quality_source["public"],
+                "sample_linkage": {
+                    "matched_count": len(sample_ids),
+                    "source_subject_count": len(quality_source["counterparty_ids"]),
+                    "sample_ids_hash": content_hash(sorted(sample_ids)),
+                },
+            }
         sample_count = len(canonical_rows)
         field_coverage = [
             {
@@ -6251,6 +6655,53 @@ class RuleCenterReplayDatasetRepository:
             },
             "time_travel_check": {"passed": True, "future_observation_count": 0},
         }
+        labels_complete = bool(payload.get("label_field")) and label_present == sample_count
+        observations_complete = bool(payload.get("observed_at_field")) and observed_present == sample_count
+        quality_evidence_passed = bool(source_evidence)
+        business_definition_confirmed = bool(payload.get("business_definition_reference"))
+        label_evidence_complete = bool(label_evidence and label_evidence["provenance"] in {"customer_confirmed", "customer_system"})
+        label_evidence_status = (
+            label_evidence["provenance"] if label_evidence else "missing"
+        )
+        customer_validation_candidate = all((
+            validation_purpose == "customer_validation",
+            payload["data_classification"] == "deidentified",
+            quality_evidence_passed,
+            labels_complete,
+            observations_complete,
+            business_definition_confirmed,
+            label_evidence_complete,
+        ))
+        readiness_reasons = []
+        if not quality_evidence_passed:
+            readiness_reasons.append("DATA_QUALITY_EVIDENCE_MISSING")
+        if not labels_complete:
+            readiness_reasons.append("LABEL_COVERAGE_INCOMPLETE")
+        if not observations_complete:
+            readiness_reasons.append("OBSERVATION_TIME_INCOMPLETE")
+        if payload["data_classification"] == "synthetic":
+            readiness_reasons.append("SYNTHETIC_DATA")
+        if not business_definition_confirmed:
+            readiness_reasons.append("BUSINESS_DEFINITION_UNCONFIRMED")
+        if not label_evidence:
+            readiness_reasons.append("LABEL_EVIDENCE_MISSING")
+        elif not label_evidence_complete:
+            readiness_reasons.append("LABEL_EVIDENCE_NOT_CUSTOMER_VERIFIED")
+        coverage["readiness"] = {
+            "schema_version": "replay-validation-readiness-v1",
+            "validation_purpose": validation_purpose,
+            "replay_ready": True,
+            "data_quality_evidence": "passed" if quality_evidence_passed else "not_bound",
+            "label_evidence": "complete" if labels_complete else "unavailable_or_incomplete",
+            "label_provenance": label_evidence_status,
+            "customer_label_confirmed": label_evidence_status == "customer_confirmed",
+            "observation_evidence": "complete" if observations_complete else "unavailable_or_incomplete",
+            "business_definition": "referenced" if business_definition_confirmed else "unconfirmed",
+            "evidence_level": "supervised_candidate" if customer_validation_candidate else "non_supervised",
+            "customer_validation_candidate": customer_validation_candidate,
+            "reasons": readiness_reasons,
+        }
+        coverage["label_evidence"] = label_evidence
         latest_version = int(self.session.scalar(
             select(func.max(RuleCenterReplayDatasetSnapshot.version)).where(
                 RuleCenterReplayDatasetSnapshot.dataset_id == dataset_id
@@ -6267,6 +6718,8 @@ class RuleCenterReplayDatasetRepository:
             "observed_at_field": payload.get("observed_at_field"),
             "samples": canonical_rows, "coverage": coverage, "source_hash": source_hash,
         }
+        if source_evidence:
+            hash_payload["source_evidence"] = source_evidence
         record = RuleCenterReplayDatasetSnapshot(
             id=str(uuid4()), tenant_id=tenant_id, dataset_id=dataset_id, version=version,
             source_name=payload["source_name"], schema_version=payload["schema_version"],
@@ -6274,6 +6727,7 @@ class RuleCenterReplayDatasetRepository:
             data_classification=payload["data_classification"], field_mapping_json=mapping,
             label_field=payload.get("label_field"), observed_at_field=payload.get("observed_at_field"),
             sample_count=sample_count, samples_json=canonical_rows, coverage_json=coverage,
+            source_evidence_json=source_evidence,
             source_hash=source_hash, content_hash=content_hash(hash_payload),
             created_by=actor_subject, created_by_name=actor_name,
         )
@@ -6281,7 +6735,7 @@ class RuleCenterReplayDatasetRepository:
         self.session.flush()
         self.audit.append(
             "rule_center_replay_dataset", dataset_id, "rule_center_replay_snapshot_imported",
-            actor_name, {"tenant_id": tenant_id, "snapshot_id": record.id, "version": version, "sample_count": sample_count, "content_hash": record.content_hash},
+            actor_name, {"tenant_id": tenant_id, "snapshot_id": record.id, "version": version, "sample_count": sample_count, "content_hash": record.content_hash, "quality_report_hash": (quality_source or {}).get("public", {}).get("quality_report_hash"), "evidence_level": coverage["readiness"]["evidence_level"]},
         )
         self.session.commit()
         self.session.refresh(record)
@@ -6289,7 +6743,7 @@ class RuleCenterReplayDatasetRepository:
 
     @staticmethod
     def snapshot_content_hash(record: RuleCenterReplayDatasetSnapshot) -> str:
-        return content_hash({
+        payload = {
             "tenant_id": record.tenant_id, "dataset_id": record.dataset_id, "version": record.version,
             "source_name": record.source_name, "schema_version": record.schema_version,
             "as_of_date": record.as_of_date, "evidence_reference": record.evidence_reference,
@@ -6298,7 +6752,75 @@ class RuleCenterReplayDatasetRepository:
             "label_field": record.label_field, "observed_at_field": record.observed_at_field,
             "samples": record.samples_json, "coverage": record.coverage_json,
             "source_hash": record.source_hash,
-        })
+        }
+        if record.source_evidence_json:
+            payload["source_evidence"] = record.source_evidence_json
+        return content_hash(payload)
+
+    def _verified_quality_source(self, tenant_id: str, batch_id: str) -> dict:
+        record = self.session.scalars(select(CounterpartyImportBatchRecord).where(
+            CounterpartyImportBatchRecord.tenant_id == tenant_id,
+            CounterpartyImportBatchRecord.id == batch_id,
+        )).first()
+        if record is None:
+            raise LookupError("客商导入质量证据不存在")
+        if record.status != "committed":
+            raise ValueError("客商导入批次尚未原子提交")
+        quality = deepcopy(record.quality_report_json or {})
+        report_hash = quality.pop("report_hash", None)
+        if quality.get("schema_version") != "counterparty-import-quality-v2":
+            raise ValueError("客商导入批次没有当前版本的质量报告")
+        if not report_hash or content_hash(quality) != report_hash:
+            raise ValueError("客商导入质量报告哈希校验失败")
+        if quality.get("status") != "passed" or not (quality.get("gate") or {}).get("passed"):
+            raise ValueError("客商导入质量门禁未通过")
+        frozen = {
+            "tenant_id": record.tenant_id,
+            "import_key": record.import_key,
+            "source_hash": record.source_hash,
+            "duplicate_strategy": record.duplicate_strategy,
+            "field_mapping": record.field_mapping_json,
+            "quality_report": record.quality_report_json,
+            "normalized_rows": record.normalized_rows_json,
+            "row_receipts": record.row_receipts_json,
+            "counts": {
+                "total": record.total_count,
+                "valid": record.valid_count,
+                "invalid": record.invalid_count,
+                "create": record.create_count,
+                "update": record.update_count,
+                "skip": record.skip_count,
+            },
+        }
+        if content_hash(frozen) != record.preview_hash:
+            raise ValueError("客商导入预检证据哈希校验失败")
+        counterparty_ids = {
+            str(row.get("counterparty_id") or row.get("id"))
+            for row in (record.normalized_rows_json or [])
+            if row and (row.get("counterparty_id") or row.get("id"))
+        }
+        if not counterparty_ids:
+            raise ValueError("客商导入批次没有可绑定的主体")
+        profile_hashes = {
+            str(row.get("counterparty_id") or row.get("id")): self.quality_profile_hash(row)
+            for row in (record.normalized_rows_json or [])
+            if row and (row.get("counterparty_id") or row.get("id"))
+        }
+        return {
+            "public": {
+                "id": record.id,
+                "import_key": record.import_key,
+                "file_name": record.file_name,
+                "committed_at": record.committed_at.isoformat() if record.committed_at else None,
+                "total_count": record.total_count,
+                "contract_version": quality["contract_version"],
+                "quality_report_hash": report_hash,
+                "source_hash": record.source_hash,
+                "preview_hash": record.preview_hash,
+            },
+            "counterparty_ids": counterparty_ids,
+            "profile_hashes": profile_hashes,
+        }
 
     @staticmethod
     def _path_value(value: dict, path: str | None):
@@ -6350,6 +6872,8 @@ class RuleCenterReplayDatasetRepository:
             "field_mapping": deepcopy(record.field_mapping_json),
             "label_field": record.label_field, "observed_at_field": record.observed_at_field,
             "sample_count": record.sample_count, "coverage": deepcopy(record.coverage_json),
+            "label_evidence": deepcopy((record.coverage_json or {}).get("label_evidence")),
+            "source_evidence": deepcopy(record.source_evidence_json or {}),
             "source_hash": record.source_hash, "content_hash": record.content_hash,
             "created_by": record.created_by, "created_by_name": record.created_by_name,
             "created_at": record.created_at.isoformat() if record.created_at else None,
@@ -6416,6 +6940,10 @@ class RuleCenterReplayComparisonRepository:
             raise LookupError("历史回放数据集快照不存在")
         if RuleCenterReplayDatasetRepository.snapshot_content_hash(snapshot) != snapshot.content_hash:
             raise ValueError("历史回放数据集快照哈希不一致")
+        if payload.get("require_quality_evidence"):
+            readiness = (snapshot.coverage_json or {}).get("readiness") or {}
+            if readiness.get("data_quality_evidence") != "passed":
+                raise ValueError("当前双模型验证要求已通过的数据合同质量证据，请先绑定合格客商导入批次")
         dataset = self.session.scalars(select(RuleCenterReplayDataset).where(
             RuleCenterReplayDataset.tenant_id == tenant_id,
             RuleCenterReplayDataset.id == snapshot.dataset_id,
@@ -6536,6 +7064,7 @@ class RuleCenterReplayComparisonRepository:
                 "max_segment_absolute_score_delta": payload["max_segment_absolute_score_delta"],
                 "max_ks_drop": payload["max_ks_drop"],
                 "require_labeled_evidence": payload["require_labeled_evidence"],
+                "require_quality_evidence": bool(payload.get("require_quality_evidence", False)),
             },
         }
         pinned = {
@@ -6828,6 +7357,10 @@ class RuleCenterReplayComparisonRepository:
             else cls._standardize_score(numeric_score, scale) if numeric_score is not None else None
         )
         scaled_score = execution.get("scaled_score")
+        bins = [
+            {key: item[key] for key in ("indicator_code", "indicator_version", "indicator_name", "bin_label", "score", "weight")}
+            for item in execution.get("details", [])
+        ]
         return {
             "ok": bool(result.get("ok")),
             "score": numeric_score,
@@ -6835,6 +7368,9 @@ class RuleCenterReplayComparisonRepository:
             "business_score": round(float(scaled_score), 6) if isinstance(scaled_score, (int, float)) else numeric_score,
             "rating": str(result.get("rating") or "N/A"),
             "admission": str(result.get("access_strategy") or "error"),
+            "suggested_limit": result.get("suggested_limit"),
+            "suggested_term_days": result.get("suggested_payment_term_days"),
+            "scorecard_bins": bins,
             "error": None if result.get("ok") else str(result.get("error") or "执行失败"),
         }
 
@@ -7257,13 +7793,18 @@ class RuleCenterReleasePackageRepository:
             "pipeline": candidate_pipeline_asset,
             "rule_sets": candidate_rule_set_assets,
             "rules": candidate_rule_assets,
+            "indicators": resolver.resolve_screening_indicators(tenant_id, model_config, candidate_pipeline),
+            "screening_snapshot_version": "tenant-screening-indicators-v1",
         }
+        candidate_assets["screening_snapshot_hash"] = content_hash(candidate_assets["indicators"])
         candidate_assets["resolution_hash"] = content_hash({
             "model": model_asset["resolution_hash"],
             "scorecard": (model_asset.get("scorecard") or {}).get("resolution_hash"),
             "pipeline": candidate_pipeline_asset["resolution_hash"],
             "rule_sets": [item["resolution_hash"] for item in candidate_rule_set_assets],
             "rules": [item["resolution_hash"] for item in candidate_rule_assets],
+            "indicators": [item["resolution_hash"] for item in candidate_assets["indicators"]],
+            "screening_weights": [{"code": item["code"], "weight": item["effective_weight"]} for item in candidate_assets["indicators"]],
         })
         asset_snapshot = {
             "schema_version": "tenant-release-package-replay-assets-v1",
@@ -7317,7 +7858,7 @@ class RuleCenterReleasePackageRepository:
                 baseline_config = deepcopy(model_config)
                 baseline_config["decision_pipeline_code"] = ""
                 baseline = rate_counterparty(deepcopy(sample), baseline_config)
-            candidate_context = {"counterparty": deepcopy(sample), "config": deepcopy(model_config)}
+            candidate_context = resolver.pipeline_context(sample, candidate_assets)
             candidate = run_decision_pipeline_sandbox(
                 candidate_pipeline, candidate_sets, candidate_rules, candidate_context
             )

@@ -1,0 +1,135 @@
+name: Customer Release Resume
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '发布门禁目标；不执行部署'
+        required: true
+        type: choice
+        options: [pilot, production]
+      tenant_id:
+        description: '原发布租户'
+        required: true
+        type: string
+      release_batch_id:
+        description: '原发布批次，不创建新批次'
+        required: true
+        type: string
+      handoff_request:
+        description: 'customer-artifact-request-v1 固定 handoff 来源 JSON'
+        required: true
+        type: string
+      handoff_hash:
+        description: '独立渠道确认的 handoff SHA-256'
+        required: true
+        type: string
+      review_request:
+        description: 'customer-artifact-request-v1 独立复核来源 JSON'
+        required: true
+        type: string
+      trust_directory:
+        description: '受信公钥目录，相对仓库根目录'
+        required: true
+        type: string
+      trust_hash:
+        description: '独立批准的公钥目录 SHA-256'
+        required: true
+        type: string
+      release_id:
+        description: '已分配的发布 ID，须与客户验收等记录一致'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: customer-release-${{ inputs.tenant_id }}-${{ inputs.release_batch_id }}
+  cancel-in-progress: false
+
+jobs:
+  resume:
+    # Configure required reviewers and branch restrictions on this environment.
+    environment: customer-release
+    runs-on: ${{ vars.CUSTOMER_RELEASE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: supplier-risk-agent-demo
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: supplier-risk-agent-demo/requirements.txt
+      - name: Install Runtime Dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Verify Runtime Dependency Health
+        run: python -m pip check
+      - name: Resume Frozen Customer Release
+        id: resume
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CUSTOMER_HANDOFF_WORKFLOW_ID: ${{ vars.CUSTOMER_HANDOFF_WORKFLOW_ID }}
+          CUSTOMER_REVIEW_WORKFLOW_ID: ${{ vars.CUSTOMER_REVIEW_WORKFLOW_ID }}
+          RESUME_HANDOFF_REQUEST: ${{ inputs.handoff_request }}
+          RESUME_REVIEW_REQUEST: ${{ inputs.review_request }}
+          RESUME_HANDOFF_HASH: ${{ inputs.handoff_hash }}
+          RESUME_TRUST_DIRECTORY: ${{ inputs.trust_directory }}
+          RESUME_TRUST_HASH: ${{ inputs.trust_hash }}
+          RESUME_RELEASE_ID: ${{ inputs.release_id }}
+          RESUME_TARGET: ${{ inputs.target }}
+          RESUME_TENANT_ID: ${{ inputs.tenant_id }}
+          RESUME_BATCH_ID: ${{ inputs.release_batch_id }}
+          EVIDENCE_ED25519_PRIVATE_KEY: ${{ secrets.EVIDENCE_ED25519_PRIVATE_KEY }}
+          EVIDENCE_SIGNING_KEY_ID: ${{ vars.EVIDENCE_SIGNING_KEY_ID }}
+          PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS: ${{ vars.PILOT_RELEASE_EVIDENCE_MAX_AGE_HOURS }}
+          APP_ENV: ${{ vars.PILOT_APP_ENV }}
+          AUTH_MODE: oidc
+          VITE_AUTH_MODE: oidc
+          AUTO_CREATE_SCHEMA: 'false'
+          OIDC_ISSUER: ${{ vars.PILOT_OIDC_ISSUER }}
+          OIDC_AUDIENCE: ${{ vars.PILOT_OIDC_AUDIENCE }}
+          OIDC_JWKS_URL: ${{ vars.PILOT_OIDC_JWKS_URL }}
+          DATABASE_URL: ${{ secrets.PILOT_DATABASE_URL }}
+          DATABASE_EXPECTED_HOST: ${{ vars.PILOT_DATABASE_HOST }}
+          DATABASE_EXPECTED_NAME: ${{ vars.PILOT_DATABASE_NAME }}
+          DATABASE_EXPECTED_SCHEMA: ${{ vars.PILOT_DATABASE_SCHEMA }}
+          DATABASE_EXPECTED_MIGRATION_HEAD: ${{ vars.PILOT_DATABASE_MIGRATION_HEAD }}
+          DATABASE_EXPECTED_ROLE: ${{ vars.PILOT_DATABASE_ROLE }}
+          DATABASE_EXPECTED_TENANT_SETTING: ${{ vars.PILOT_DATABASE_TENANT_SETTING }}
+          DEPLOYMENT_EXPECTED_IMAGE_DIGEST: ${{ vars.PILOT_DEPLOYMENT_IMAGE_DIGEST }}
+          DEPLOYMENT_EXPECTED_COMMIT_SHA: ${{ vars.PILOT_DEPLOYMENT_COMMIT_SHA }}
+          DEPLOYMENT_EXPECTED_MIGRATION_HEAD: ${{ vars.PILOT_DEPLOYMENT_MIGRATION_HEAD }}
+          RUNTIME_IDENTITY_URL: ${{ vars.PILOT_RUNTIME_IDENTITY_URL }}
+          BACKUP_EXPECTED_TARGET_HOST: ${{ vars.PILOT_BACKUP_TARGET_HOST }}
+          BACKUP_EXPECTED_TARGET_NAME: ${{ vars.PILOT_BACKUP_TARGET_NAME }}
+          BACKUP_EXPECTED_TARGET_SCHEMA: ${{ vars.PILOT_BACKUP_TARGET_SCHEMA }}
+          BACKUP_EXPECTED_MIGRATION_HEAD: ${{ vars.PILOT_BACKUP_MIGRATION_HEAD }}
+        run: |
+          python -m scripts.resume_customer_release \
+            --output-dir customer-release-resume \
+            --trust-directory "../$RESUME_TRUST_DIRECTORY" \
+            --diagnostic-output customer-release-resume-diagnostic.json \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Upload Resume Failure Summary
+        if: ${{ always() && steps.resume.outputs.diagnostic_written == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-release-resume-diagnostic
+          path: supplier-risk-agent-demo/customer-release-resume-diagnostic.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Verified Resume Diagnostics
+        if: ${{ always() && steps.resume.outputs.safe_for_upload == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-release-resume
+          path: supplier-risk-agent-demo/customer-release-resume/
+          if-no-files-found: error
+          retention-days: 30

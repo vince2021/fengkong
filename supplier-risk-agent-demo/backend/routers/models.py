@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from math import isfinite
 from time import perf_counter_ns
 from uuid import uuid4
 
@@ -10,20 +11,21 @@ from backend.counterparty_repository import CounterpartyError, CounterpartyRepos
 from backend.dependencies import get_counterparty_repository, get_demo_repository, get_enterprise_data_repository, get_enterprise_indicator_observation_repository, get_model_governance_repository, get_portfolio_rating_batch_repository, get_rating_run_repository, get_tenant_runtime_asset_resolver
 from backend.indicator_observations import apply_effective_observations
 from backend.rating_input_mapping import prepare_rating_input, readiness_summary
+from backend.model_runtime_context import build_model_runtime_context
+from backend.model_metadata import model_metadata
+from backend.rating_input_errors import rating_failure_detail
 from backend.repository import ConcurrentUpdateError, DemoRepository, EnterpriseDataRepository, EnterpriseIndicatorObservationRepository, ModelGovernanceRepository, PortfolioRatingBatchRepository, RatingRunRepository, content_hash
 from backend.schemas import ModelImpactRequest, PortfolioRatingBatchCreate, RatingRequest
 from backend.security import Principal, require_permissions
 from backend.tenant_asset_repository import TenantAssetError
 from backend.tenant_runtime_assets import TenantRuntimeAssetResolver
 from backend.tenant_rollout_repository import TenantRolloutError
-from rating.model_impact import build_score_calculation_trace, get_editable_indicators, simulate_indicator_change
+from rating.model_impact import build_score_calculation_trace, simulate_indicator_change
 from rating.enterprise_indicator_pool import (
-    build_model_indicator_details,
-    evaluate_indicator_pool,
     get_indicator_pool,
     list_enterprise_risk_indicators,
 )
-from rating.risk_screening_policy import get_risk_screening_policy
+from rating.rules import get_field_value
 from rating.portfolio_rating import build_portfolio_result, build_portfolio_summary
 
 
@@ -52,12 +54,12 @@ def _resolve_inputs(
     return counterparty, assets["model"]["config"], assets
 
 
-def _prepare_governed_input(tenant_id: str, counterparty: dict, template_key: str, config: dict, enterprise_data: EnterpriseDataRepository, observations: EnterpriseIndicatorObservationRepository) -> tuple[dict, dict]:
+def _prepare_governed_input(tenant_id: str, counterparty: dict, template_key: str, config: dict, enterprise_data: EnterpriseDataRepository, observations: EnterpriseIndicatorObservationRepository, assets: dict) -> tuple[dict, dict]:
     prepared, readiness = prepare_rating_input(counterparty, enterprise_data.build_profile(tenant_id, counterparty["id"]), template_key, config)
     if not readiness["ready_for_scoring"]:
         missing = ", ".join(readiness["required_missing"][:5])
         raise HTTPException(status_code=422, detail=f"治理数据未达到模型计算门槛，缺少：{missing}")
-    return apply_effective_observations(prepared, readiness, observations.effective(tenant_id, counterparty["id"]))
+    return apply_effective_observations(prepared, readiness, observations.effective(tenant_id, counterparty["id"]), assets=assets)
 
 
 @router.get("/indicator-pool")
@@ -104,22 +106,36 @@ def get_model(
     config = governance.get_config(repository, template_key)
     if not config:
         raise HTTPException(status_code=404, detail="模型模板不存在")
-    return {
-        "key": template_key,
-        "name": config["name"],
-        "version": config["version"],
-        "status": config.get("status", "active"),
-        "industry_template": config.get("industry_template", template_key),
-        "weights": config.get("weights", {}),
-        "thresholds": config.get("thresholds", {}),
-        "strong_rules": config.get("strong_rules", []),
-        "strategy_mapping": config.get("strategy_mapping", []),
-        "editable_indicators": get_editable_indicators(config),
-        "indicator_selection": build_model_indicator_details(config),
-        "risk_screening_policy": get_risk_screening_policy(config),
-        "scorecard_binding": deepcopy(config.get("scorecard_binding")),
-        "change_reason": config.get("change_reason", "继承基础模型配置"),
-    }
+    return model_metadata(template_key, config)
+
+
+@router.get("/ratings/models")
+def rating_model_catalog(
+    runtime_assets: TenantRuntimeAssetResolver = Depends(get_tenant_runtime_asset_resolver),
+    principal: Principal = Depends(require_permissions("models:view")),
+) -> dict:
+    return runtime_assets.analysis_catalog(principal.tenant_id)
+
+
+@router.get("/ratings/models/{template_key}")
+def rating_model_metadata(
+    template_key: str,
+    repository: DemoRepository = Depends(get_demo_repository),
+    governance: ModelGovernanceRepository = Depends(get_model_governance_repository),
+    runtime_assets: TenantRuntimeAssetResolver = Depends(get_tenant_runtime_asset_resolver),
+    principal: Principal = Depends(require_permissions("models:view", "ratings:view")),
+) -> dict:
+    try:
+        assets = runtime_assets.resolve_rating(principal.tenant_id, template_key)
+    except TenantAssetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code,
+            "message": "当前租户模型或其依赖不可解析，请核对授权、版本及发布状态"}) from exc
+    baseline = governance.get_config(repository, template_key)
+    return {"tenant_id": principal.tenant_id,
+        "model": model_metadata(template_key, assets["model"]["config"]),
+        "platform_baseline": model_metadata(template_key, baseline) if baseline else None,
+        "asset_resolution": runtime_assets.public_snapshot(assets)}
+
 
 
 @router.post("/ratings/run")
@@ -136,7 +152,7 @@ def run_rating(
         principal.tenant_id, request.counterparty_id, request.template_key,
         counterparty_repository, runtime_assets, "rating", f"rating:{uuid4()}",
     )
-    rating_input, readiness = _prepare_governed_input(principal.tenant_id, counterparty, request.template_key, config, enterprise_data, observations)
+    rating_input, readiness = _prepare_governed_input(principal.tenant_id, counterparty, request.template_key, config, enterprise_data, observations, assets)
     started_ns = perf_counter_ns()
     try:
         result = runtime_assets.execute_rating(rating_input, assets)
@@ -147,10 +163,9 @@ def run_rating(
     if not result.get("ok"):
         runtime_assets.complete_route(assets, result, max(1, round((perf_counter_ns() - started_ns) / 1_000_000)), "RATING_INPUT_INVALID")
         runtime_assets.repository.session.commit()
-        raise HTTPException(status_code=422, detail=result.get("error", "评级计算失败"))
+        raise HTTPException(status_code=422, detail=rating_failure_detail(result, "评级计算失败"))
     runtime_assets.complete_route(assets, result, max(1, round((perf_counter_ns() - started_ns) / 1_000_000)))
     result["input_readiness"] = readiness_summary(readiness)
-    result["enterprise_risk_screening"] = evaluate_indicator_pool(rating_input, config)
     asset_snapshot = runtime_assets.public_snapshot(assets)
     run = run_repository.save_run(principal.tenant_id, rating_input, request.template_key, config, result, actor=principal.name, asset_snapshot=asset_snapshot)
     return {**result, "rating_run_id": run["id"], "model_snapshot_id": run["model_snapshot_id"], "result_hash": run["result_hash"], "asset_resolution": asset_snapshot, "assets_hash": run["assets_hash"]}
@@ -231,7 +246,7 @@ def create_portfolio_rating_batch(
             )
             config = assets["model"]["config"]
             rating_input, _ = _prepare_governed_input(
-                principal.tenant_id, counterparty, request.template_key, config, enterprise_data, observations
+                principal.tenant_id, counterparty, request.template_key, config, enterprise_data, observations, assets
             )
             prepared.append((counterparty, rating_input, assets, runtime_assets.public_snapshot(assets)))
         except (KeyError, TypeError, ValueError, HTTPException) as exc:
@@ -322,15 +337,32 @@ def rating_trace(
         principal.tenant_id, request.counterparty_id, request.template_key,
         counterparty_repository, runtime_assets,
     )
-    rating_input, readiness = _prepare_governed_input(principal.tenant_id, counterparty, request.template_key, config, enterprise_data, observations)
-    trace = build_score_calculation_trace(rating_input, config)
+    rating_input, readiness = _prepare_governed_input(principal.tenant_id, counterparty, request.template_key, config, enterprise_data, observations, assets)
+    try:
+        result = runtime_assets.execute_rating(rating_input, assets)
+    except TenantAssetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    trace = build_score_calculation_trace(rating_input, config, result=result)
     if not trace.get("ok"):
-        raise HTTPException(status_code=422, detail=trace.get("error", "计算链生成失败"))
+        raise HTTPException(status_code=422, detail=rating_failure_detail(result, "计算链生成失败"))
+    context = build_model_runtime_context(principal.tenant_id, assets)
+    # Only expose authorized, editable paths from this prepared input, never the
+    # whole profile. Invalid numeric input remains missing rather than coerced.
+    simulation_inputs = {}
+    for indicator in context["editable_indicators"]:
+        value = get_field_value(rating_input, indicator["path"])
+        simulation_inputs[indicator["path"]] = value if (
+            isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+        ) else None
     return {
         **trace,
         "input_readiness": readiness_summary(readiness),
-        "enterprise_risk_screening": evaluate_indicator_pool(rating_input, config),
+        "enterprise_risk_screening": result.get("enterprise_risk_screening"),
         "asset_resolution": runtime_assets.public_snapshot(assets),
+        "runtime_context": context,
+        "simulation_inputs": simulation_inputs,
+        "simulation_baseline": {"schema_version": "model-impact-baseline-v1", "input_hash": content_hash(rating_input),
+            "asset_resolution_hash": assets["resolution_hash"]},
     }
 
 
@@ -343,20 +375,35 @@ def model_impact(
     observations: EnterpriseIndicatorObservationRepository = Depends(get_enterprise_indicator_observation_repository),
     principal: Principal = Depends(require_permissions("ratings:run")),
 ) -> dict:
-    counterparty, config, _ = _resolve_inputs(
+    counterparty, config, assets = _resolve_inputs(
         principal.tenant_id, request.counterparty_id, request.template_key,
         counterparty_repository, runtime_assets,
     )
-    rating_input, _ = _prepare_governed_input(principal.tenant_id, counterparty, request.template_key, config, enterprise_data, observations)
-    indicator = next((item for item in get_editable_indicators(config) if item["path"] == request.field_path), None)
+    try:
+        rating_input, _ = _prepare_governed_input(principal.tenant_id, counterparty, request.template_key, config, enterprise_data, observations, assets)
+    except HTTPException as exc:
+        if request.baseline and exc.status_code == 422:
+            raise HTTPException(status_code=409, detail={"code": "MODEL_IMPACT_BASELINE_UNAVAILABLE",
+                "message": "当前资料无法复验先前计算基线，请重新加载分析并核对数据门槛"}) from exc
+        raise
+    actual_baseline = {"schema_version": "model-impact-baseline-v1", "input_hash": content_hash(rating_input),
+        "asset_resolution_hash": assets["resolution_hash"]}
+    if request.baseline and request.baseline.model_dump() != actual_baseline:
+        raise HTTPException(status_code=409, detail={"code": "MODEL_IMPACT_BASELINE_CHANGED",
+            "message": "数据或模型配置已在加载分析后改变，请重新加载分析，再明确运行模拟"})
+    indicator = next((item for item in build_model_runtime_context(principal.tenant_id, assets)["editable_indicators"] if item["path"] == request.field_path), None)
     if not indicator:
         raise HTTPException(status_code=422, detail="指标不在可模拟治理清单中")
     if request.new_value < indicator["min"] or request.new_value > indicator["max"]:
         raise HTTPException(status_code=422, detail=f"模拟值超出允许范围：{indicator['min']:g} 至 {indicator['max']:g}")
     try:
-        impact = simulate_indicator_change(rating_input, config, request.field_path, request.new_value)
+        impact = simulate_indicator_change(rating_input, config, request.field_path, request.new_value,
+            rating_executor=lambda sample: runtime_assets.execute_rating(sample, assets))
+    except TenantAssetError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except (KeyError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"指标路径或模拟值无效：{exc}") from exc
     if not impact.get("ok"):
-        raise HTTPException(status_code=422, detail=impact.get("error", "敏感性分析失败"))
-    return impact
+        raise HTTPException(status_code=422, detail=rating_failure_detail(impact, "敏感性分析失败"))
+    return {**impact, "asset_resolution": runtime_assets.public_snapshot(assets),
+        "baseline_check": {"status": "matched" if request.baseline else "not_requested", **actual_baseline}}

@@ -5,54 +5,95 @@ from math import isfinite, log
 from typing import Any
 
 from rating.rules import get_field_value
+from rating.scorecard_input import ScorecardInputError, finite_number, matching_scorecard_bin
+from rating.governed_scorecard import evaluate_scorecard_indicator
+from rating.scorecard_calculation import ScorecardCalculationError, calculate_scorecard_scores
+from rating.scorecard_validation import validate_scorecard
+from rating.scorecard_validation_thresholds import DEFAULT_VALIDATION_THRESHOLDS, normalized_validation_thresholds
+from rating.scorecard_development_parameters import normalized_development_numbers
+from rating.scorecard_exclusions import EXCLUSION_MATCHING_VERSION, exclusion_split_evidence, matching_exclusion_index, normalized_exclusion_rules
+from backend.scorecard_temporal import cohort_time_evidence
 
 
-DEFAULT_VALIDATION_THRESHOLDS = {
-    "require_validation_snapshot": True,
-    "require_oot_snapshot": True,
-    "require_probability_evidence": False,
-    "require_sensitive_attribute_evidence": False,
-    "min_auc": 0.6,
-    "min_ks": 0.2,
-    "max_brier": 0.25,
-    "max_score_psi": 0.25,
-    "min_segment_coverage": 0.8,
-    "max_event_rate_gap": 0.2,
-    "max_average_score_gap": 15.0,
-    "max_auc_gap": 0.15,
-    "max_ks_gap": 0.15,
-    "max_false_positive_rate_gap": 0.15,
-    "max_false_negative_rate_gap": 0.15,
-}
+CURRENT_SCORECARD_REPORT_VERSION = "scorecard-development-report-v9"
+
+
+def _label_evidence_summary(snapshot: dict | None) -> dict:
+    """Expose label provenance without treating a label value as customer proof."""
+    if not snapshot:
+        return {
+            "status": "missing_snapshot",
+            "provenance": "missing",
+            "customer_label_confirmed": False,
+            "source_reference": None,
+            "generated_at": None,
+            "event_definition_reference": None,
+        }
+    coverage = snapshot.get("coverage") or {}
+    evidence = coverage.get("label_evidence") or {}
+    readiness = coverage.get("readiness") or {}
+    provenance = evidence.get("provenance") or readiness.get("label_provenance") or "missing"
+    return {
+        "status": "declared" if evidence else "missing",
+        "provenance": provenance,
+        "customer_label_confirmed": provenance == "customer_confirmed",
+        "source_reference": evidence.get("source_reference"),
+        "generated_at": evidence.get("generated_at"),
+        "event_definition_reference": evidence.get("event_definition_reference"),
+    }
+
+
+def _select_development_samples(snapshot: dict, policy: dict) -> tuple[list[dict], dict]:
+    """Partition samples in execution order, without assuming missing dates mature."""
+    positive = {str(value).strip().lower() for value in policy["positive_labels"]}
+    start, end = _as_date(policy.get("observation_start")), _as_date(policy.get("observation_end"))
+    as_of = _as_date(snapshot["as_of_date"])
+    time_required = bool(start or end or policy["maturity_days"] > 0)
+    # A row-level date is only authoritative when the immutable snapshot
+    # declares which source field supplied it. Do not treat an unbound
+    # convenience key as evidence of label maturity.
+    has_observation_field = bool(snapshot.get("observed_at_field"))
+    rows: list[dict] = []
+    counts = {"snapshot_sample_count": len(snapshot["samples"]), "excluded_count": 0,
+              "outside_window_count": 0, "immature_count": 0, "time_unverifiable_count": 0,
+              "labeled_time_unverifiable_count": 0, "unlabeled_count": 0,
+              "eligible_sample_count": 0, "observation_time_required": time_required,
+              "exclusion_reasons": {}}
+    for entry in snapshot["samples"]:
+        sample = entry["sample"]
+        reason = _exclusion_reason(sample, policy.get("exclusion_rules") or [])
+        if reason:
+            counts["excluded_count"] += 1
+            counts["exclusion_reasons"][reason] = counts["exclusion_reasons"].get(reason, 0) + 1
+            continue
+        observed = _as_date(entry.get("observed_at")) if has_observation_field else None
+        label = entry.get("label")
+        if time_required and (observed is None or as_of is None):
+            counts["time_unverifiable_count"] += 1
+            if label not in (None, ""):
+                counts["labeled_time_unverifiable_count"] += 1
+            continue
+        if observed and ((start and observed < start) or (end and observed > end)):
+            counts["outside_window_count"] += 1
+            continue
+        if observed and as_of and (as_of - observed).days < policy["maturity_days"]:
+            counts["immature_count"] += 1
+            continue
+        if label in (None, ""):
+            counts["unlabeled_count"] += 1
+            continue
+        rows.append({"sample": sample, "event": str(label).strip().lower() in positive})
+    counts["eligible_sample_count"] = len(rows)
+    return rows, counts
 
 
 def analyze_scorecard_development(config: dict, snapshot: dict, policy: dict) -> dict:
-    positive = {str(value).strip().lower() for value in policy["positive_labels"]}
-    start = _as_date(policy.get("observation_start"))
-    end = _as_date(policy.get("observation_end"))
-    as_of = _as_date(snapshot["as_of_date"])
-    eligible: list[dict] = []
-    exclusions: dict[str, int] = {}
-    unlabeled = immature = outside_window = 0
-
-    for row in snapshot["samples"]:
-        sample = row["sample"]
-        reason = _exclusion_reason(sample, policy.get("exclusion_rules") or [])
-        if reason:
-            exclusions[reason] = exclusions.get(reason, 0) + 1
-            continue
-        observed = _as_date(row.get("observed_at"))
-        if observed and ((start and observed < start) or (end and observed > end)):
-            outside_window += 1
-            continue
-        if observed and as_of and (as_of - observed).days < int(policy["maturity_days"]):
-            immature += 1
-            continue
-        label = row.get("label")
-        if label in (None, ""):
-            unlabeled += 1
-            continue
-        eligible.append({"sample": sample, "event": str(label).strip().lower() in positive})
+    policy = {**policy, **normalized_development_numbers(policy)}
+    policy["exclusion_rules"] = normalized_exclusion_rules(policy.get("exclusion_rules", []))
+    validation = validate_scorecard(config)
+    if not validation["valid"]:
+        raise ValueError("评分卡定义无效，不能生成验证证据：" + "；".join(validation["errors"]))
+    eligible, selection = _select_development_samples(snapshot, policy)
 
     event_count = sum(1 for row in eligible if row["event"])
     non_event_count = len(eligible) - event_count
@@ -78,8 +119,8 @@ def analyze_scorecard_development(config: dict, snapshot: dict, policy: dict) ->
         "summary": {
             "snapshot_sample_count": snapshot["sample_count"], "eligible_sample_count": len(eligible),
             "event_count": event_count, "non_event_count": non_event_count,
-            "unlabeled_count": unlabeled, "immature_count": immature, "outside_window_count": outside_window,
-            "excluded_count": sum(exclusions.values()), "exclusion_reasons": exclusions,
+            "unlabeled_count": selection["unlabeled_count"], "immature_count": selection["immature_count"], "outside_window_count": selection["outside_window_count"],
+            "excluded_count": selection["excluded_count"], "exclusion_reasons": selection["exclusion_reasons"],
             "total_information_value": total_iv,
         },
         "gates": gates,
@@ -88,14 +129,24 @@ def analyze_scorecard_development(config: dict, snapshot: dict, policy: dict) ->
             "observation_end": policy.get("observation_end"), "performance_window_days": policy["performance_window_days"],
             "maturity_days": policy["maturity_days"],
         },
+        "label_evidence": _label_evidence_summary(snapshot),
         "indicators": indicators,
-        "warnings": _warnings(evidence_level, gates, snapshot, policy),
+        "warnings": _warnings(evidence_level, gates, snapshot, policy) + (
+            [f"有 {selection['time_unverifiable_count']} 条样本无法核验观察时间，其中 {selection['labeled_time_unverifiable_count']} 条有标签；不能视为成熟样本"]
+            if selection["time_unverifiable_count"] else []),
     }
 
 
 def analyze_scorecard_validation(config: dict, snapshots: dict[str, dict | None], policy: dict) -> dict:
+    policy = {**policy, **normalized_development_numbers(policy)}
+    policy["exclusion_rules"] = normalized_exclusion_rules(policy.get("exclusion_rules", []))
+    if "validation_thresholds" in policy:
+        normalized_validation_thresholds(policy["validation_thresholds"])
     training = snapshots["training"]
     report = analyze_scorecard_development(config, training, policy)
+    report["label_evidence"] = {
+        split: _label_evidence_summary(snapshot) for split, snapshot in snapshots.items()
+    }
     report["schema_version"] = "scorecard-development-report-v2"
     subject_field = policy.get("subject_id_field") or "id"
     subject_sets = {
@@ -114,18 +165,39 @@ def analyze_scorecard_validation(config: dict, snapshots: dict[str, dict | None]
         raise ValueError(f"训练、验证和时间外集合存在主体泄漏：{pairs}")
 
     performance: dict[str, dict | None] = {}
+    selections: dict[str, dict | None] = {}
+    eligible_splits = {}
     for key, snapshot in snapshots.items():
         if snapshot is None:
             performance[key] = None
+            selections[key] = None
             continue
-        eligible = _eligible_samples(snapshot, policy)
+        eligible, selections[key] = _select_development_samples(snapshot, policy)
+        eligible_splits[key] = eligible
+        if key != "training" and selections[key]["time_unverifiable_count"]:
+            report["warnings"].append(f"{key} 有 {selections[key]['time_unverifiable_count']} 条样本无法核验观察时间，其中 {selections[key]['labeled_time_unverifiable_count']} 条有标签；不能视为成熟样本")
         performance[key] = _performance_metrics(config, eligible, policy)
+        metrics = performance[key]
+        if metrics["unscored_sample_count"]:
+            report["warnings"].append(f"{key} 有 {metrics['unscored_sample_count']} 条成熟标签样本未能计分，性能仅覆盖 {metrics['sample_count']}/{metrics['eligible_sample_count']} 条；须修正资料或分箱后重新运行")
+        probability = metrics["probability_evidence"]
+        if probability["status"] in {"partial", "unavailable"}:
+            report["warnings"].append(f"{key} 概率证据仅覆盖 {probability['valid_sample_count']}/{probability['evaluated_sample_count']} 条计分样本：缺失 {probability['missing_sample_count']}、无效 {probability['invalid_sample_count']}；Brier与校准曲线只描述有效概率子集，不能推断整体校准")
     baseline = performance["training"]
     for key in ("validation", "oot"):
         if performance[key] is not None:
             performance[key]["score_psi"] = _psi(baseline["score_distribution"], performance[key]["score_distribution"])
     baseline["score_psi"] = 0.0
     report["performance"] = performance
+    report["cohort_time_evidence"] = cohort_time_evidence(snapshots, eligible_splits, policy.get("cohort_date_field"))
+    if snapshots.get("oot") and not report["cohort_time_evidence"]["passed"]:
+        report["warnings"].append("时间外入组日期顺序未通过核验；须配置真实入组日期字段，且OOT最早日期严格晚于训练及验证集最晚日期")
+    report["sample_selection_evidence"] = {"schema_version": "scorecard-sample-selection-v1", "splits": selections}
+    report["exclusion_evidence"] = {"schema_version": EXCLUSION_MATCHING_VERSION, "comparison": "json_type_aware",
+        "rule_count": len(policy["exclusion_rules"]), "splits": {
+            key: exclusion_split_evidence(snapshot, policy["exclusion_rules"]) if snapshot is not None else None
+            for key, snapshot in snapshots.items()
+        }}
     report["split_evidence"] = {
         "subject_id_field": subject_field, "leakage_passed": True, "overlaps": [],
         "snapshots": {key: ({"id": value["id"], "content_hash": value["content_hash"], "as_of_date": value["as_of_date"]} if value else None) for key, value in snapshots.items()},
@@ -141,14 +213,20 @@ def analyze_scorecard_validation(config: dict, snapshots: dict[str, dict | None]
         report["schema_version"] = "scorecard-development-report-v3"
         report["fairness"] = _fairness_analysis(config, snapshots, policy)
         report["warnings"].extend(report["fairness"]["warnings"])
-    if policy.get("validation_thresholds"):
-        report["schema_version"] = "scorecard-development-report-v4"
+    if "validation_thresholds" in policy:
+        report["schema_version"] = CURRENT_SCORECARD_REPORT_VERSION
         report["validation_gate"] = _validation_gate(report, policy)
+        if report["evidence_level"] == "labeled" and (bool(snapshots.get("oot") and not report["cohort_time_evidence"]["passed"]) or any(
+            item and (selections[split]["labeled_time_unverifiable_count"] or item["unscored_sample_count"] or item["sample_count"] < policy["min_sample_count"]
+                or item["event_count"] < policy["min_event_count"] or item["non_event_count"] < policy["min_non_event_count"])
+            for split, item in performance.items()
+        )):
+            report["evidence_level"] = "degraded"
     return report
 
 
 def _validation_gate(report: dict, policy: dict) -> dict:
-    thresholds = {**DEFAULT_VALIDATION_THRESHOLDS, **(policy.get("validation_thresholds") or {})}
+    thresholds = normalized_validation_thresholds(policy["validation_thresholds"])
     checks: list[dict] = []
     warnings: list[str] = []
 
@@ -167,6 +245,28 @@ def _validation_gate(report: dict, policy: dict) -> dict:
             warnings.append(detail)
 
     performance = report.get("performance") or {}
+    temporal = report.get("cohort_time_evidence") or {}
+    if performance.get("oot") is not None:
+        check("oot.cohort_time_order", "入组日期严格晚于训练及验证集", "时间外集",
+              1 if temporal.get("passed") is True else 0, 1, ">=")
+    for split, label in (("training", "训练集"), ("validation", "验证集"), ("oot", "时间外集")):
+        metrics = performance.get(split)
+        if metrics is None:
+            continue
+        selection = ((report.get("sample_selection_evidence") or {}).get("splits") or {}).get(split) or {}
+        check(f"{split}.labeled_time_unverifiable_count", "无法核验观察时间的标签数", label, selection.get("labeled_time_unverifiable_count"), 0, "<=")
+        # Coverage is an evidence-integrity condition: rejected inputs cannot
+        # silently disappear from the population used to approve a model.
+        check(f"{split}.unscored_sample_count", "未计分成熟标签样本数", label, metrics.get("unscored_sample_count"), 0, "<=")
+        for key, policy_key, metric_label in (("sample_count", "min_sample_count", "实际计分样本数"),
+                ("event_count", "min_event_count", "实际计分事件数"),
+                ("non_event_count", "min_non_event_count", "实际计分非事件数")):
+            check(f"{split}.{key}", metric_label, label, metrics.get(key), int(policy[policy_key]), ">=")
+        if thresholds["require_probability_evidence"]:
+            probability = metrics.get("probability_evidence") or {}
+            complete = probability.get("status") == "complete"
+            check(f"{split}.probability_evidence_complete", "全部计分样本有效概率证据", label,
+                int(complete), 1, ">=")
     for split, required_key, split_label in (
         ("validation", "require_validation_snapshot", "验证集"),
         ("oot", "require_oot_snapshot", "时间外集"),
@@ -227,7 +327,7 @@ def _analyze_indicator(indicator: dict, eligible: list[dict], total_events: int,
     rows = [{"bin_index": index, "bin_kind": item["kind"], "bin_label": item["label"], "configured_woe": item.get("woe"), "sample_count": 0, "event_count": 0} for index, item in enumerate(indicator["bins"])]
     unmatched = 0
     for item in eligible:
-        index = _matching_bin(get_field_value(item["sample"], indicator["field_path"]), indicator["bins"])
+        index = _matching_bin(get_field_value(item["sample"], indicator["field_path"]), indicator)
         if index is None:
             unmatched += 1
             continue
@@ -259,38 +359,15 @@ def _analyze_indicator(indicator: dict, eligible: list[dict], total_events: int,
     }
 
 
-def _matching_bin(value: Any, bins: list[dict]) -> int | None:
-    for index, row in enumerate(bins):
-        if value is None and row["kind"] == "missing":
-            return index
-        if value is None:
-            continue
-        if row["kind"] == "range" and _in_range(value, row):
-            return index
-        if row["kind"] == "category" and str(value).strip().lower() in {str(item).strip().lower() for item in row.get("values") or []}:
-            return index
-    return None
+def _matching_bin(value: Any, indicator: dict) -> int | None:
+    try:
+        return matching_scorecard_bin(value, indicator)
+    except ScorecardInputError:
+        return None
 
 
 def _eligible_samples(snapshot: dict, policy: dict) -> list[dict]:
-    positive = {str(value).strip().lower() for value in policy["positive_labels"]}
-    start, end = _as_date(policy.get("observation_start")), _as_date(policy.get("observation_end"))
-    as_of = _as_date(snapshot["as_of_date"])
-    rows = []
-    for entry in snapshot["samples"]:
-        sample = entry["sample"]
-        if _exclusion_reason(sample, policy.get("exclusion_rules") or []):
-            continue
-        observed = _as_date(entry.get("observed_at"))
-        if observed and ((start and observed < start) or (end and observed > end)):
-            continue
-        if observed and as_of and (as_of - observed).days < int(policy["maturity_days"]):
-            continue
-        label = entry.get("label")
-        if label in (None, ""):
-            continue
-        rows.append({"sample": sample, "event": str(label).strip().lower() in positive})
-    return rows
+    return _select_development_samples(snapshot, policy)[0]
 
 
 def _subject_ids(snapshot: dict, field: str) -> set[str]:
@@ -310,11 +387,21 @@ def _performance_metrics(config: dict, eligible: list[dict], policy: dict) -> di
     events = sum(row["event"] for row in rows)
     non_events = len(rows) - events
     probabilities = [row for row in rows if row["probability"] is not None]
+    configured = bool(policy.get("predicted_probability_field"))
+    probability_status = ("not_configured" if not configured else "untestable" if not rows
+        else "complete" if len(probabilities) == len(rows) else "partial" if probabilities else "unavailable")
     return {
         "sample_count": len(rows), "event_count": events, "non_event_count": non_events,
+        "eligible_sample_count": len(eligible), "unscored_sample_count": len(eligible) - len(rows),
+        "scoring_coverage_rate": round(len(rows) / len(eligible), 6) if eligible else None,
         "auc": _auc(rows), "ks": _ks(rows),
         "brier": round(sum((row["probability"] - int(row["event"])) ** 2 for row in probabilities) / len(probabilities), 6) if probabilities else None,
-        "probability_coverage_rate": round(len(probabilities) / len(rows), 6) if rows else 0,
+        "probability_coverage_rate": round(len(probabilities) / len(rows), 6) if rows and configured else None,
+        "probability_evidence": {"schema_version":"scorecard-probability-input-v1",
+            "field_path":policy.get("predicted_probability_field"), "status":probability_status,
+            "evaluated_sample_count":len(rows), "valid_sample_count":len(probabilities),
+            "missing_sample_count":sum(row["probability_status"] == "missing" for row in rows),
+            "invalid_sample_count":sum(row["probability_status"] == "invalid" for row in rows)},
         "calibration": _calibration(probabilities), "score_distribution": _score_distribution(rows),
     }
 
@@ -327,13 +414,11 @@ def _scored_rows(config: dict, eligible: list[dict], policy: dict) -> list[dict]
         if score is None:
             continue
         probability = get_field_value(entry["sample"], probability_field) if probability_field else None
-        try:
-            probability = float(probability) if probability is not None else None
-        except (TypeError, ValueError):
-            probability = None
-        if probability is not None and not 0 <= probability <= 1:
-            probability = None
-        rows.append({"sample": entry["sample"], "score": score, "risk_score": 100 - score, "event": bool(entry["event"]), "probability": probability})
+        probability_status = ("not_configured" if not probability_field else "missing" if probability is None
+            else "valid" if finite_number(probability) and 0 <= probability <= 1 else "invalid")
+        probability = float(probability) if probability_status == "valid" else None
+        rows.append({"sample": entry["sample"], "score": score, "risk_score": 100 - score, "event": bool(entry["event"]),
+            "probability": probability, "probability_status":probability_status})
     return rows
 
 
@@ -464,25 +549,12 @@ def _category_psi(baseline: dict[str, int], comparison: dict[str, int]) -> float
 
 
 def _score_sample(config: dict, sample: dict) -> float | None:
-    total_weight = sum(float(item["weight"]) for item in config["indicators"])
-    weighted = 0.0
-    minimum = maximum = 0.0
-    for indicator in config["indicators"]:
-        index = _matching_bin(get_field_value(sample, indicator["field_path"]), indicator["bins"])
-        if index is None:
-            return None
-        weight = float(indicator["weight"])
-        scores = [float(row["score"]) for row in indicator["bins"]]
-        weighted += float(indicator["bins"][index]["score"]) * weight
-        minimum += min(scores) * weight
-        maximum += max(scores) * weight
-    raw, low, high = weighted / total_weight, minimum / total_weight, maximum / total_weight
-    if high <= low:
+    try:
+        details = [evaluate_scorecard_indicator(sample, item) for item in config["indicators"]]
+        calculated = calculate_scorecard_scores(config, details)
+    except (ScorecardInputError, ScorecardCalculationError):
         return None
-    normalized = (raw - low) / (high - low) * 100
-    if not bool(config["score_scale"].get("higher_is_better", True)):
-        normalized = 100 - normalized
-    return round(max(0.0, min(100.0, normalized)), 6)
+    return round(calculated["normalized"], 6)
 
 
 def _auc(rows: list[dict]) -> float | None:
@@ -549,36 +621,15 @@ def _calibration(rows: list[dict]) -> list[dict]:
     return bins
 
 
-def _in_range(value: Any, row: dict) -> bool:
-    try:
-        actual = float(value)
-        if not isfinite(actual):
-            return False
-    except (TypeError, ValueError):
-        return False
-    lower, upper = row.get("lower"), row.get("upper")
-    lower_ok = lower is None or actual > float(lower) or bool(row.get("lower_inclusive", True)) and actual == float(lower)
-    upper_ok = upper is None or actual < float(upper) or bool(row.get("upper_inclusive", False)) and actual == float(upper)
-    return lower_ok and upper_ok
-
-
 def _exclusion_reason(sample: dict, rules: list[dict]) -> str | None:
-    for rule in rules:
-        actual = get_field_value(sample, rule["field_path"])
-        expected = rule.get("value")
-        operator = rule["operator"]
-        matched = operator == "is_missing" and actual is None or operator == "not_missing" and actual is not None
-        matched = matched or operator == "equals" and actual == expected or operator == "not_equals" and actual != expected
-        matched = matched or operator == "in" and actual in (expected if isinstance(expected, list) else [expected])
-        if matched:
-            return rule["reason"]
-    return None
+    index = matching_exclusion_index(sample, rules)
+    return rules[index]["reason"] if index is not None else None
 
 
 def _warnings(level: str, gates: dict, snapshot: dict, policy: dict) -> list[str]:
     warnings: list[str] = []
     if level == "unlabeled":
-        warnings.append("快照没有可用标签，本报告仅保留样本覆盖证据，不提供监督 WOE/IV 结论")
+        warnings.append("快照没有可用成熟标签，本报告仅保留样本覆盖证据，不提供监督 WOE/IV 结论；标签可能缺失或未通过时间筛选")
     elif level == "degraded":
         failed = [key for key, value in gates.items() if not value["passed"]]
         warnings.append("监督样本未达到门槛：" + "、".join(failed))

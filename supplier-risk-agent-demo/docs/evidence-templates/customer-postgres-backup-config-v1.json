@@ -1,0 +1,27 @@
+{
+  "config_version": "customer-postgres-backup-config-v1",
+  "environment": "approved-customer-environment",
+  "source_url_env": "CUSTOMER_BACKUP_SOURCE_URL",
+  "restore_url_env": "CUSTOMER_BACKUP_RESTORE_URL",
+  "source_identity": {
+    "cluster_id": "0",
+    "database": "source_database",
+    "role": "backup_operator"
+  },
+  "restore_identity": {
+    "cluster_id": "0",
+    "database": "restore_database",
+    "role": "restore_operator"
+  },
+  "restore_target": {
+    "host": "approved-isolated-host-reference",
+    "database": "approved-restore-database-reference",
+    "schema": "public"
+  },
+  "source_objects_path": "/absolute/existing/customer-objects",
+  "restore_objects_path": "/absolute/new/private-restored-objects",
+  "archive_path": "/absolute/new/private-backup-archive",
+  "migration_head": "<migration-head>",
+  "decision_request_id": "existing-tenant-decision-request",
+  "timeout_seconds": 120
+}

@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from backend.schemas import ReplayLabelEvidence
 
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=255)]
@@ -20,6 +21,7 @@ class RolloutThresholds(BaseModel):
     max_admission_distribution_shift: float = Field(default=0.15, ge=0, le=1)
     min_auc: float | None = Field(default=None, ge=0, le=1)
     min_ks: float | None = Field(default=None, ge=0, le=1)
+    require_customer_label_evidence: bool = False
 
 
 class RolloutPolicyCreate(BaseModel):
@@ -126,6 +128,7 @@ class OutcomeLabelCreate(BaseModel):
     loss_amount: float | None = Field(default=None, ge=0, le=1_000_000_000_000)
     exposure_amount: float | None = Field(default=None, gt=0, le=1_000_000_000_000)
     evidence_reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1000)]
+    label_evidence: ReplayLabelEvidence | None = None
 
 
 class OutcomeLabelVerification(BaseModel):
@@ -147,6 +150,7 @@ class OutcomeLabelImportRow(BaseModel):
     loss_amount: float | None = Field(default=None, ge=0, le=1_000_000_000_000)
     exposure_amount: float | None = Field(default=None, gt=0, le=1_000_000_000_000)
     evidence_reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1000)]
+    label_evidence: ReplayLabelEvidence | None = None
 
 
 class OutcomeImportCreate(BaseModel):
@@ -156,6 +160,7 @@ class OutcomeImportCreate(BaseModel):
     source: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=128)]
     label_definition_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=8, max_length=36)]
     expected_count: int = Field(ge=1, le=500)
+    label_evidence: ReplayLabelEvidence | None = None
     outcomes: list[OutcomeLabelImportRow] = Field(min_length=1, max_length=500)
 
 
@@ -169,6 +174,7 @@ class OutcomeLabelCorrection(BaseModel):
     loss_amount: float | None = Field(default=None, ge=0, le=1_000_000_000_000)
     exposure_amount: float | None = Field(default=None, gt=0, le=1_000_000_000_000)
     evidence_reference: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1000)]
+    label_evidence: ReplayLabelEvidence | None = None
     reason: Reason
 
 
